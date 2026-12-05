@@ -1469,6 +1469,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "potter-dockerfile"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "potter-exec"
 version = "0.1.0"
 dependencies = [
