@@ -56,6 +56,9 @@ pub struct InputsSpec<'a> {
     /// The filesystem below the step: the docker layout places a file inside `dest` when it is
     /// a directory there, and makes only the directories missing there.
     pub below: &'a Below,
+    /// Under the docker layout, each of `include` is a path: `*`, `?` and `[` are not wildcards
+    /// (a bind mount's source, which BuildKit does not expand).
+    pub literal: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,7 +543,7 @@ struct Match {
 
 /// The entries the `COPY` source `pattern` names, relative to the root: a path, or a wildcard
 /// matched one component at a time. `.` is the root. Symlinks are followed, inside the root.
-fn sources(root: &OwnedFd, pattern: &str, rules: &Rules) -> Result<Vec<Match>, BuildError> {
+fn sources(root: &OwnedFd, pattern: &str, rules: &Rules, literal: bool) -> Result<Vec<Match>, BuildError> {
     let parts: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
     if parts.contains(&"..") {
         return Err(BuildError::Plan(format!("the source {pattern:?} leaves the context")));
@@ -548,7 +551,7 @@ fn sources(root: &OwnedFd, pattern: &str, rules: &Rules) -> Result<Vec<Match>, B
     let found = |name: String| -> Result<Option<Match>, BuildError> {
         Ok(follow(root, &name)?.map(|(rel, st_mode)| Match { name, rel, st_mode }))
     };
-    if !parts.iter().any(|p| is_wildcard(p)) {
+    if literal || !parts.iter().any(|p| is_wildcard(p)) {
         return Ok(found(parts.join("/"))?.into_iter().collect());
     }
     let mut dirs = vec![String::new()];
@@ -621,7 +624,7 @@ fn docker_layer(
     let mut found = Vec::new();
     for pattern in spec.include {
         let before = found.len();
-        for Match { name, rel, st_mode } in sources(root, pattern, rules)? {
+        for Match { name, rel, st_mode } in sources(root, pattern, rules, spec.literal)? {
             match FileType::from_raw_mode(st_mode) {
                 FileType::Directory => {
                     let mut walk = Walk {
@@ -647,7 +650,7 @@ fn docker_layer(
             }
         }
         // A wildcard may match nothing (BuildKit's AllowEmptyWildcard); a path must exist.
-        let wildcard = pattern.split('/').any(is_wildcard);
+        let wildcard = !spec.literal && pattern.split('/').any(is_wildcard);
         if found.len() == before && !wildcard {
             return Err(BuildError::Plan(format!(
                 "the source {pattern:?} matches nothing in the context (after its ignore rules)"
@@ -853,6 +856,7 @@ mod tests {
             ignore: IgnoreRules::Potter,
             mode: None,
             below: &Below::empty(),
+            literal: false,
         };
         build_inputs(&spec, Vec::new()).map(|(v, _)| v)
     }
@@ -903,6 +907,7 @@ mod tests {
             ignore: IgnoreRules::Docker,
             mode,
             below,
+            literal: false,
         };
         build_inputs(&spec, Vec::new()).map(|(v, _)| v)
     }
@@ -1250,6 +1255,7 @@ mod tests {
             ignore: IgnoreRules::Potter,
             mode: Some(0o600),
             below: &Below::empty(),
+            literal: false,
         };
         let l = listing(&build_inputs(&spec, Vec::new()).unwrap().0);
         assert_eq!(
@@ -1387,6 +1393,7 @@ mod tests {
             ignore: IgnoreRules::Potter,
             mode: None,
             below: &Below::empty(),
+            literal: false,
         };
         let (tar, summary) = build_inputs(&spec, Vec::new()).unwrap();
         assert_eq!(summary.files, 2);
@@ -1491,6 +1498,7 @@ mod tests {
             ignore: IgnoreRules::Potter,
             mode: None,
             below: &Below::empty(),
+            literal: false,
         };
         let (tar, _) = build_inputs(&spec, Vec::new()).unwrap();
         assert_eq!(

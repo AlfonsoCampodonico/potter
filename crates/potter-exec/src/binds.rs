@@ -96,6 +96,7 @@ fn context_tar(bind: &Bind, root: &Path, out: std::fs::File) -> Result<std::fs::
         ignore: IgnoreRules::Docker,
         mode: None,
         below: &below,
+        literal: true,
     };
     Ok(build_inputs(&spec, out)?.0)
 }
@@ -197,6 +198,12 @@ fn unpack(tar: impl Read, at: &Path, limits: UnpackLimits) -> Result<Materialise
             f.set_permissions(std::fs::Permissions::from_mode(mode))
                 .map_err(io(format!("setting the mode of {}", dest.display())))?;
             format!("file\0{size}\0{:x}", hashing.hasher.finalize())
+        } else if (kind.is_symlink() || kind.is_hard_link()) && rel.is_empty() {
+            // The source is resolved before it is tarred (inside the context or the merged view):
+            // a link at the top would make the tree's root a host link the mount follows.
+            return Err(BuildError::Hostile(
+                "a bind's source is a link at the top of its tree".into(),
+            ));
         } else if kind.is_symlink() {
             let target = e.link_name().map_err(hostile)?.unwrap_or_default().into_owned();
             std::os::unix::fs::symlink(&target, &dest).map_err(io(format!("creating {}", dest.display())))?;
@@ -360,7 +367,9 @@ pub(crate) fn bind_all(
             e => e,
         })?;
         digests.push((b.target.clone(), m.digest));
-        bound.mounts.push((m.tree.path().to_path_buf(), b.target.clone()));
+        let source = m.tree.path().to_path_buf();
+        crate::ns::check_bind_source(&source)?;
+        bound.mounts.push((source, b.target.clone()));
     }
     bound.digest = Some(binds_digest(&digests));
     Ok(bound)
@@ -537,6 +546,35 @@ mod tests {
         assert_eq!(e.exit_code(), 2, "{e}");
     }
 
+    #[test]
+    fn a_context_bind_source_is_literal() {
+        let ctx_dir = context(&[("a*b", "star"), ("axb", "x"), ("a[x]b", "class")]);
+        let dir = tempfile::tempdir().unwrap();
+        let bind_at = |n: &str, source: &str| {
+            with_ctx(dir.path(), &kiln_oci::Platform::host().to_string(), None, |ctx| {
+                let at = dir.path().join(n);
+                std::fs::create_dir(&at).unwrap();
+                materialise(
+                    &bind(BindSource::Context, source, "/x", &[]),
+                    ctx,
+                    ctx_dir.path(),
+                    "app",
+                    &at,
+                )
+            })
+        };
+        for (n, source, want) in [("1", "a*b", "star"), ("2", "a[x]b", "class")] {
+            let m = bind_at(n, source).unwrap();
+            let BindTree::File(f) = &m.tree else {
+                panic!("{source}: {m:?}")
+            };
+            assert_eq!(std::fs::read_to_string(f).unwrap(), want, "{source}");
+        }
+        // A pattern that would match `axb` names a file that doesn't exist.
+        let e = bind_at("3", "a?b").unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+    }
+
     /// The key of a `Run` step whose binds digest to `digest`, as the chain computes it.
     fn key(step: &Step, digest: Option<&str>) -> potter_cache::CacheKey {
         let env = Default::default();
@@ -642,6 +680,88 @@ mod tests {
         assert_eq!(e.exit_code(), 2, "{e}");
     }
 
+    /// A source that is a symlink to an absolute path resolves inside the source's own
+    /// filesystem, never on the host; one that leads nowhere there is refused.
+    #[test]
+    fn a_symlinked_source_resolves_inside_its_filesystem() {
+        use kiln_erofs::testtar::{Opts, TarBuilder};
+        let o = Opts::default();
+        let d = o.clone().mode(0o755);
+        let mut l0 = TarBuilder::new();
+        l0.dir("etc", &d)
+            .file("etc/hosts", b"image hosts\n", &o)
+            .dir("out", &d)
+            .symlink("out/link", "/etc/hosts", &o)
+            .symlink("out/dir", "/etc", &o)
+            .symlink("out/nowhere", "/no/such/host/path", &o)
+            .symlink("out/up", "../../../../etc/hosts", &o);
+        let (reg, _reg_dir) = crate::testing::registry_with_layers("1", &[l0.finish()], &[], "/");
+        let reference = format!("{}/lib/base:1", reg.host());
+        let dir = tempfile::tempdir().unwrap();
+        let bind_at = |n: &str, source: &str| {
+            with_ctx(dir.path(), &kiln_oci::Platform::host().to_string(), None, |ctx| {
+                let at = dir.path().join(n);
+                std::fs::create_dir(&at).unwrap();
+                let image = BindSource::Image {
+                    reference: reference.clone(),
+                    digest: None,
+                };
+                materialise(&bind(image, source, "/x", &[]), ctx, dir.path(), "app", &at)
+            })
+        };
+        for (n, source) in [("1", "/out/link"), ("2", "/out/up")] {
+            let m = bind_at(n, source).unwrap();
+            let BindTree::File(f) = &m.tree else {
+                panic!("{source}: {m:?}")
+            };
+            assert!(!std::fs::symlink_metadata(f).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(f).unwrap(), b"image hosts\n", "{source}");
+        }
+        let m = bind_at("3", "/out/dir").unwrap();
+        let BindTree::Dir(tree) = &m.tree else { panic!("{m:?}") };
+        assert!(!std::fs::symlink_metadata(tree).unwrap().file_type().is_symlink());
+        assert_eq!(listing(tree), ["hosts"]);
+        let e = bind_at("4", "/out/nowhere").unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+
+        // A context source that is a symlink out of the context is refused.
+        let ctx_dir = context(&[("in.txt", "in")]);
+        std::os::unix::fs::symlink("/etc/hosts", ctx_dir.path().join("out")).unwrap();
+        std::os::unix::fs::symlink("in.txt", ctx_dir.path().join("ok")).unwrap();
+        let e = with_ctx(dir.path(), &kiln_oci::Platform::host().to_string(), None, |ctx| {
+            let at = dir.path().join("5");
+            std::fs::create_dir(&at).unwrap();
+            materialise(
+                &bind(BindSource::Context, "out", "/x", &[]),
+                ctx,
+                ctx_dir.path(),
+                "app",
+                &at,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let m = with_ctx(dir.path(), &kiln_oci::Platform::host().to_string(), None, |ctx| {
+            let at = dir.path().join("6");
+            std::fs::create_dir(&at).unwrap();
+            materialise(
+                &bind(BindSource::Context, "ok", "/x", &[]),
+                ctx,
+                ctx_dir.path(),
+                "app",
+                &at,
+            )
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(m.tree.path()).unwrap(), b"in");
+        assert!(
+            !std::fs::symlink_metadata(m.tree.path())
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
     #[test]
     fn hostile_bind_tars_are_refused() {
         use kiln_erofs::testtar::{Opts, TarBuilder};
@@ -650,7 +770,22 @@ mod tests {
         through.symlink("tree/l", "/etc", &o).file("tree/l/x", b"x", &o);
         let mut outside = TarBuilder::new();
         outside.file("other/x", b"x", &o);
-        for t in [through, outside] {
+        // A link at the top would make the tree's root a host link.
+        let mut top_link = TarBuilder::new();
+        top_link.symlink("tree", "/etc/shadow", &o);
+        let mut top_hard = TarBuilder::new();
+        top_hard.hardlink("tree", "/etc/shadow");
+        // A hard link out of the tree, or through a symlink in it.
+        let mut hard_out = TarBuilder::new();
+        hard_out
+            .dir("tree", &o.clone().mode(0o755))
+            .hardlink("tree/h", "/etc/shadow");
+        let mut hard_via = TarBuilder::new();
+        hard_via
+            .dir("tree", &o.clone().mode(0o755))
+            .symlink("tree/l", "/etc", &o)
+            .hardlink("tree/h", "tree/l/shadow");
+        for t in [through, outside, top_link, top_hard, hard_out, hard_via] {
             let dir = tempfile::tempdir().unwrap();
             let e = unpack(&t.finish()[..], dir.path(), UnpackLimits::default()).unwrap_err();
             assert_eq!(e.exit_code(), 3, "{e}");

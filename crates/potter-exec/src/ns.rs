@@ -86,8 +86,24 @@ pub fn mount_points(r: &StepRun) -> Vec<String> {
     points
 }
 
+/// Refuses a bind source that is a symlink: a bind mount follows it on the host, which would
+/// show the step a host file. Links inside a bound directory stay links, resolved in the step.
+pub fn check_bind_source(source: &std::path::Path) -> Result<(), BuildError> {
+    let m = std::fs::symlink_metadata(source).map_err(io(format!("reading {}", source.display())))?;
+    if m.file_type().is_symlink() {
+        return Err(BuildError::Hostile(format!(
+            "the bind source {} is a symlink, which a mount would follow on the host",
+            source.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Runs the step to completion (or its timeout).
 pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
+    for (source, _) in &r.binds {
+        check_bind_source(source)?;
+    }
     std::fs::create_dir_all(&r.run_dir).map_err(io(format!("creating {}", r.run_dir.display())))?;
     let mut mounts: Vec<Mount> = r
         .cache_mounts
@@ -224,6 +240,43 @@ pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_symlinked_bind_source_is_refused_at_mount_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::os::unix::fs::symlink("/etc/hosts", &tree).unwrap();
+        let e = check_bind_source(&tree).unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{e}");
+        // The same through run_step, before any sandbox starts.
+        let mut log = |_: &str| {};
+        let e = run_step(StepRun {
+            lowers: vec![],
+            upper: dir.path().join("upper"),
+            work: dir.path().join("work"),
+            args: vec![],
+            env: Default::default(),
+            user: User {
+                uid: 0,
+                gid: 0,
+                groups: vec![],
+            },
+            network: false,
+            cache_mounts: vec![],
+            secrets: vec![],
+            binds: vec![(tree, "/src".into())],
+            timeout: Duration::from_secs(1),
+            run_dir: dir.path().join("run"),
+            keep_whole: vec![],
+            log: &mut log,
+        })
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{e}");
+        assert!(!dir.path().join("run").exists(), "refused before anything was made");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        check_bind_source(&real).unwrap();
+    }
 
     #[test]
     fn wrapping_creates_the_workdir_and_keeps_the_argv() {

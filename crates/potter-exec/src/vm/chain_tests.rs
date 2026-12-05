@@ -338,6 +338,31 @@ fn secrets_travel_inline_and_are_redacted() {
 }
 
 #[test]
+fn a_vm_build_refuses_binds_before_any_lookup_or_boot() {
+    let w = world();
+    let mut bound = run("bound");
+    if let Step::Run { binds, .. } = &mut bound {
+        binds.push(potter_plan::Bind {
+            from: potter_plan::BindSource::Context,
+            source: "app".into(),
+            target: "/src".into(),
+            exclude: vec![],
+        });
+    }
+    let t = target(&w, vec![run("first"), bound]);
+    let fake = FakeBackend::new(31, vec![Script::files(&[("app/a", "1")])]);
+    let e = vm(&w, &t, &fake).unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    let text = e.to_string();
+    assert!(text.contains("step bound"), "{text}");
+    assert!(text.contains("read-only step disks in kiln's build mode"), "{text}");
+    let s = fake.state();
+    assert!(s.specs.is_empty() && s.steps.is_empty(), "no VM booted, no step ran");
+    drop(s);
+    assert_eq!(index_entries(&w), 0, "nothing was recorded");
+}
+
+#[test]
 fn a_vm_build_without_a_backend_fails_with_4() {
     let w = world();
     let t = target(&w, vec![run("a")]);

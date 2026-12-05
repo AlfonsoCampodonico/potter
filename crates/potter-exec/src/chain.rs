@@ -209,8 +209,8 @@ fn unsupported(what: String, milestone: &'static str) -> BuildError {
     BuildError::Unsupported { what, milestone }
 }
 
-/// Refuses the bind mounts of a VM build: kiln's build mode (72c82570) attaches no read-only
-/// disk a step could mount them from.
+/// Refuses the bind mounts of a VM build, before any lookup or boot: kiln's build mode
+/// (72c82570) attaches no read-only disk a step could mount them from.
 fn check_vm_binds(what: &str, steps: &[Step]) -> Result<(), BuildError> {
     for step in steps {
         if let Step::Run { binds, .. } = step
@@ -218,7 +218,7 @@ fn check_vm_binds(what: &str, steps: &[Step]) -> Result<(), BuildError> {
         {
             return Err(unsupported(
                 format!("the bind mounts of step {} of {what} in a VM build", step.name()),
-                "a kiln build mode that attaches read-only disks (use --executor ns meanwhile)",
+                "read-only step disks in kiln's build mode (use --executor ns meanwhile)",
             ));
         }
     }
@@ -1134,6 +1134,7 @@ fn host_layer(
                 ignore: *ignore,
                 mode: *mode,
                 below: &below,
+                literal: false,
             };
             build_inputs(&spec, file).map_err(in_step(sname))?.0
         }
