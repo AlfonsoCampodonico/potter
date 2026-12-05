@@ -1472,6 +1472,7 @@ dependencies = [
 name = "potter-dockerfile"
 version = "0.1.0"
 dependencies = [
+ "potter-plan",
  "serde_json",
  "thiserror",
 ]

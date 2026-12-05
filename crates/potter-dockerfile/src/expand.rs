@@ -16,6 +16,7 @@ pub(crate) struct Vars {
 }
 
 impl Vars {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -36,6 +37,7 @@ impl Vars {
     }
 
     /// Set or overwrite a variable.
+    #[cfg(test)]
     pub(crate) fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
         self.map.insert(name.into(), value.into());
     }
@@ -44,6 +46,16 @@ impl Vars {
 /// Expand one word (quotes removed, variables substituted, no splitting).
 pub(crate) fn expand(word: &str, vars: &Vars, escape: char) -> Result<String, String> {
     let mut s = Scanner::new(word, vars, escape);
+    let mut out = Out::new(false);
+    s.run(None, false, false, &mut out)?;
+    Ok(out.cur)
+}
+
+/// Expand a `COPY <<EOF` heredoc body, as BuildKit's `ExpandRaw` does: quotes are ordinary characters,
+/// the escape character is always `\\`, and variables are substituted.
+pub(crate) fn expand_heredoc(text: &str, vars: &Vars) -> Result<String, String> {
+    let mut s = Scanner::new(text, vars, '\\');
+    s.skip_quotes = true;
     let mut out = Out::new(false);
     s.run(None, false, false, &mut out)?;
     Ok(out.cur)
@@ -121,6 +133,8 @@ struct Scanner<'a> {
     pos: usize,
     vars: &'a Vars,
     escape: char,
+    /// lex.go `SkipProcessQuotes`: quotes are ordinary characters.
+    skip_quotes: bool,
 }
 
 fn is_special_param(c: char) -> bool {
@@ -138,6 +152,7 @@ impl<'a> Scanner<'a> {
             pos: 0,
             vars,
             escape,
+            skip_quotes: false,
         }
     }
 
@@ -178,11 +193,11 @@ impl<'a> Scanner<'a> {
                         }
                     }
                 }
-                '\'' => {
+                '\'' if !self.skip_quotes => {
                     let v = self.single_quoted(preserve)?;
                     out.cur.push_str(&v);
                 }
-                '"' => {
+                '"' if !self.skip_quotes => {
                     let v = self.double_quoted(raw)?;
                     out.cur.push_str(&v);
                 }
@@ -607,6 +622,13 @@ mod tests {
         assert_eq!(ex("${U:-${A}}", &vars), "1");
         assert_eq!(ex("${U:-a b}", &vars), "a b");
         assert_eq!(ex("${U:-'}'}", &vars), "}");
+    }
+
+    #[test]
+    fn heredoc_bodies_keep_quotes() {
+        let vars = v(&[("A", "1")]);
+        assert_eq!(expand_heredoc("a='$A' \"$A\"\n", &vars).unwrap(), "a='1' \"1\"\n");
+        assert_eq!(expand_heredoc("\\$A ${A:-x}", &vars).unwrap(), "$A 1");
     }
 
     #[test]

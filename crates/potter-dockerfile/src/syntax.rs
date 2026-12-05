@@ -4,6 +4,8 @@ use crate::error::ParseError;
 pub struct Dockerfile {
     pub escape: char,
     pub syntax: Option<String>,
+    /// The 1-based line of the `# syntax=` directive, when there is one.
+    pub syntax_line: Option<usize>,
     pub instructions: Vec<Instruction>,
 }
 
@@ -105,7 +107,7 @@ pub fn parse(text: &str) -> Result<Dockerfile, ParseError> {
         lines.pop();
     }
 
-    let (escape, syntax, first) = read_directives(&lines)?;
+    let (escape, syntax, syntax_line, first) = read_directives(&lines)?;
     let mut instructions = Vec::new();
     let mut pos = first;
     while pos < lines.len() {
@@ -124,6 +126,7 @@ pub fn parse(text: &str) -> Result<Dockerfile, ParseError> {
     Ok(Dockerfile {
         escape,
         syntax,
+        syntax_line,
         instructions,
     })
 }
@@ -134,9 +137,10 @@ fn is_comment(line: &str) -> bool {
 
 /// Directives are `# name=value` comments before the first non-directive line. Only `syntax`,
 /// `escape` and `check` are directives; anything else (including a plain comment) ends the block.
-fn read_directives(lines: &[&str]) -> Result<(char, Option<String>, usize), ParseError> {
+fn read_directives(lines: &[&str]) -> Result<(char, Option<String>, Option<usize>, usize), ParseError> {
     let mut escape = '\\';
     let mut syntax = None;
+    let mut syntax_line = None;
     let mut seen: Vec<String> = Vec::new();
     let mut pos = 0;
     while pos < lines.len() {
@@ -165,13 +169,16 @@ fn read_directives(lines: &[&str]) -> Result<(char, Option<String>, usize), Pars
                     }
                 };
             }
-            "syntax" => syntax = Some(value),
+            "syntax" => {
+                syntax = Some(value);
+                syntax_line = Some(pos + 1);
+            }
             _ => {}
         }
         seen.push(name);
         pos += 1;
     }
-    Ok((escape, syntax, pos))
+    Ok((escape, syntax, syntax_line, pos))
 }
 
 /// `^#\s*([a-zA-Z][a-zA-Z0-9]*)\s*=\s*(.+?)\s*$`, name lowercased.

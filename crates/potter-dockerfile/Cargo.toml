@@ -3,8 +3,9 @@ name = "potter-dockerfile"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "potter's Dockerfile frontend: parser (and, later, expansion and lowering to the plan IR)"
+description = "potter's Dockerfile frontend: parser, BuildKit-compatible word expansion, and lowering to the plan IR"
 
 [dependencies]
+potter-plan = { path = "../potter-plan" }
 serde_json = "1.0.151"
 thiserror = "2.0.21"
