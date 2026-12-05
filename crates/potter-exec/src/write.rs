@@ -7,6 +7,7 @@ use std::io::Write;
 use potter_plan::GeneratedFile;
 
 use crate::error::{BuildError, io};
+use crate::merge::{Below, Found};
 use crate::tarball::{Meta, TarWriter};
 
 /// `path` relative to `/`: absolute, without `.`, `..` or empty components (a directory may
@@ -26,13 +27,16 @@ fn relative(path: &str, dir: bool) -> Result<String, BuildError> {
     Ok(rel.to_string())
 }
 
-/// Writes a layer of `dirs` (0755) and `files` (each with its mode), all owned by `owner`, to
-/// `out`. Their missing parents are root's, 0755.
+/// Writes a layer of `files` (each with its mode) and `dirs`, owned by `owner`, to `out`, over
+/// the filesystem `below`. As BuildKit's `mkdir -p` (WORKDIR) and `COPY` make them, the
+/// directories `dirs` names and the parents of every entry are made 0755 and owned by `owner`
+/// only when they are missing below; a directory that exists below is left alone.
 pub fn build_write<W: Write>(
     dirs: &[String],
     files: &[GeneratedFile],
     owner: (u64, u64),
     epoch: u64,
+    below: &Below,
     out: W,
 ) -> Result<W, BuildError> {
     let (uid, gid) = owner;
@@ -42,12 +46,12 @@ pub fn build_write<W: Write>(
         gid,
         mtime: epoch,
     };
-    // Path -> (the file's content, or `None` for a directory; its metadata).
-    let mut layer: BTreeMap<String, (Option<&str>, Meta)> = BTreeMap::new();
+    // Path -> the file, or `None` for a directory.
+    let mut layer: BTreeMap<String, Option<&GeneratedFile>> = BTreeMap::new();
     for d in dirs {
         let rel = relative(d, true)?;
         if !rel.is_empty() {
-            layer.insert(rel, (None, meta(0o755)));
+            layer.insert(rel, None);
         }
     }
     for f in files {
@@ -58,32 +62,39 @@ pub fn build_write<W: Write>(
                 f.path
             )));
         }
-        layer.insert(rel, (Some(f.content.as_str()), meta(f.mode & 0o7777)));
+        layer.insert(rel, Some(f));
     }
     let mut parents = Vec::new();
     for path in layer.keys() {
         for (i, _) in path.match_indices('/') {
             match layer.get(&path[..i]) {
-                Some((Some(_), _)) => {
+                Some(Some(_)) => {
                     return Err(BuildError::Plan(format!(
                         "the write step puts /{path} below the file /{}",
                         &path[..i]
                     )));
                 }
-                Some((None, _)) => {}
+                Some(None) => {}
                 None => parents.push(path[..i].to_string()),
             }
         }
     }
     for p in parents {
-        layer.insert(p, (None, Meta::root(0o755, epoch)));
+        layer.insert(p, None);
     }
+    // Directories that exist below are left alone.
+    layer.retain(|path, file| file.is_some() || below.find(path) != Found::Dir);
 
     let mut tar = TarWriter::new(out);
-    for (path, (content, meta)) in &layer {
-        match content {
-            None => tar.dir(path, meta),
-            Some(c) => tar.file(path, meta, c.len() as u64, &mut c.as_bytes()),
+    for (path, file) in &layer {
+        match file {
+            None => tar.dir(path, &meta(0o755)),
+            Some(f) => tar.file(
+                path,
+                &meta(f.mode & 0o7777),
+                f.content.len() as u64,
+                &mut f.content.as_bytes(),
+            ),
         }
         .map_err(io(format!("writing {path}")))?;
     }
@@ -133,17 +144,18 @@ mod tests {
 
     #[test]
     fn write_step_layer() {
-        let tar = build_write(&["/app".into()], &conf(), (1000, 1000), 0, Vec::new()).unwrap();
+        let tar = build_write(&["/app".into()], &conf(), (1000, 1000), 0, &Below::empty(), Vec::new()).unwrap();
         let d = |p: &str, o: u64| (p.to_string(), 0o755, o, o, 'd', String::new());
         assert_eq!(
             listing(&tar),
             [
                 d("app", 1000),
-                d("etc", 0),
+                // Made as BuildKit's `mkdir -p` makes it: with the owner.
+                d("etc", 1000),
                 ("etc/a.conf".to_string(), 0o644, 1000, 1000, 'f', "x".to_string())
             ]
         );
-        let again = build_write(&["/app".into()], &conf(), (1000, 1000), 0, Vec::new()).unwrap();
+        let again = build_write(&["/app".into()], &conf(), (1000, 1000), 0, &Below::empty(), Vec::new()).unwrap();
         assert_eq!(tar, again);
     }
 
@@ -154,14 +166,41 @@ mod tests {
             content: "b".into(),
             mode: 0o600,
         }];
-        let tar = build_write(&["/app/conf/".into(), "/".into()], &files, (5, 6), 9, Vec::new()).unwrap();
+        let tar = build_write(
+            &["/app/conf/".into(), "/".into()],
+            &files,
+            (5, 6),
+            9,
+            &Below::empty(),
+            Vec::new(),
+        )
+        .unwrap();
         let l: Vec<(String, u32, u64, u64)> = listing(&tar).into_iter().map(|e| (e.0, e.1, e.2, e.3)).collect();
         assert_eq!(
             l,
             [
-                ("app".to_string(), 0o755, 0, 0),
+                ("app".to_string(), 0o755, 5, 6),
                 ("app/conf".to_string(), 0o755, 5, 6),
                 ("app/conf/b".to_string(), 0o600, 5, 6)
+            ]
+        );
+    }
+
+    #[test]
+    fn directories_below_are_left_alone() {
+        // WORKDIR /tmp over an image with /tmp: nothing to write.
+        let below = Below::with(&[("tmp", None), ("etc", None), ("var", None)]);
+        let tar = build_write(&["/tmp".into()], &[], (1000, 1000), 0, &below, Vec::new()).unwrap();
+        assert_eq!(listing(&tar), []);
+        // Only what is missing is made.
+        let tar = build_write(&["/var/www/html".into()], &conf(), (33, 33), 0, &below, Vec::new()).unwrap();
+        let l: Vec<(String, u64)> = listing(&tar).into_iter().map(|e| (e.0, e.2)).collect();
+        assert_eq!(
+            l,
+            [
+                ("etc/a.conf".to_string(), 33),
+                ("var/www".to_string(), 33),
+                ("var/www/html".to_string(), 33)
             ]
         );
     }
@@ -180,7 +219,7 @@ mod tests {
                 content: String::new(),
                 mode: 0o644,
             }];
-            let err = build_write(&dirs, &files, (0, 0), 0, Vec::new()).unwrap_err();
+            let err = build_write(&dirs, &files, (0, 0), 0, &Below::empty(), Vec::new()).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{dirs:?} {path}: {err}");
         }
     }

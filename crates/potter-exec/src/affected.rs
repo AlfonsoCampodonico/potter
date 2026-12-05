@@ -49,6 +49,7 @@ fn inputs_digests(t: &Target, repo: &Path) -> Option<Vec<String>> {
                 layout: *layout,
                 ignore: *ignore,
                 mode: *mode,
+                below: &crate::merge::Below::empty(),
             };
             let (h, _) = build_inputs(&spec, Hashing(kiln_store::Hasher::new())).ok()?;
             out.push(h.0.finish().to_string());

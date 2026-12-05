@@ -74,18 +74,13 @@ fn is_user_name(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// `uid`, `name`, or either of them, `:`, a gid or a group name.
+/// `uid`, `name`, or either of them, `:`, a gid or a group name (`Run.user` and owners alike).
 fn is_user(s: &str) -> bool {
     let id = |p: &str| is_numeric_id(p) || is_user_name(p);
     match s.split_once(':') {
         Some((u, g)) => id(u) && id(g),
         None => id(s),
     }
-}
-
-/// `uid:gid`, `uid`, `name`, `name:group`, `uid:group` or `name:gid`.
-fn is_owner(s: &str) -> bool {
-    is_user(s)
 }
 
 /// A build secret's id: `[A-Za-z0-9._-]{1,64}`.
@@ -208,7 +203,7 @@ impl Validator {
     }
 
     fn owner(&mut self, at: &str, s: &str) {
-        if !is_owner(s) {
+        if !is_user(s) {
             self.issue(
                 at,
                 "must be uid, name, uid:gid or name:group (names as for users, ids up to 2^31-1)",

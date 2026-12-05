@@ -563,10 +563,8 @@ fn name_owner_resolves_from_stage_passwd() {
             ("app/b.txt".to_string(), 1000, 1000)
         ]
     );
-    assert_eq!(
-        owners(&w, &s.layers[n - 1]),
-        [("etc".to_string(), 0, 0), ("etc/a.conf".to_string(), 1000, 1000)]
-    );
+    // The base has /etc: the write layer leaves it alone.
+    assert_eq!(owners(&w, &s.layers[n - 1]), [("etc/a.conf".to_string(), 1000, 1000)]);
     // A name the stage doesn't know is a plan error naming the step.
     for (i, step) in ["copy", "conf"].into_iter().enumerate() {
         let mut steps = copy_and_write("app");
@@ -583,7 +581,10 @@ fn name_owner_resolves_from_stage_passwd() {
 }
 
 #[test]
-fn write_steps_owned_by_a_name_wait_for_the_steps_before_them() {
+fn layers_that_look_below_wait_for_the_steps_before_them() {
+    // Write steps and docker-layout inputs see the filesystem below them, which the steps
+    // before them change: whatever their owner, they are built when reached, and the chain
+    // continues in a new VM. A tree-layout inputs step with a numeric owner is built ahead.
     let w = world();
     let fake = || {
         FakeBackend::new(
@@ -591,20 +592,16 @@ fn write_steps_owned_by_a_name_wait_for_the_steps_before_them() {
             vec![Script::files(&[("app/a", "1")]), Script::files(&[("app/b", "2")])],
         )
     };
-    let write = |owner: &str| copy_and_write(owner).remove(1);
-    // A numeric owner: built ahead and attached at boot.
-    let numeric = fake();
-    vm(&w, &target(&w, vec![run("a"), write("1000:1000"), run("b")]), &numeric).unwrap();
-    let f = numeric.state();
-    assert_eq!(f.specs.len(), 1);
-    assert_eq!(f.specs[0].layers.len(), 2, "the base, then the write layer");
-    // A name: the layer is built when reached, and a new VM boots before the next step.
-    let named = fake();
-    vm(&w, &target(&w, vec![run("c"), write("app"), run("d")]), &named).unwrap();
-    let f = named.state();
-    assert_eq!(f.specs.len(), 2);
-    assert_eq!(f.specs[0].layers.len(), 1, "nothing built ahead");
-    assert_eq!((f.specs[1].root, f.specs[1].layers.len()), (3, 3));
+    let [copy, write] = <[Step; 2]>::try_from(copy_and_write("1000:1000")).unwrap();
+    for (i, step) in [copy, write, copy_and_write("app").remove(1)].into_iter().enumerate() {
+        let f = fake();
+        let t = target(&w, vec![run(&format!("a{i}")), step, run(&format!("b{i}"))]);
+        vm(&w, &t, &f).unwrap();
+        let f = f.state();
+        assert_eq!(f.specs.len(), 2, "step {i}");
+        assert_eq!(f.specs[0].layers.len(), 1, "nothing built ahead");
+        assert_eq!((f.specs[1].root, f.specs[1].layers.len()), (3, 3));
+    }
 }
 
 fn net(name: &str, on: bool) -> Step {

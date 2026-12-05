@@ -3,8 +3,9 @@
 //! The walk holds a descriptor on each directory and opens every child relative to it with
 //! `O_NOFOLLOW`, so nothing outside the target's root is ever reached, whatever a symlink or
 //! a concurrent rename says. Symlinks are kept as symlinks. Under the tree layout they are
-//! refused when their target leaves the root; under the docker layout they are copied as they
-//! are, as `COPY` does (never followed).
+//! refused when their target leaves the root; under the docker layout those inside a copied
+//! directory are copied as they are, and a source that is a symlink is followed, as `COPY`
+//! follows it, inside the root only.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -16,6 +17,7 @@ use potter_plan::{IgnoreRules, InputsLayout};
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, fstat, openat, readlinkat, statat};
 
 use crate::error::{BuildError, io};
+use crate::merge::{Below, Found};
 use crate::tarball::{Meta, TarWriter};
 
 /// Excluded wherever they appear as a path component (under potter's ignore rules).
@@ -51,6 +53,9 @@ pub struct InputsSpec<'a> {
     pub ignore: IgnoreRules,
     /// Applied to every copied entry but symlinks, never to the directories placement creates.
     pub mode: Option<u32>,
+    /// The filesystem below the step: the docker layout places a file inside `dest` when it is
+    /// a directory there, and makes only the directories missing there.
+    pub below: &'a Below,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,11 +301,18 @@ impl Walk<'_> {
                     if self.rules.prune(&rel) {
                         continue;
                     }
-                    if self.wanted(&rel) {
+                    let wanted = self.wanted(&rel);
+                    if wanted {
                         self.items.insert(rel.clone(), Item { kind: Kind::Dir, mode });
                     }
+                    let before = self.items.len();
                     let child = open_dir(dir, &name, &rel)?;
                     self.walk(&child, &rel)?;
+                    // Docker's context holds an excluded directory when it holds re-included
+                    // entries: it is copied like any other.
+                    if !wanted && self.all && self.items.len() > before {
+                        self.items.insert(rel, Item { kind: Kind::Dir, mode });
+                    }
                 }
                 kind => {
                     if !self.wanted(&rel) {
@@ -375,7 +387,7 @@ struct Entry {
     meta: Meta,
 }
 
-/// `path`'s missing ancestors in `layer`, as directories with `meta`.
+/// The missing ancestors of every entry of `layer`, and `extra`, as directories with `meta`.
 fn add_parents(layer: &mut BTreeMap<String, Entry>, extra: Option<&str>, meta: Meta) {
     let parents: Vec<String> = layer
         .keys()
@@ -431,23 +443,123 @@ fn tree_layer(
     Ok(layer)
 }
 
-/// Whether a `COPY` source component is a wildcard.
+/// Whether a `COPY` source component is a wildcard (Go's `filepath.Match`: no braces).
 fn is_wildcard(component: &str) -> bool {
-    component.contains(['*', '?', '[', '{'])
+    component.contains(['*', '?', '['])
 }
 
-/// The entries the `COPY` source `pattern` names, relative to the root, with their raw
-/// `st_mode`: a path, or a wildcard matched one component at a time. `.` is the root.
-fn sources(root: &OwnedFd, pattern: &str, rules: &Rules) -> Result<Vec<(String, RawMode)>, BuildError> {
+/// A `COPY` source component as a glob: braces outside a class are literal, as in Go's
+/// `filepath.Match`.
+fn component_glob(component: &str) -> Result<GlobMatcher, BuildError> {
+    let mut pattern = String::new();
+    let mut class = false;
+    for c in component.chars() {
+        match c {
+            '[' if !class => {
+                class = true;
+                pattern.push(c);
+            }
+            ']' if class => {
+                class = false;
+                pattern.push(c);
+            }
+            '{' | '}' if !class => {
+                pattern.push('[');
+                pattern.push(c);
+                pattern.push(']');
+            }
+            c => pattern.push(c),
+        }
+    }
+    glob(&pattern)
+}
+
+/// `rel` in the context with every symlink on the way followed, as `COPY` follows its sources,
+/// and its raw `st_mode`; `None` when it does not exist. A symlink leaving the root is refused.
+fn follow(root: &OwnedFd, rel: &str) -> Result<Option<(String, RawMode)>, BuildError> {
+    use std::collections::VecDeque;
+    let split = |s: &str| -> VecDeque<String> { s.split('/').filter(|c| !c.is_empty()).map(String::from).collect() };
+    let mut todo = split(rel);
+    let mut done: Vec<String> = Vec::new();
+    let mut mode = FileType::Directory.as_raw_mode();
+    let mut hops = 0;
+    while let Some(c) = todo.pop_front() {
+        match c.as_str() {
+            "." => continue,
+            ".." => {
+                if done.pop().is_none() {
+                    return Err(BuildError::Plan(format!("the source {rel:?} leaves the context")));
+                }
+                mode = FileType::Directory.as_raw_mode();
+                continue;
+            }
+            _ => {}
+        }
+        let here = done.join("/");
+        let dir = open_dir_beneath(root, &here)?;
+        let st = match statat(&dir, c.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(io(format!("stat {}", join(&here, &c)))(e.into())),
+        };
+        let kind = FileType::from_raw_mode(st.st_mode);
+        if kind == FileType::Symlink {
+            let path = join(&here, &c);
+            hops += 1;
+            if hops > 40 {
+                return Err(BuildError::Plan(format!(
+                    "too many symlinks resolving the source {rel:?}"
+                )));
+            }
+            let target = symlink(&dir, &c, &path)?;
+            if !stays_inside(&here, &target) {
+                return Err(BuildError::SymlinkEscape { path, target });
+            }
+            let mut next = split(&target);
+            next.extend(todo.drain(..));
+            todo = next;
+            continue;
+        }
+        if !todo.is_empty() && kind != FileType::Directory {
+            return Ok(None);
+        }
+        mode = st.st_mode;
+        done.push(c);
+    }
+    Ok(Some((done.join("/"), mode)))
+}
+
+/// A `COPY` source in the context.
+struct Match {
+    /// The path that matched: its last component names the copy.
+    name: String,
+    /// What it is, symlinks followed.
+    rel: String,
+    st_mode: RawMode,
+}
+
+/// The entries the `COPY` source `pattern` names, relative to the root: a path, or a wildcard
+/// matched one component at a time. `.` is the root. Symlinks are followed, inside the root.
+fn sources(root: &OwnedFd, pattern: &str, rules: &Rules) -> Result<Vec<Match>, BuildError> {
     let parts: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
-    if parts.is_empty() {
-        return Ok(vec![(String::new(), FileType::Directory.as_raw_mode())]);
+    if parts.contains(&"..") {
+        return Err(BuildError::Plan(format!("the source {pattern:?} leaves the context")));
+    }
+    let found = |name: String| -> Result<Option<Match>, BuildError> {
+        Ok(follow(root, &name)?.map(|(rel, st_mode)| Match { name, rel, st_mode }))
+    };
+    if !parts.iter().any(|p| is_wildcard(p)) {
+        return Ok(found(parts.join("/"))?.into_iter().collect());
     }
     let mut dirs = vec![String::new()];
-    let mut found = Vec::new();
+    let mut out = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         let last = i + 1 == parts.len();
-        let wildcard = if is_wildcard(part) { Some(glob(part)?) } else { None };
+        let wildcard = if is_wildcard(part) {
+            Some(component_glob(part)?)
+        } else {
+            None
+        };
         let mut next = Vec::new();
         for dir_rel in &dirs {
             let dir = open_dir_beneath(root, dir_rel)?;
@@ -462,33 +574,43 @@ fn sources(root: &OwnedFd, pattern: &str, rules: &Rules) -> Result<Vec<(String, 
                     Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => continue,
                     Err(e) => return Err(io(format!("stat {rel}"))(e.into())),
                 };
+                let kind = FileType::from_raw_mode(st.st_mode);
                 if last {
-                    found.push((rel, st.st_mode));
-                } else if FileType::from_raw_mode(st.st_mode) == FileType::Directory && !rules.prune(&rel) {
+                    if kind == FileType::Symlink {
+                        if !rules.excluded(&rel) {
+                            out.extend(found(rel)?);
+                        }
+                    } else {
+                        out.push(Match {
+                            name: rel.clone(),
+                            rel,
+                            st_mode: st.st_mode,
+                        });
+                    }
+                } else if kind == FileType::Directory && !rules.prune(&rel) {
                     next.push(rel);
                 }
             }
         }
         dirs = next;
     }
-    Ok(found)
+    Ok(out)
 }
 
 /// One `COPY` source that exists in the context.
 enum Source {
-    /// A file or symlink, placed by its name.
-    Entry { rel: String, item: Item },
-    /// A directory, whose contents are placed.
-    Dir {
-        rel: String,
-        mode: u32,
-        items: BTreeMap<String, Item>,
-    },
+    /// A file, placed by the name it matched under.
+    Entry { name: String, item: Item },
+    /// A directory, whose contents are placed (`rel` is its path in the context).
+    Dir { rel: String, items: BTreeMap<String, Item> },
 }
 
 /// The docker layout, as `COPY` places its sources: a file goes to `dest`, or inside it when
-/// `dest` ends in `/` or there are several sources; a directory's contents go to `dest`; each
-/// match of a wildcard is a source. A source the ignore rules leave out does not exist.
+/// `dest` ends in `/`, there are several sources, or `dest` is a directory below; a directory's
+/// contents go to `dest`; each match of a wildcard is a source. A source the ignore rules leave
+/// out does not exist. What is copied gets the owner and the mode override; directories it
+/// needs are made when missing below, with the owner (as BuildKit's `mkdir -p` makes them), and
+/// left alone when they exist.
 fn docker_layer(
     spec: &InputsSpec,
     rules: &Rules,
@@ -498,8 +620,7 @@ fn docker_layer(
     let mut found = Vec::new();
     for pattern in spec.include {
         let before = found.len();
-        for (rel, st_mode) in sources(root, pattern, rules)? {
-            let mode = perm(st_mode);
+        for Match { name, rel, st_mode } in sources(root, pattern, rules)? {
             match FileType::from_raw_mode(st_mode) {
                 FileType::Directory => {
                     let mut walk = Walk {
@@ -510,34 +631,17 @@ fn docker_layer(
                     };
                     walk.walk(&open_dir_beneath(root, &rel)?, &rel)?;
                     if rel.is_empty() || !rules.excluded(&rel) || !walk.items.is_empty() {
-                        // The context's root has no mode of its own in Docker's context.
-                        let mode = if rel.is_empty() { 0o755 } else { mode };
-                        found.push(Source::Dir {
-                            rel,
-                            mode,
-                            items: walk.items,
-                        });
+                        found.push(Source::Dir { rel, items: walk.items });
                     }
                 }
-                _ if rules.excluded(&rel) => {}
+                _ if rules.excluded(&name) || rules.excluded(&rel) => {}
                 FileType::RegularFile => found.push(Source::Entry {
+                    name,
                     item: Item {
-                        kind: Kind::File { rel: rel.clone() },
-                        mode,
+                        kind: Kind::File { rel },
+                        mode: perm(st_mode),
                     },
-                    rel,
                 }),
-                FileType::Symlink => {
-                    let (dir, name) = rel.rsplit_once('/').unwrap_or(("", &rel));
-                    let target = symlink(&open_dir_beneath(root, dir)?, name, &rel)?;
-                    found.push(Source::Entry {
-                        item: Item {
-                            kind: Kind::Symlink { target },
-                            mode,
-                        },
-                        rel,
-                    });
-                }
                 _ => return Err(BuildError::SpecialFile { path: rel }),
             }
         }
@@ -549,37 +653,35 @@ fn docker_layer(
     }
 
     let (uid, gid) = spec.owner;
-    // What was copied gets the owner and the mode override.
-    let copied = |item: &Item| {
-        let mode = match item.kind {
-            Kind::Symlink { .. } => 0o777,
-            _ => spec.mode.unwrap_or(item.mode),
-        };
-        Meta {
-            mode,
-            uid,
-            gid,
-            mtime: spec.epoch,
-        }
+    let meta = |mode| Meta {
+        mode,
+        uid,
+        gid,
+        mtime: spec.epoch,
     };
-    let into = spec.dest.ends_with('/') || found.len() > 1;
+    // What was copied gets the owner and the mode override.
+    let copied = |item: &Item| match item.kind {
+        Kind::Symlink { .. } => meta(0o777),
+        _ => meta(spec.mode.unwrap_or(item.mode)),
+    };
+    let into = spec.dest.ends_with('/') || found.len() > 1 || (!dest.is_empty() && spec.below.find(dest) == Found::Dir);
     let mut layer = BTreeMap::new();
+    // Directories the placement needs besides the parents of what it places.
+    let mut needed = Vec::new();
     for source in found {
         match source {
-            Source::Entry { rel, item } => {
+            Source::Entry { name, item } => {
                 let to = if into {
-                    join(dest, rel.rsplit('/').next().unwrap_or(&rel))
+                    needed.push(dest.to_string());
+                    join(dest, name.rsplit('/').next().unwrap_or(&name))
                 } else {
                     dest.to_string()
                 };
                 let meta = copied(&item);
                 layer.insert(to, Entry { kind: item.kind, meta });
             }
-            Source::Dir { rel, mode, items } => {
-                if !dest.is_empty() {
-                    let meta = copied(&Item { kind: Kind::Dir, mode });
-                    layer.insert(dest.to_string(), Entry { kind: Kind::Dir, meta });
-                }
+            Source::Dir { rel, items } => {
+                needed.push(dest.to_string());
                 for (path, item) in items {
                     let below = if rel.is_empty() {
                         path.as_str()
@@ -594,8 +696,28 @@ fn docker_layer(
             }
         }
     }
-    add_parents(&mut layer, None, Meta::root(0o755, spec.epoch));
+    make_missing_dirs(&mut layer, needed, spec.below, meta(0o755));
     Ok(layer)
+}
+
+/// Adds `needed` and the parents of every entry of `layer` as directories with `meta`, unless
+/// the layer has them or they are directories below.
+fn make_missing_dirs(layer: &mut BTreeMap<String, Entry>, needed: Vec<String>, below: &Below, meta: Meta) {
+    let parents: Vec<String> = layer
+        .keys()
+        .flat_map(|p| {
+            p.match_indices('/')
+                .map(|(i, _)| p[..i].to_string())
+                .collect::<Vec<_>>()
+        })
+        .chain(needed)
+        .filter(|p| !p.is_empty())
+        .collect();
+    for p in parents {
+        if !layer.contains_key(&p) && below.find(&p) != Found::Dir {
+            layer.insert(p, Entry { kind: Kind::Dir, meta });
+        }
+    }
 }
 
 /// Writes the inputs layer `spec` describes to `out`.
@@ -703,6 +825,7 @@ mod tests {
             layout: InputsLayout::Tree,
             ignore: IgnoreRules::Potter,
             mode: None,
+            below: &Below::empty(),
         };
         build_inputs(&spec, Vec::new()).map(|(v, _)| v)
     }
@@ -711,13 +834,34 @@ mod tests {
         entries(tar).into_iter().filter(|e| e.1 == 'f').map(|e| e.0).collect()
     }
 
-    /// A `COPY`: docker layout and ignore rules, owned by 1000:1000.
+    /// `path:kind` of every entry.
+    fn entries_of(tar: &[u8]) -> Vec<String> {
+        entries(tar).into_iter().map(|e| format!("{}:{}", e.0, e.1)).collect()
+    }
+
+    /// A `COPY`: docker layout and ignore rules, owned by 1000:1000, over nothing.
     fn docker(
         root: &Path,
         include: &[&str],
         exclude: &[&str],
         dest: &str,
         mode: Option<u32>,
+    ) -> Result<Vec<u8>, BuildError> {
+        docker_with(root, include, exclude, dest, mode, &Below::empty())
+    }
+
+    /// A `COPY` of `include` to `dest` over `below`.
+    fn docker_over(root: &Path, include: &[&str], dest: &str, below: &Below) -> Result<Vec<u8>, BuildError> {
+        docker_with(root, include, &[], dest, None, below)
+    }
+
+    fn docker_with(
+        root: &Path,
+        include: &[&str],
+        exclude: &[&str],
+        dest: &str,
+        mode: Option<u32>,
+        below: &Below,
     ) -> Result<Vec<u8>, BuildError> {
         let include: Vec<String> = include.iter().map(|s| s.to_string()).collect();
         let exclude: Vec<String> = exclude.iter().map(|s| s.to_string()).collect();
@@ -731,6 +875,7 @@ mod tests {
             layout: InputsLayout::Docker,
             ignore: IgnoreRules::Docker,
             mode,
+            below,
         };
         build_inputs(&spec, Vec::new()).map(|(v, _)| v)
     }
@@ -762,7 +907,7 @@ mod tests {
         let t = context(&[("a.txt", "a"), ("b.txt", "b")]);
         assert_eq!(
             listing(&docker(t.path(), &["a.txt"], &[], "/x/b.txt", None).unwrap()),
-            [e("x", 0o755, 0, 'd'), e("x/b.txt", 0o644, 1000, 'f')]
+            [e("x", 0o755, 1000, 'd'), e("x/b.txt", 0o644, 1000, 'f')]
         );
     }
 
@@ -771,12 +916,12 @@ mod tests {
         let t = context(&[("a.txt", "a"), ("b.txt", "b")]);
         assert_eq!(
             listing(&docker(t.path(), &["a.txt"], &[], "/x/", None).unwrap()),
-            [e("x", 0o755, 0, 'd'), e("x/a.txt", 0o644, 1000, 'f')]
+            [e("x", 0o755, 1000, 'd'), e("x/a.txt", 0o644, 1000, 'f')]
         );
         assert_eq!(
             listing(&docker(t.path(), &["a.txt", "b.txt"], &[], "/x", None).unwrap()),
             [
-                e("x", 0o755, 0, 'd'),
+                e("x", 0o755, 1000, 'd'),
                 e("x/a.txt", 0o644, 1000, 'f'),
                 e("x/b.txt", 0o644, 1000, 'f')
             ]
@@ -793,7 +938,8 @@ mod tests {
         assert_eq!(
             listing(&docker(t.path(), &["src"], &[], "/app", None).unwrap()),
             [
-                e("app", 0o750, 1000, 'd'),
+                // `dest` is made as `mkdir -p` makes it; what is inside is copied.
+                e("app", 0o755, 1000, 'd'),
                 e("app/m", 0o750, 1000, 'd'),
                 e("app/m/f", 0o644, 1000, 'f')
             ]
@@ -809,7 +955,7 @@ mod tests {
         assert_eq!(
             listing(&docker(t.path(), &["*.json"], &[], "/d", None).unwrap()),
             [
-                e("d", 0o755, 0, 'd'),
+                e("d", 0o755, 1000, 'd'),
                 e("d/a.json", 0o644, 1000, 'f'),
                 e("d/b.json", 0o644, 1000, 'f')
             ]
@@ -855,14 +1001,138 @@ mod tests {
     }
 
     #[test]
+    fn docker_reincluded_directories_are_copied() {
+        use std::os::unix::fs::PermissionsExt;
+        // Docker's context holds an excluded directory that holds re-included files, with its
+        // own mode: it is copied (owner and mode), not made as a parent.
+        let t = context(&[("docs/keep/a", "a"), ("docs/drop", "d")]);
+        for d in ["docs", "docs/keep"] {
+            std::fs::set_permissions(t.path().join(d), std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let l = listing(&docker(t.path(), &["."], &["docs", "!docs/keep/**"], "/app", None).unwrap());
+        assert_eq!(
+            l,
+            [
+                e("app", 0o755, 1000, 'd'),
+                e("app/docs", 0o750, 1000, 'd'),
+                e("app/docs/keep", 0o750, 1000, 'd'),
+                e("app/docs/keep/a", 0o644, 1000, 'f')
+            ]
+        );
+    }
+
+    #[test]
+    fn docker_directories_below_keep_their_metadata() {
+        let t = context(&[("a.txt", "a"), ("src/f", "f")]);
+        // /tmp exists below: only what is missing is made, with the owner.
+        let tmp = Below::with(&[("tmp", None)]);
+        assert_eq!(
+            listing(&docker_over(t.path(), &["a.txt"], "/tmp/x/", &tmp).unwrap()),
+            [e("tmp/x", 0o755, 1000, 'd'), e("tmp/x/a.txt", 0o644, 1000, 'f')]
+        );
+        // A parent reached through a symlink below is a directory too, and is left alone.
+        let usrmerge = Below::with(&[("usr", None), ("usr/lib", None), ("lib", Some("usr/lib"))]);
+        assert_eq!(
+            listing(&docker_over(t.path(), &["a.txt"], "/lib/a.txt", &usrmerge).unwrap()),
+            [e("lib/a.txt", 0o644, 1000, 'f')]
+        );
+        // A directory source onto an existing directory merges into it.
+        let app = Below::with(&[("app", None)]);
+        assert_eq!(
+            listing(&docker_over(t.path(), &["src"], "/app", &app).unwrap()),
+            [e("app/f", 0o644, 1000, 'f')]
+        );
+    }
+
+    #[test]
+    fn docker_missing_parents_get_the_owner() {
+        let t = context(&[("a.txt", "a")]);
+        assert_eq!(
+            listing(&docker(t.path(), &["a.txt"], &[], "/a/b/c.txt", None).unwrap()),
+            [
+                e("a", 0o755, 1000, 'd'),
+                e("a/b", 0o755, 1000, 'd'),
+                e("a/b/c.txt", 0o644, 1000, 'f')
+            ]
+        );
+    }
+
+    #[test]
+    fn docker_file_into_an_existing_directory() {
+        let t = context(&[("a.txt", "a")]);
+        let app = Below::with(&[("app", None)]);
+        assert_eq!(
+            listing(&docker_over(t.path(), &["a.txt"], "/app", &app).unwrap()),
+            [e("app/a.txt", 0o644, 1000, 'f')]
+        );
+        // Not a directory below: the file becomes `dest`.
+        assert_eq!(
+            listing(&docker_over(t.path(), &["a.txt"], "/app", &Below::empty()).unwrap()),
+            [e("app", 0o644, 1000, 'f')]
+        );
+    }
+
+    #[test]
+    fn docker_symlink_sources_are_followed_inside_the_root() {
+        let t = context(&[("a.txt", "a"), ("src/m/f", "f")]);
+        std::os::unix::fs::symlink("a.txt", t.path().join("link")).unwrap();
+        std::os::unix::fs::symlink("src", t.path().join("dirlink")).unwrap();
+        std::os::unix::fs::symlink("../src/m", t.path().join("src/up")).unwrap();
+        // A file link: the target's content under the link's name.
+        let tar = docker(t.path(), &["link"], &[], "/x/", None).unwrap();
+        assert_eq!(listing(&tar)[1], e("x/link", 0o644, 1000, 'f'));
+        let mut a = ::tar::Archive::new(tar.as_slice());
+        let mut content = String::new();
+        let mut entries = a.entries().unwrap();
+        entries.next();
+        std::io::Read::read_to_string(&mut entries.next().unwrap().unwrap(), &mut content).unwrap();
+        assert_eq!(content, "a");
+        // A directory link: the directory's contents; a symlink inside stays a symlink.
+        let ents = entries_of(&docker(t.path(), &["dirlink"], &[], "/app", None).unwrap());
+        assert_eq!(ents, ["app:d", "app/m:d", "app/m/f:f", "app/up:l"]);
+        // Links on the way are followed too, and a wildcard's matches as well.
+        assert_eq!(
+            files(&docker(t.path(), &["dirlink/m/f"], &[], "/f", None).unwrap()),
+            ["f"]
+        );
+        assert_eq!(
+            files(&docker(t.path(), &["lin*"], &[], "/x/", None).unwrap()),
+            ["x/link"]
+        );
+        // Out of the root: refused.
+        for (name, target) in [("out", "../outside"), ("abs", "/etc/passwd")] {
+            std::os::unix::fs::symlink(target, t.path().join(name)).unwrap();
+            let err = docker(t.path(), &[name], &[], "/x/", None).unwrap_err();
+            assert!(matches!(err, BuildError::SymlinkEscape { .. }), "{err}");
+            assert_eq!(err.exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn docker_sources_with_dotdot_and_braces() {
+        let t = context(&[("a.txt", "a"), ("{a}.txt", "b")]);
+        let err = docker(t.path(), &["../x"], &[], "/x/", None).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        // Braces are literal, as in Go's filepath.Match.
+        assert_eq!(
+            files(&docker(t.path(), &["{a}*"], &[], "/x/", None).unwrap()),
+            ["x/{a}.txt"]
+        );
+        assert_eq!(
+            files(&docker(t.path(), &["{a}.txt"], &[], "/x/", None).unwrap()),
+            ["x/{a}.txt"]
+        );
+    }
+
+    #[test]
     fn mode_override() {
         let t = context(&[("src/m/f", "f"), ("src/g", "g")]);
         let l = listing(&docker(t.path(), &["src"], &[], "/a/b", Some(0o600)).unwrap());
         assert_eq!(
             l,
             [
-                e("a", 0o755, 0, 'd'),
-                e("a/b", 0o600, 1000, 'd'),
+                e("a", 0o755, 1000, 'd'),
+                e("a/b", 0o755, 1000, 'd'),
                 e("a/b/g", 0o600, 1000, 'f'),
                 e("a/b/m", 0o600, 1000, 'd'),
                 e("a/b/m/f", 0o600, 1000, 'f')
@@ -880,6 +1150,7 @@ mod tests {
             layout: InputsLayout::Tree,
             ignore: IgnoreRules::Potter,
             mode: Some(0o600),
+            below: &Below::empty(),
         };
         let l = listing(&build_inputs(&spec, Vec::new()).unwrap().0);
         assert_eq!(
@@ -903,7 +1174,7 @@ mod tests {
         assert_eq!(
             listing(&docker(t.path(), &["run.sh", "key"], &[], "/bin/", None).unwrap()),
             [
-                e("bin", 0o755, 0, 'd'),
+                e("bin", 0o755, 1000, 'd'),
                 e("bin/key", 0o600, 1000, 'f'),
                 e("bin/run.sh", 0o750, 1000, 'f')
             ]
@@ -1016,6 +1287,7 @@ mod tests {
             layout: InputsLayout::Tree,
             ignore: IgnoreRules::Potter,
             mode: None,
+            below: &Below::empty(),
         };
         let (tar, summary) = build_inputs(&spec, Vec::new()).unwrap();
         assert_eq!(summary.files, 2);
@@ -1119,6 +1391,7 @@ mod tests {
             layout: InputsLayout::Tree,
             ignore: IgnoreRules::Potter,
             mode: None,
+            below: &Below::empty(),
         };
         let (tar, _) = build_inputs(&spec, Vec::new()).unwrap();
         assert_eq!(

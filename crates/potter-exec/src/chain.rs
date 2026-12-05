@@ -10,12 +10,12 @@ use kiln_registry::DockerConfig;
 use kiln_store::{Digest, Store};
 use potter_cache::{Entry, ExecutorClass, Index, PotterHome, StepInput, Tenant, base_key, step_key};
 use potter_catalog::{Arch, Location, Resolution, Verified, fetch_layer, is_php_only, resolve};
-use potter_plan::{Base, CacheMount, CatalogRef, Chain, Step, Target};
+use potter_plan::{Base, CacheMount, CatalogRef, Chain, InputsLayout, Step, Target};
 
 use crate::base::{BaseImage, layer_reader, resolve_base};
 use crate::error::{BuildError, io};
 use crate::inputs::{InputsSpec, build_inputs};
-use crate::merge::{LayerOpen, read_file};
+use crate::merge::{Below, LayerOpen, read_file};
 use crate::ns::{StepRun, mount_points, run_step, wrap};
 use crate::sandboxed::SandboxCtx;
 use crate::seal::seal_in_sandbox;
@@ -1067,6 +1067,11 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
             ..
         } => {
             let (uid, gid, _) = ids(who, ctx.store, layers, &format!("step {sname}"))?;
+            // Only the docker layout looks at the filesystem below.
+            let below = match layout {
+                InputsLayout::Docker => Below::of(&openers(ctx.store, layers))?,
+                InputsLayout::Tree => Below::empty(),
+            };
             let spec = InputsSpec {
                 root: source_root,
                 include,
@@ -1077,6 +1082,7 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
                 layout: *layout,
                 ignore: *ignore,
                 mode: *mode,
+                below: &below,
             };
             build_inputs(&spec, file)?.0
         }
@@ -1087,7 +1093,8 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
             ..
         } => {
             let (uid, gid, _) = ids(who, ctx.store, layers, &format!("step {sname}"))?;
-            crate::write::build_write(dirs, files, (uid, gid), epoch(), file)?
+            let below = Below::of(&openers(ctx.store, layers))?;
+            crate::write::build_write(dirs, files, (uid, gid), epoch(), &below, file)?
         }
         Step::CopyFrom {
             from,
@@ -1129,12 +1136,16 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
 }
 
 /// Whether the host can build `step`'s layer before the steps ahead of it run: its owner is
-/// numeric, so no earlier step's `/etc/passwd` can change it.
+/// numeric, so no earlier step's `/etc/passwd` can change it, and it does not look at the
+/// filesystem below it (docker-layout inputs and write steps do), which earlier steps change.
 fn buildable_ahead(step: &Step) -> bool {
     match step {
-        Step::Inputs { owner, .. } | Step::CopyFrom { owner, .. } | Step::Write { owner, .. } => {
-            owner_is_numeric(owner)
+        Step::Inputs {
+            owner,
+            layout: InputsLayout::Tree,
+            ..
         }
+        | Step::CopyFrom { owner, .. } => owner_is_numeric(owner),
         _ => false,
     }
 }

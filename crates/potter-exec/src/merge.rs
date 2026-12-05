@@ -505,6 +505,67 @@ pub fn read_file(layers: &[LayerOpen], path: &str, cap: u64) -> Result<Option<Ve
     Ok(None)
 }
 
+/// What a path is in a merged view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    Missing,
+    Dir,
+    /// A file, a symlink loop, anything but a directory.
+    Other,
+}
+
+/// The merged view of the layers below a step, asked what is at a path, with every symlink on
+/// the way followed (as a `mkdir -p` or a copy into the image would).
+pub struct Below {
+    map: BTreeMap<String, Node>,
+}
+
+impl Below {
+    /// Nothing below: every path but `/` is missing.
+    pub fn empty() -> Self {
+        Below { map: BTreeMap::new() }
+    }
+
+    /// The merged view of `layers`, bottom first.
+    pub fn of(layers: &[LayerOpen]) -> Result<Self, BuildError> {
+        Ok(Below { map: merged(layers)? })
+    }
+
+    /// What `path` (relative to `/`; a leading `/` is ignored) is.
+    pub fn find(&self, path: &str) -> Found {
+        match resolve(&self.map, path) {
+            None => Found::Other,
+            Some(r) if r.is_empty() => Found::Dir,
+            Some(r) => match self.map.get(&r) {
+                Some(Node { kind: Kind::Dir, .. }) => Found::Dir,
+                Some(_) => Found::Other,
+                None => Found::Missing,
+            },
+        }
+    }
+
+    /// A view holding directories, and symlinks where a target is given, for tests.
+    #[cfg(test)]
+    pub(crate) fn with(entries: &[(&str, Option<&str>)]) -> Self {
+        let map = entries
+            .iter()
+            .map(|(path, link)| {
+                let kind = link.map_or(Kind::Dir, |t| Kind::Symlink(t.to_string()));
+                let node = Node {
+                    kind,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    from: 0,
+                    xattrs: Vec::new(),
+                };
+                (path.trim_matches('/').to_string(), node)
+            })
+            .collect();
+        Below { map }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use kiln_erofs::testtar::{Opts, TarBuilder};
