@@ -1,8 +1,11 @@
 //! Word expansion for Dockerfile instruction arguments, following BuildKit's
 //! `frontend/dockerfile/shell/lex.go` (`ProcessWord` / `ProcessWords`) for the default syntax.
 //!
-//! Supported: `$NAME`, `${NAME}`, `${NAME:-w}`, `${NAME-w}`, `${NAME:+w}`, `${NAME+w}` (words nest), single
-//! quotes, double quotes and the escape character. Every other `${NAME<modifier>...}` form is an error.
+//! Supported: `$NAME`, `${NAME}`, `${NAME:-w}`, `${NAME-w}`, `${NAME:+w}`, `${NAME+w}`, `${NAME?w}`,
+//! `${NAME:?w}`, `${NAME#p}`, `${NAME##p}`, `${NAME%p}`, `${NAME%%p}`, `${NAME/p/r}`, `${NAME//p/r}` (words
+//! nest), single quotes, double quotes and the escape character. Every other `${NAME<modifier>...}` form is an
+//! error, as in lex.go. Variable names follow lex.go's `processName`: a digit run, one special parameter
+//! (`@ * # ? - $ !`), or letters, digits and `_` (ASCII digits only; lex.go also accepts other Unicode digits).
 
 use std::collections::BTreeMap;
 
@@ -42,15 +45,16 @@ impl Vars {
 pub(crate) fn expand(word: &str, vars: &Vars, escape: char) -> Result<String, String> {
     let mut s = Scanner::new(word, vars, escape);
     let mut out = Out::new(false);
-    s.run(false, false, &mut out)?;
+    s.run(None, false, false, &mut out)?;
     Ok(out.cur)
 }
 
-/// Split `text` on unquoted whitespace and expand every word. Unquoted variable values are split too.
+/// Split `text` on unquoted whitespace and expand every word. Unquoted variable values are split too, and
+/// words that expand to nothing are dropped.
 pub(crate) fn expand_words(text: &str, vars: &Vars, escape: char) -> Result<Vec<String>, String> {
     let mut s = Scanner::new(text, vars, escape);
     let mut out = Out::new(true);
-    s.run(false, false, &mut out)?;
+    s.run(None, false, false, &mut out)?;
     out.flush();
     Ok(out.words)
 }
@@ -72,13 +76,11 @@ pub(crate) fn predefined(platform: &str) -> BTreeMap<String, String> {
     m
 }
 
-/// Accumulates output: one string, or a list of words when splitting.
+/// Accumulates output: one string, or a list of words when splitting (lex.go's `wordsStruct`).
 struct Out {
     split: bool,
     words: Vec<String>,
     cur: String,
-    /// A word is in progress (distinguishes an empty quoted word from nothing).
-    started: bool,
 }
 
 impl Out {
@@ -87,30 +89,29 @@ impl Out {
             split,
             words: Vec::new(),
             cur: String::new(),
-            started: false,
         }
     }
 
-    fn lit(&mut self, c: char) {
-        self.cur.push(c);
-        self.started = true;
-    }
-
-    fn flush(&mut self) {
-        if self.started {
-            self.words.push(std::mem::take(&mut self.cur));
-            self.started = false;
+    /// An ordinary character: whitespace ends the word when splitting.
+    fn ch(&mut self, c: char) {
+        if self.split && c.is_whitespace() {
+            self.flush();
+        } else {
+            self.cur.push(c);
         }
     }
 
-    /// Text from an unquoted expansion: splits on whitespace when splitting.
+    /// Text from an unquoted expansion: split on whitespace when splitting.
     fn expanded(&mut self, s: &str) {
         for c in s.chars() {
-            if self.split && c.is_whitespace() {
-                self.flush();
-            } else {
-                self.lit(c);
-            }
+            self.ch(c);
+        }
+    }
+
+    /// Only non-empty words are emitted.
+    fn flush(&mut self) {
+        if !self.cur.is_empty() {
+            self.words.push(std::mem::take(&mut self.cur));
         }
     }
 }
@@ -122,8 +123,12 @@ struct Scanner<'a> {
     escape: char,
 }
 
-fn is_name_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+fn is_special_param(c: char) -> bool {
+    matches!(c, '@' | '*' | '#' | '?' | '-' | '$' | '!' | '0')
+}
+
+fn unsupported(op: &str) -> String {
+    format!("unsupported modifier ({op}) in substitution")
 }
 
 impl<'a> Scanner<'a> {
@@ -148,142 +153,417 @@ impl<'a> Scanner<'a> {
         c
     }
 
-    /// Scan words into `out`. With `in_brace`, stop after the closing `}` (an unterminated `${` is an error).
-    /// `in_dq` marks a `${...}` nested in double quotes, where `'` is an ordinary character.
-    fn run(&mut self, in_brace: bool, in_dq: bool, out: &mut Out) -> Result<(), String> {
-        while let Some(c) = self.next() {
+    /// lex.go `processStopOn`. Scan into `out` until `stop` (consumed) or the end of input. `raw` keeps escape
+    /// syntax in the result; `preserve` doubles escapes inside quoted patterns.
+    fn run(&mut self, stop: Option<char>, raw: bool, preserve: bool, out: &mut Out) -> Result<(), String> {
+        while let Some(c) = self.peek() {
+            if Some(c) == stop {
+                self.pos += 1;
+                return Ok(());
+            }
             match c {
-                '}' if in_brace => return Ok(()),
-                '\'' if !in_dq => {
-                    out.started = true;
-                    loop {
-                        match self.next() {
-                            Some('\'') => break,
-                            Some(c) => out.cur.push(c),
-                            None => return Err("unterminated single quote".into()),
+                '$' => {
+                    let v = self.dollar()?;
+                    out.expanded(&v);
+                }
+                '<' => {
+                    self.pos += 1;
+                    out.cur.push('<');
+                    if self.peek() == Some('<') {
+                        self.pos += 1;
+                        out.cur.push('<');
+                        while let Some(w @ ('\t' | '\r' | ' ')) = self.peek() {
+                            out.cur.push(w);
+                            self.pos += 1;
                         }
                     }
                 }
-                '"' => {
-                    out.started = true;
-                    self.double_quoted(out)?;
+                '\'' => {
+                    let v = self.single_quoted(preserve)?;
+                    out.cur.push_str(&v);
                 }
-                '$' => self.dollar(false, in_dq, out)?,
-                c if c == self.escape => {
-                    // A trailing escape char is dropped.
-                    if let Some(n) = self.next() {
-                        out.lit(n);
+                '"' => {
+                    let v = self.double_quoted(raw)?;
+                    out.cur.push_str(&v);
+                }
+                _ => {
+                    self.pos += 1;
+                    if c == self.escape {
+                        if raw {
+                            out.cur.push(c);
+                        }
+                        // A trailing escape char is dropped.
+                        match self.next() {
+                            Some(n) => out.cur.push(n),
+                            None => break,
+                        }
+                    } else {
+                        out.ch(c);
                     }
                 }
-                c if c.is_whitespace() && out.split && !in_brace => out.flush(),
-                c => out.lit(c),
             }
         }
-        if in_brace {
-            return Err("unterminated ${ in substitution".into());
+        match stop {
+            Some(s) => Err(format!("unexpected end of statement while looking for matching {s}")),
+            None => Ok(()),
         }
-        Ok(())
     }
 
-    fn double_quoted(&mut self, out: &mut Out) -> Result<(), String> {
+    /// Run a nested scan to `stop` into a fresh string; an error at the end of input reports `eof_msg`.
+    fn sub(&mut self, stop: char, raw: bool, preserve: bool, eof_msg: &str) -> Result<String, String> {
+        let mut o = Out::new(false);
+        match self.run(Some(stop), raw, preserve, &mut o) {
+            Ok(()) => Ok(o.cur),
+            Err(_) if self.peek().is_none() => Err(eof_msg.to_string()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn single_quoted(&mut self, preserve: bool) -> Result<String, String> {
+        self.pos += 1;
+        let mut r = String::new();
         loop {
             match self.next() {
-                None => return Err("unterminated double quote".into()),
-                Some('"') => return Ok(()),
-                Some('$') => self.dollar(true, true, out)?,
-                Some(c) if c == self.escape => match self.next() {
-                    // Only these are escapable inside double quotes; otherwise the escape char stays.
-                    Some(n) if n == '"' || n == '$' || n == self.escape => out.cur.push(n),
-                    Some(n) => {
-                        out.cur.push(self.escape);
-                        out.cur.push(n);
+                None => return Err("unexpected end of statement while looking for matching single-quote".into()),
+                Some('\'') => return Ok(r),
+                Some(c) => {
+                    if preserve && c == self.escape {
+                        r.push(c);
                     }
-                    None => out.cur.push(self.escape),
-                },
-                Some(c) => out.cur.push(c),
+                    r.push(c);
+                }
             }
         }
     }
 
-    /// Handle what follows a `$`. `quoted` values are not split.
-    fn dollar(&mut self, quoted: bool, in_dq: bool, out: &mut Out) -> Result<(), String> {
-        if self.peek() == Some('{') {
-            self.pos += 1;
-            return self.braced(quoted, in_dq, out);
+    fn double_quoted(&mut self, raw: bool) -> Result<String, String> {
+        self.pos += 1;
+        let mut r = String::new();
+        loop {
+            match self.peek() {
+                None => return Err("unexpected end of statement while looking for matching double-quote".into()),
+                Some('"') => {
+                    self.pos += 1;
+                    return Ok(r);
+                }
+                Some('$') => r.push_str(&self.dollar()?),
+                Some(_) => {
+                    let Some(mut c) = self.next() else { continue };
+                    if c == self.escape {
+                        match self.peek() {
+                            None => continue,
+                            Some(n) if n == '"' || n == '$' || n == self.escape => {
+                                if raw {
+                                    r.push(c);
+                                }
+                                c = n;
+                                self.pos += 1;
+                            }
+                            // Other escapes stay as-is; patterns need the escape doubled.
+                            Some(_) if raw => r.push(c),
+                            Some(_) => {}
+                        }
+                    }
+                    r.push(c);
+                }
+            }
         }
-        let start = self.pos;
-        while self.peek().is_some_and(is_name_char) {
-            self.pos += 1;
-        }
-        if start == self.pos {
-            out.lit('$');
-            return Ok(());
-        }
-        let name: String = self.chars[start..self.pos].iter().collect();
-        let value = self.vars.get(&name).unwrap_or("").to_string();
-        emit(out, &value, quoted);
-        Ok(())
     }
 
-    fn braced(&mut self, quoted: bool, in_dq: bool, out: &mut Out) -> Result<(), String> {
-        let start = self.pos;
-        while self.peek().is_some_and(is_name_char) {
+    /// lex.go `processName`.
+    fn name(&mut self) -> String {
+        let mut name = String::new();
+        if let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                while let Some(d) = self.peek().filter(char::is_ascii_digit) {
+                    name.push(d);
+                    self.pos += 1;
+                }
+                return name;
+            }
+            if is_special_param(c) {
+                self.pos += 1;
+                return c.to_string();
+            }
+        }
+        while let Some(c) = self
+            .peek()
+            .filter(|c| c.is_alphabetic() || c.is_ascii_digit() || *c == '_')
+        {
+            name.push(c);
             self.pos += 1;
         }
-        let name: String = self.chars[start..self.pos].iter().collect();
-        if name.is_empty() {
-            return Err("bad substitution: missing variable name after ${".into());
-        }
-        let value = self.vars.get(&name);
-        let op = match self.next() {
-            Some('}') => {
-                let v = value.unwrap_or("").to_string();
-                emit(out, &v, quoted);
-                return Ok(());
+        name
+    }
+
+    fn var(&self, name: &str) -> Option<&'a str> {
+        self.vars.get(name)
+    }
+
+    /// lex.go `processDollar`; the scanner is at the `$`.
+    fn dollar(&mut self) -> Result<String, String> {
+        self.pos += 1;
+        if self.peek() != Some('{') {
+            let name = self.name();
+            if name.is_empty() {
+                return Ok("$".into());
             }
-            Some(':') => match self.next() {
-                Some(m @ ('-' | '+')) => (true, m),
-                Some(m) => return Err(unsupported(&name, &format!(":{m}"))),
-                None => return Err("unterminated ${ in substitution".into()),
-            },
-            Some(m @ ('-' | '+')) => (false, m),
-            Some(m) => return Err(unsupported(&name, &m.to_string())),
-            None => return Err("unterminated ${ in substitution".into()),
-        };
-        let mut word = Out::new(false);
-        self.run(true, in_dq || quoted, &mut word)?;
-        let (colon, kind) = op;
-        let set = if colon {
-            value.is_some_and(|v| !v.is_empty())
+            return Ok(self.var(&name).unwrap_or("").to_string());
+        }
+        self.pos += 1;
+        match self.peek() {
+            None => return Err("syntax error: missing '}'".into()),
+            Some('{' | '}' | ':') => return Err("syntax error: bad substitution".into()),
+            _ => {}
+        }
+        let name = self.name();
+        let mut ch = self.next();
+        let mut chs = ch.map(String::from).unwrap_or_default();
+        let mut null_is_unset = false;
+        if ch == Some('}') {
+            return Ok(self.var(&name).unwrap_or("").to_string());
+        }
+        if ch == Some(':') {
+            null_is_unset = true;
+            ch = self.next();
+            if let Some(c) = ch {
+                chs.push(c);
+            }
+        }
+        match ch {
+            Some(c @ ('+' | '-' | '?' | '#' | '%')) => {
+                let raw = c == '#' || c == '%';
+                if null_is_unset && raw {
+                    return Err(unsupported(&chs));
+                }
+                let mut word = self.sub('}', raw, raw, "syntax error: missing '}'")?;
+                let value = self.var(&name);
+                let unset = value.is_none() || (null_is_unset && value == Some(""));
+                match c {
+                    '-' => Ok(if unset { word } else { value.unwrap_or("").to_string() }),
+                    '+' => Ok(if unset { String::new() } else { word }),
+                    '?' => {
+                        if unset {
+                            let what = if value.is_none() { "unset" } else { "empty" };
+                            if word.is_empty() {
+                                word = format!("is not allowed to be {what}");
+                            }
+                            Err(format!("{name}: {word}"))
+                        } else {
+                            Ok(value.unwrap_or("").to_string())
+                        }
+                    }
+                    _ => {
+                        // # and % trim the shortest match; ## and %% the longest.
+                        let greedy = word.starts_with(c);
+                        if greedy {
+                            word.remove(0);
+                        }
+                        let value = value.unwrap_or("");
+                        if c == '%' {
+                            trim_suffix(&word, value, greedy)
+                        } else {
+                            trim_prefix(&word, value, greedy)
+                        }
+                    }
+                }
+            }
+            Some('/') if !null_is_unset => {
+                let replace_all = self.peek() == Some('/');
+                if replace_all {
+                    self.pos += 1;
+                }
+                let pattern = self.sub('/', true, true, "syntax error: missing '/' in ${}")?;
+                let replacement = self.sub('}', true, false, "syntax error: missing '}'")?;
+                let value = self.var(&name).unwrap_or("");
+                let pat =
+                    parse_pattern(&pattern).map_err(|e| format!("invalid pattern ({pattern}) in substitution: {e}"))?;
+                Ok(replace(&pat, value, &replacement, replace_all))
+            }
+            _ => Err(unsupported(&chs)),
+        }
+    }
+}
+
+/// One element of a shell pattern (no bracket expressions).
+enum Pat {
+    Star,
+    Any,
+    Lit(char),
+}
+
+/// lex.go `convertShellPatternToRegex`, as a token list.
+fn parse_pattern(pattern: &str) -> Result<Vec<Pat>, String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        match c {
+            '*' => out.push(Pat::Star),
+            '?' => out.push(Pat::Any),
+            '\\' => {
+                // `\}` and `\/` only protect the delimiter; the escape is not part of the pattern.
+                if matches!(chars.get(i), Some('}' | '/')) {
+                    continue;
+                }
+                match chars.get(i) {
+                    Some(&t @ ('*' | '?' | '\\')) => {
+                        out.push(Pat::Lit(t));
+                        i += 1;
+                    }
+                    Some(t) => return Err(format!("invalid escape '\\{t}'")),
+                    None => return Err("invalid escape '\\'".into()),
+                }
+            }
+            c => out.push(Pat::Lit(c)),
+        }
+    }
+    Ok(out)
+}
+
+/// Match `pat` at `ti` with Perl-style preference (lazy or greedy stars, as lex.go's regexes); `?` and `*` do
+/// not match a newline (Go's `.`). Returns the end of the match.
+fn match_at(pat: &[Pat], text: &[char], ti: usize, greedy: bool) -> Option<usize> {
+    let Some((first, rest)) = pat.split_first() else {
+        return Some(ti);
+    };
+    match first {
+        Pat::Lit(c) => (text.get(ti) == Some(c)).then(|| match_at(rest, text, ti + 1, greedy))?,
+        Pat::Any => (text.get(ti).is_some_and(|&c| c != '\n')).then(|| match_at(rest, text, ti + 1, greedy))?,
+        Pat::Star => {
+            let max = text[ti.min(text.len())..].iter().take_while(|&&c| c != '\n').count();
+            if greedy {
+                (0..=max).rev().find_map(|n| match_at(rest, text, ti + n, greedy))
+            } else {
+                (0..=max).find_map(|n| match_at(rest, text, ti + n, greedy))
+            }
+        }
+    }
+}
+
+fn trim_prefix(word: &str, value: &str, greedy: bool) -> Result<String, String> {
+    let pat = parse_pattern(word).map_err(|e| format!("invalid pattern ({word}) in substitution: {e}"))?;
+    let text: Vec<char> = value.chars().collect();
+    Ok(match match_at(&pat, &text, 0, greedy) {
+        Some(end) => text[end..].iter().collect(),
+        None => value.to_string(),
+    })
+}
+
+/// Reverse a pattern without reversing its escape pairs (`a\*c` becomes `c\*a`).
+fn reverse_pattern(pattern: &str) -> String {
+    let p: Vec<char> = pattern.chars().collect();
+    let mut out = vec!['\0'; p.len()];
+    let mut i = 0;
+    while i < p.len() {
+        let out_idx = p.len() - 1 - i;
+        if p[i] == '\\' && i != p.len() - 1 {
+            out[out_idx - 1] = p[i];
+            out[out_idx] = p[i + 1];
+            i += 2;
         } else {
-            value.is_some()
-        };
-        let result = match (kind, set) {
-            ('-', true) => value.unwrap_or("").to_string(),
-            ('-', false) | ('+', true) => word.cur,
-            _ => String::new(),
-        };
-        emit(out, &result, quoted);
-        Ok(())
+            out[out_idx] = p[i];
+            i += 1;
+        }
     }
+    out.into_iter().collect()
 }
 
-fn emit(out: &mut Out, value: &str, quoted: bool) {
-    if quoted {
-        out.cur.push_str(value);
-        out.started = true;
-    } else {
-        out.expanded(value);
-    }
+fn trim_suffix(pattern: &str, value: &str, greedy: bool) -> Result<String, String> {
+    // Search the reversed value with the reversed pattern, as lex.go does, to find the rightmost match.
+    let reversed: String = value.chars().rev().collect();
+    let trimmed = trim_prefix(&reverse_pattern(pattern), &reversed, greedy)?;
+    Ok(trimmed.chars().rev().collect())
 }
 
-fn unsupported(name: &str, op: &str) -> String {
-    format!("unsupported variable substitution `${{{name}{op}...}}`; only :-, -, :+ and + are supported")
+/// Go's `regexp.Expand` on a template with no capture groups: `$$` is `$`, a valid `$name` or `${name}` is
+/// empty, anything else is literal.
+fn expand_template(t: &str) -> String {
+    let c: Vec<char> = t.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] != '$' {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        let is_name = |ch: char| ch.is_alphanumeric() || ch == '_';
+        match c.get(i + 1) {
+            Some('$') => {
+                out.push('$');
+                i += 2;
+            }
+            Some('{') => {
+                let end = c[i + 2..].iter().position(|&ch| ch == '}').map(|e| i + 2 + e);
+                match end {
+                    Some(e) if e > i + 2 && c[i + 2..e].iter().all(|&ch| is_name(ch)) => i = e + 1,
+                    _ => {
+                        out.push('$');
+                        i += 1;
+                    }
+                }
+            }
+            Some(&ch) if is_name(ch) => {
+                i += 1;
+                while i < c.len() && is_name(c[i]) {
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push('$');
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `regexp.ReplaceAllString` / first-match replacement of a greedy, unanchored shell pattern.
+fn replace(pat: &[Pat], value: &str, replacement: &str, all: bool) -> String {
+    let text: Vec<char> = value.chars().collect();
+    let find = |from: usize| (from..=text.len()).find_map(|s| match_at(pat, &text, s, true).map(|e| (s, e)));
+    let repl = expand_template(replacement);
+    let mut out = String::new();
+    if !all {
+        return match find(0) {
+            Some((s, e)) => {
+                out.extend(&text[..s]);
+                out.push_str(&repl);
+                out.extend(&text[e..]);
+                out
+            }
+            None => value.to_string(),
+        };
+    }
+    let (mut last_end, mut search) = (0, 0);
+    while search <= text.len() {
+        let Some((s, e)) = find(search) else { break };
+        out.extend(&text[last_end..s]);
+        if e > last_end || s == 0 {
+            out.push_str(&repl);
+        }
+        last_end = e;
+        let width = usize::from(search < text.len());
+        if search + width > e {
+            search += width;
+        } else if search + 1 > e {
+            search += 1;
+        } else {
+            search = e;
+        }
+    }
+    out.extend(&text[last_end..]);
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Env<'a> = &'a [(&'a str, &'a str)];
 
     fn v(pairs: &[(&str, &str)]) -> Vars {
         Vars::from_pairs(pairs.iter().copied())
@@ -291,6 +571,10 @@ mod tests {
 
     fn ex(w: &str, vars: &Vars) -> String {
         expand(w, vars, '\\').unwrap()
+    }
+
+    fn lex_env() -> Vars {
+        v(&[("PWD", "/home"), ("SHELL", "bash"), ("KOREAN", "한국어"), ("NULL", "")])
     }
 
     #[test]
@@ -301,7 +585,6 @@ mod tests {
         assert_eq!(ex("x${A}y", &vars), "x1y");
         assert_eq!(ex("$B", &vars), "");
         assert_eq!(ex("$", &vars), "$");
-        assert_eq!(ex("a$-b", &vars), "a$-b");
     }
 
     #[test]
@@ -329,16 +612,229 @@ mod tests {
         assert_eq!(ex("\\$A", &vars), "$A");
         assert_eq!(expand("`$A", &vars, '`').unwrap(), "$A");
         assert_eq!(ex("\"a\\\"b\\$c\\d\"", &vars), "a\"b$c\\d");
-        assert_eq!(ex("\"${U:-it's}\"", &vars), "it's");
+    }
+
+    /// `'` inside `${..}` nested in double quotes is a single quote, as in lex.go.
+    #[test]
+    fn single_quote_inside_nested_braces_is_a_quote() {
+        let vars = Vars::new();
+        assert!(expand("\"${U:-it's}\"", &vars, '\\').is_err());
+        assert_eq!(ex("\"${U:-'a b'}\"", &vars), "a b");
+    }
+
+    /// lex.go's own `envVarTest` vectors (env PWD, SHELL, KOREAN, NULL); `None` expects an error.
+    #[test]
+    fn lex_go_env_var_vectors() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("hello", Some("hello")),
+            ("he'll'o", Some("hello")),
+            ("he'llo", None),
+            (r"he\'llo", Some("he'llo")),
+            (r"he\\'llo", None),
+            (r"abc\tdef", Some("abctdef")),
+            (r#""abc\tdef""#, Some(r"abc\tdef")),
+            (r#""abc\\tdef""#, Some(r"abc\tdef")),
+            (r"'abc\tdef'", Some(r"abc\tdef")),
+            (r"hello\", Some("hello")),
+            (r"hello\\", Some(r"hello\")),
+            (r#""hello"#, None),
+            (r#""hello\""#, None),
+            (r#""hel'lo""#, Some("hel'lo")),
+            ("'hello", None),
+            (r"'hello\'", Some(r"hello\")),
+            (r"'hello\\there'", Some(r"hello\\there")),
+            (r#""''""#, Some("''")),
+            ("$.", Some("$.")),
+            ("he$1x", Some("hex")),
+            ("he$.x", Some("he$.x")),
+            ("he$pwd.", Some("he.")),
+            ("he$PWD", Some("he/home")),
+            (r"he\$PWD", Some("he$PWD")),
+            (r"he\\$PWD", Some(r"he\/home")),
+            (r#""he\$PWD""#, Some("he$PWD")),
+            (r#""he\\$PWD""#, Some(r"he\/home")),
+            (r"\${}", Some("${}")),
+            (r"he\${}xx", Some("he${}xx")),
+            ("${}", None),
+            ("he${}xx", None),
+            ("he${hi}xx", Some("hexx")),
+            ("he${.}", None),
+            ("he${XXX:-000}xx", Some("he000xx")),
+            ("he${PWD:-000}xx", Some("he/homexx")),
+            ("he${XXX:-${PWD:-yyy}}xx", Some("he/homexx")),
+            ("he${XXX:-${YYY:-yyy}}xx", Some("heyyyxx")),
+            ("he${XXX:YYY}", None),
+            ("he${XXX?}", None),
+            ("he${XXX:?}", None),
+            ("he${PWD?}", Some("he/home")),
+            ("he${PWD:?}", Some("he/home")),
+            ("he${NULL?}", Some("he")),
+            ("he${NULL:?}", None),
+            ("he${XXX:+${PWD}}xx", Some("hexx")),
+            ("he${PWD:+${SHELL}}xx", Some("hebashxx")),
+            ("'he${XX}'", Some("he${XX}")),
+            (r#""he'$PWD'""#, Some("he'/home'")),
+            (r#"'\$PWD'"#, Some(r"\$PWD")),
+            ("he${PWD", None),
+            ("he${PWD:=000}xx", None),
+            ("he${PWD:+${PWD}:}xx", Some("he/home:xx")),
+            (r"he${XXX:-\$PWD:}xx", Some("he$PWD:xx")),
+            (r"he${XXX:-\${PWD}z}xx", Some("he${PWDz}xx")),
+            ("안'녕'하세요", Some("안녕하세요")),
+            ("안녕$1x", Some("안녕x")),
+            ("안녕${XXX:-\\${PWD}z}xx", Some("안녕${PWDz}xx")),
+            ("안녕$KOREAN", Some("안녕한국어")),
+            ("$KOREAN", Some("한국어")),
+            ("${{aaa}", None),
+            ("${aaa}}", Some("}")),
+            ("${aaa", None),
+            ("${aaa:-bbb}}", Some("bbb}")),
+            ("${aaa:-bbb", None),
+            ("${aaa:-${bbb:-ccc}}", Some("ccc")),
+            ("${aaa:-bbb ${foo}", None),
+            ("${aaa:-bbb {foo}", Some("bbb {foo")),
+            ("${:}", None),
+            ("${:-bbb}", None),
+            ("${:+bbb}", None),
+            ("$1", Some("")),
+            ("${1:+bbb}", Some("")),
+            ("${1:-bbb}", Some("bbb")),
+            ("$999aaa", Some("aaa")),
+            ("${999:-bbb}aaa", Some("bbbaaa")),
+            ("$001", Some("")),
+            ("$001aaa", Some("aaa")),
+            ("${001:-bbb}aaa", Some("bbbaaa")),
+            ("$@", Some("")),
+            ("${@:-bbb}", Some("bbb")),
+            ("$@@@", Some("@@")),
+            ("$@aaa", Some("aaa")),
+            ("${@}aaa", Some("aaa")),
+            ("$*", Some("")),
+            ("$#", Some("")),
+            ("${#:-bbb}", Some("bbb")),
+            ("$?", Some("")),
+            ("$-", Some("")),
+            ("a$-b", Some("ab")),
+            ("$$", Some("")),
+            ("${$:-bbb}", Some("bbb")),
+            ("$!", Some("")),
+            ("${!:+bbb}", Some("")),
+            ("$0", Some("")),
+            ("${0:-bbb}", Some("bbb")),
+        ];
+        let vars = lex_env();
+        for (input, want) in cases {
+            let got = expand(input, &vars, '\\');
+            match want {
+                Some(w) => assert_eq!(got.as_deref(), Ok(*w), "input {input:?}"),
+                None => assert!(got.is_err(), "input {input:?} gave {got:?}"),
+            }
+        }
     }
 
     #[test]
-    fn unsupported_modifier_is_an_error() {
-        let vars = v(&[("A", "1")]);
-        let e = expand("${A:?x}", &vars, '\\').unwrap_err();
-        assert!(e.contains("${A:?"), "{e}");
-        let e = expand("${A/x/y}", &vars, '\\').unwrap_err();
-        assert!(e.contains("${A/"), "{e}");
+    fn mandatory_forms_carry_their_message() {
+        let msg = "${VAR:?message here$ARG}";
+        let nomsg = "${VAR?message here$ARG}";
+        let set = v(&[("VAR", "plain"), ("ARG", "x")]);
+        let empty = v(&[("VAR", ""), ("ARG", "x")]);
+        let unset = v(&[("ARG", "x")]);
+        assert_eq!(ex(msg, &set), "plain");
+        assert!(expand(msg, &empty, '\\').unwrap_err().contains("message herex"));
+        assert!(expand(msg, &unset, '\\').unwrap_err().contains("message herex"));
+        assert_eq!(ex(nomsg, &set), "plain");
+        assert_eq!(ex(nomsg, &empty), "");
+        assert!(expand(nomsg, &unset, '\\').unwrap_err().contains("message herex"));
+        let e = expand("${X?}", &unset, '\\').unwrap_err();
+        assert!(e.contains("X: is not allowed to be unset"), "{e}");
+        let e = expand("${VAR:?}", &empty, '\\').unwrap_err();
+        assert!(e.contains("VAR: is not allowed to be empty"), "{e}");
+    }
+
+    #[test]
+    fn trim_and_replace_vectors() {
+        let cases: &[(&str, Env, Option<&str>)] = &[
+            (r"${FOO#()[]{\}^$.\*\?|\\}", &[("FOO", r"()[]{}^$.*?|\x")], Some("x")),
+            (r"${FOO%%\**}", &[("FOO", "xx**")], Some("xx")),
+            ("${FOO#*x*y}", &[("FOO", "xxyy")], Some("y")),
+            ("${FOO#*}", &[("FOO", "xxyy")], Some("xxyy")),
+            ("${FOO#$BAR}", &[("FOO", "xxyy"), ("BAR", "x")], Some("xyy")),
+            ("${FOO#$BAR}", &[("FOO", "xxyy"), ("BAR", "")], Some("xxyy")),
+            ("${FOO#}", &[("FOO", "xxyy")], Some("xxyy")),
+            ("${FOO##*x}", &[("FOO", "xxyy")], Some("yy")),
+            ("${FOO##}", &[("FOO", "xxyy")], Some("xxyy")),
+            (r"${FOO#?\?}", &[("FOO", "???y")], Some("?y")),
+            (r#"${FOO#"a\b"}"#, &[("FOO", r"a\bc")], Some("c")),
+            (r"${FOO#'a\b'}", &[("FOO", r"a\bc")], Some("c")),
+            ("${ABC:-.}${FOO%x}${ABC:-.}", &[("FOO", "xxyy")], Some(".xxyy.")),
+            (r"${FOO%%\**\*}", &[("FOO", "a***yy*")], Some("a")),
+            ("${FOO%y}", &[("FOO", "xxyy")], Some("xxy")),
+            ("${FOO%}", &[("FOO", "xxyy")], Some("xxyy")),
+            ("${FOO%%$BAR}", &[("FOO", "xxyy"), ("BAR", "")], Some("xxyy")),
+            ("${FOO:#}", &[], None),
+            ("${FOO:##}", &[], None),
+            ("${FOO:%}", &[], None),
+            ("${FOO:%%}", &[], None),
+            ("${FOO=:aaa}", &[("FOO", "")], None),
+            ("${FOO=}", &[], None),
+            (
+                "${FOO/$NEEDLE/.} - ${FOO//$NEEDLE/.}",
+                &[("FOO", "/foo*/*/*.txt"), ("NEEDLE", r"\*/")],
+                Some("/foo.*/*.txt - /foo..*.txt"),
+            ),
+            (
+                "${FOO/$NEEDLE/} - ${FOO//$NEEDLE/}",
+                &[("FOO", "/tmp/tmp/bar.txt"), ("NEEDLE", "/tmp")],
+                Some("/tmp/bar.txt - /bar.txt"),
+            ),
+            (
+                "${FOO/$NEEDLE/$REPLACEMENT} - ${FOO//$NEEDLE/$REPLACEMENT}",
+                &[("FOO", "/a/foo/b/c.txt"), ("NEEDLE", "/?/"), ("REPLACEMENT", "/")],
+                Some("/foo/b/c.txt - /foo/c.txt"),
+            ),
+            (
+                "${FOO/$NEEDLE/$REPLACEMENT}",
+                &[
+                    ("FOO", "http://google.de"),
+                    ("NEEDLE", "http://"),
+                    ("REPLACEMENT", "https://"),
+                ],
+                Some("https://google.de"),
+            ),
+            (r"${FOO//\//\/}", &[("FOO", "/tmp/foo.txt")], Some(r"\/tmp\/foo.txt")),
+            ("${FOO/$BAR/ww}", &[("FOO", "xxyy"), ("BAR", "")], Some("wwxxyy")),
+            ("${FOO//ww}", &[("FOO", "xxyy")], None),
+            ("${FOO//}", &[("FOO", "xxyy")], None),
+            ("${FOO///}", &[("FOO", "xxyy")], Some("xxyy")),
+            ("${FOO///}", &[], Some("")),
+            ("${FOO/b*r/X}", &[("FOO", "foobarbaz")], Some("fooXbaz")),
+            ("${FOO//o/0}", &[("FOO", "foo")], Some("f00")),
+        ];
+        for (input, env, want) in cases {
+            let vars = v(env);
+            let got = expand(input, &vars, '\\');
+            match want {
+                Some(w) => assert_eq!(got.as_deref(), Ok(*w), "input {input:?}"),
+                None => assert!(got.is_err(), "input {input:?} gave {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_pattern_keeps_escape_pairs() {
+        assert_eq!(reverse_pattern(r"a\*c"), r"c\*a");
+        assert_eq!(reverse_pattern(r"\\\ab"), r"b\a\\");
+        assert_eq!(reverse_pattern(r"ab\"), r"\ba");
+        assert_eq!(reverse_pattern("👽\\🚀🖖"), "🖖\\🚀👽");
+        assert_eq!(reverse_pattern(r"\\b"), r"b\\");
+        assert_eq!(reverse_pattern(""), "");
+    }
+
+    #[test]
+    fn invalid_patterns_are_errors() {
+        for p in [r"\", r"\x", r"\\\"] {
+            assert!(parse_pattern(p).is_err(), "{p:?}");
+        }
     }
 
     #[test]
@@ -357,8 +853,50 @@ mod tests {
         assert_eq!(w, ["a", "b c", "d e"]);
         assert_eq!(expand_words("  a   b  ", &vars, '\\').unwrap(), ["a", "b"]);
         assert_eq!(expand_words("$L \"$L\"", &vars, '\\').unwrap(), ["x", "y", "x y"]);
-        assert_eq!(expand_words("a '' b", &vars, '\\').unwrap(), ["a", "", "b"]);
         assert!(expand_words("", &vars, '\\').unwrap().is_empty());
+    }
+
+    /// Words that expand to nothing are dropped, as in lex.go's `getWords`.
+    #[test]
+    fn empty_words_are_dropped() {
+        let vars = Vars::new();
+        assert_eq!(expand_words("a '' b", &vars, '\\').unwrap(), ["a", "b"]);
+        assert!(expand_words("\"${U}\"", &vars, '\\').unwrap().is_empty());
+        assert_eq!(expand_words("a $U b", &vars, '\\').unwrap(), ["a", "b"]);
+    }
+
+    /// lex.go's own `wordsTest` vectors.
+    #[test]
+    fn lex_go_words_vectors() {
+        let cases: &[(&str, Env, &[&str])] = &[
+            ("hello${hi}bye", &[], &["hellobye"]),
+            ("hello${hi}bye", &[("hi", "hi")], &["hellohibye"]),
+            ("hello${space}bye", &[("space", "abc  def")], &["helloabc", "defbye"]),
+            ("hello\"${space}\"bye", &[("space", "abc  def")], &["helloabc  defbye"]),
+            (
+                "hello \"${space}\"bye",
+                &[("space", "abc  def")],
+                &["hello", "abc  defbye"],
+            ),
+            ("hello${leading}def", &[("leading", "  ab c")], &["hello", "ab", "cdef"]),
+            (
+                "hello\"${leading}\" def",
+                &[("leading", "  ab c")],
+                &["hello  ab c", "def"],
+            ),
+            ("hello${leading}", &[("leading", "  ab c")], &["hello", "ab", "c"]),
+            ("hello${trailing}d", &[("trailing", "ab c   ")], &["helloab", "c", "d"]),
+            ("hello there     ", &[], &["hello", "there"]),
+            ("hello\\ there", &[], &["hello there"]),
+            ("hello\\\" there", &[], &["hello\"", "there"]),
+            ("hello\"\\\\there\"", &[], &["hello\\there"]),
+            ("hello\"\\there\"", &[], &["hello\\there"]),
+        ];
+        for (input, env, want) in cases {
+            let vars = v(env);
+            assert_eq!(expand_words(input, &vars, '\\').unwrap(), *want, "input {input:?}");
+        }
+        assert!(expand_words("hello\" there", &Vars::new(), '\\').is_err());
     }
 
     #[test]
