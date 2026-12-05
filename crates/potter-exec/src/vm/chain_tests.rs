@@ -485,6 +485,59 @@ fn inputs_ahead_are_attached_at_boot_and_stacked_before_their_step() {
 }
 
 #[test]
+fn target_copies_are_built_ahead_and_image_copies_wait() {
+    // A copy from another target is placed blind to the filesystem below, as before P5a: with a
+    // numeric owner it is built ahead and attached at boot. A copy from an image looks below.
+    let w = world();
+    let copy = |from: CopySource| Step::CopyFrom {
+        name: "copy".into(),
+        from,
+        paths: vec!["/etc/group".into()],
+        dest: "/app/group".into(),
+        owner: "0:0".into(),
+        mode: None,
+    };
+    let image = CopySource::Image {
+        reference: w.base.clone(),
+        digest: None,
+    };
+    // Each case's steps are its own: no cache hit from the one before.
+    for (i, (from, specs)) in [(CopySource::Target("web".into()), 1), (image, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let t = target(&w, vec![run(&format!("a{i}")), copy(from), run(&format!("b{i}"))]);
+        let fake = FakeBackend::new(
+            31,
+            vec![Script::files(&[("app/a", "1")]), Script::files(&[("app/b", "2")])],
+        );
+        let (r, _) = with_ctx(&w, ExecutorClass::Vm, Some(&fake), &BTreeMap::new(), |ctx| {
+            let base = crate::base::resolve_base(ctx.store, &w.base, None, &ctx.platform, ctx.auth.clone()).unwrap();
+            let layers = base
+                .layers()
+                .iter()
+                .zip(base.diff_ids())
+                .map(|(d, id)| crate::chain::LayerRef {
+                    descriptor: d.clone(),
+                    diff_id: id.clone(),
+                })
+                .collect();
+            ctx.deps.insert("web".into(), layers);
+            run_chain(ctx, &t, w.dir.path())
+        });
+        r.unwrap();
+        let f = fake.state();
+        assert_eq!(f.specs.len(), specs);
+        if specs == 1 {
+            assert_eq!(f.specs[0].layers.len(), 2, "the base, then the copy");
+            assert_eq!(f.steps[1].lowers_added, [1]);
+        } else {
+            assert_eq!(f.specs[0].layers.len(), 1, "nothing built ahead");
+        }
+    }
+}
+
+#[test]
 fn inputs_owned_by_a_name_wait_for_the_steps_before_them() {
     // An earlier step could add the user to /etc/passwd: the layer is built when reached,
     // and the chain continues in a new VM.

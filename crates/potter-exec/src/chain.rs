@@ -1165,16 +1165,22 @@ fn host_layer(
                 CopySource::Image { reference, digest } => image_layers(ctx, reference, digest.as_deref())?,
             };
             let (uid, gid, _) = ids(who, ctx.store, layers, &format!("step {sname}"))?;
-            // The directories a Dockerfile's copy makes are the step's, as BuildKit's `mkdir -p`
-            // makes them; a copy between targets keeps making root's 0755 ones.
-            let made_dirs = match from {
-                CopySource::Target(_) => ((0, 0), 0o755),
-                _ => ((uid, gid), mode.map_or(0o755, |m| m & 0o777)),
+            // A Dockerfile's copy is placed over the filesystem below, its globs expanded and the
+            // directories it makes the step's, as BuildKit's `mkdir -p` makes them. A copy between
+            // targets (potter.toml) keeps its own placement: blind to what is below, its paths
+            // literal, root's 0755 directories made.
+            let (below, made_dirs, globs) = match from {
+                CopySource::Target(_) => (Below::empty(), ((0, 0), 0o755), false),
+                _ => (
+                    Below::of(&openers(ctx.store, layers))?,
+                    ((uid, gid), mode.map_or(0o755, |m| m & 0o777)),
+                    true,
+                ),
             };
-            let below = Below::of(&openers(ctx.store, layers))?;
             let spill = ctx.home.runs();
             let spec = crate::merge::CopySpec {
                 paths,
+                globs,
                 dest,
                 owner: Some((uid, gid)),
                 mode: *mode,
@@ -1210,13 +1216,18 @@ fn in_step(sname: &str) -> impl Fn(BuildError) -> BuildError + '_ {
 
 /// Whether the host can build `step`'s layer before the steps ahead of it run: its owner is
 /// numeric, so no earlier step's `/etc/passwd` can change it, and it does not look at the
-/// filesystem below it (docker-layout inputs, copies and write steps do), which earlier steps
-/// change.
+/// filesystem below it (docker-layout inputs, stage and image copies and write steps do), which
+/// earlier steps change.
 fn buildable_ahead(step: &Step) -> bool {
     match step {
         Step::Inputs {
             owner,
             layout: InputsLayout::Tree,
+            ..
+        }
+        | Step::CopyFrom {
+            owner,
+            from: CopySource::Target(_),
             ..
         } => owner_is_numeric(owner),
         _ => false,
@@ -2063,6 +2074,74 @@ mod tests {
             },
         );
         assert!(check_supported(&t).is_ok(), "{:?}", check_supported(&t));
+    }
+
+    /// A `copy_from` another target's build (potter.toml) places its layer as it did before P5a,
+    /// whatever the filesystem below: these digests were computed at dbf9d1c.
+    #[test]
+    fn target_source_copies_keep_their_pre_p5a_bytes() {
+        use kiln_erofs::testtar::{Opts, TarBuilder};
+        let (reg, _reg_dir) = crate::testing::registry_with_image(
+            "1",
+            &[("app/keep", b"k"), ("usr/lib/x", b"x"), ("etc/os-release", b"ID=x\n")],
+            &["PATH=/bin"],
+            "/",
+        );
+        let o = Opts::default().mode(0o750).uid(1000).gid(1000);
+        let mut src = TarBuilder::new();
+        src.dir("dist", &o)
+            .file("dist/index.html", b"<h1>", &o)
+            .dir("dist/js", &o)
+            .file("dist/js/a.js", b"a", &o);
+        let src = src.finish();
+        let copy = |name: &str, paths: &[&str], dest: &str, owner: &str, mode: Option<u32>| Step::CopyFrom {
+            name: name.into(),
+            from: CopySource::Target("web".into()),
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            dest: dest.into(),
+            owner: owner.into(),
+            mode,
+        };
+        let t = target(
+            Base::Oci {
+                reference: format!("{}/lib/base:1", reg.host()),
+                digest: None,
+            },
+            vec![
+                // Into a directory below, its parents below too.
+                copy("into-app", &["/dist"], "/app", "0:0", None),
+                // New parents, a name owner's numeric twin and a mode.
+                copy("new-parents", &["/dist/js"], "/srv/www/js", "1000:1000", Some(0o640)),
+                // A file onto a directory below, and a file into a directory below.
+                copy("onto-dir", &["/dist/index.html"], "/usr/lib", "0:0", None),
+                copy("into-dir", &["/dist/index.html", "/dist/js"], "/usr/lib", "0:0", None),
+            ],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let digests = with_ctx(dir.path(), &kiln_oci::Platform::host().to_string(), None, |ctx| {
+            let d = ctx.store.put_bytes(&src).unwrap();
+            ctx.deps.insert(
+                "web".into(),
+                vec![LayerRef {
+                    descriptor: Descriptor::new(media::OCI_LAYER_TAR, d.clone(), src.len() as u64),
+                    diff_id: d,
+                }],
+            );
+            let state = run_chain(ctx, &t, dir.path()).unwrap();
+            state.layers[1..]
+                .iter()
+                .map(|l| l.diff_id.to_string())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            digests,
+            [
+                "sha256:37d3c78ce5769270ea664ffae03cd165967cf1ac9adde73c96b7cb018d59c0bb",
+                "sha256:f9ca387fa03b98ca000941c50aa97aebde94372e236f919530c17c3597ffed8b",
+                "sha256:4f753fbe63048a4b58c63182392db719a26f95d737ca0cfc1dd7d13d34ac3d9a",
+                "sha256:a922b88d806aace8f1bda43bd95014e8d1a918264657e654191c615866530ace",
+            ]
+        );
     }
 
     #[test]

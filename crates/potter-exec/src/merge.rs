@@ -229,9 +229,10 @@ pub fn export_layer<W: Write>(
 
 /// What a `copy_from` step copies (spec §9.6 step 2).
 pub struct CopySpec<'a> {
-    /// Absolute paths in the source; a component with `*`, `?` or `[` makes a glob, each of
-    /// whose matches is a path of its own.
+    /// Absolute paths in the source; with `globs`, a component with `*`, `?` or `[` makes a
+    /// glob, each of whose matches is a path of its own.
     pub paths: &'a [String],
+    pub globs: bool,
     /// A trailing `/` makes it a directory for single files.
     pub dest: &'a str,
     pub owner: Option<(u64, u64)>,
@@ -287,7 +288,8 @@ fn glob_matches(map: &BTreeMap<String, Node>, pattern: &str) -> Result<Vec<Strin
 /// One layer of `paths` from the merged view of `layers` at `dest`, as Docker's `COPY --from`
 /// places them over the filesystem below: a directory's contents go into `dest`; a file becomes
 /// `dest`, or lands inside it when `dest` ends in `/`, several paths are copied or `dest` is a
-/// directory below; each match of a glob is a path of its own, and a glob must match something.
+/// directory below; each match of a glob is a path of its own, and a glob may match nothing
+/// (BuildKit's `AllowEmptyWildcard`), while a literal path must exist.
 /// `dest` is resolved through the symlinks below. Directories that exist below keep their
 /// metadata (the layer has no entry for them); missing ones are made with `made_dirs`, except
 /// `dest` itself when a directory's contents go there, which takes that directory's metadata (as
@@ -298,14 +300,8 @@ pub fn copy_layer<W: Write>(layers: &[LayerOpen], spec: &CopySpec, out: W) -> Re
     // (the name the path was asked by, its resolved path, whether it is a directory)
     let mut found = Vec::new();
     for p in spec.paths {
-        let asked = if p.split('/').any(is_wildcard) {
-            let matches = glob_matches(&map, p)?;
-            if matches.is_empty() {
-                return Err(BuildError::Plan(format!(
-                    "copy_from: {p} matches nothing in the source"
-                )));
-            }
-            matches
+        let asked = if spec.globs && p.split('/').any(is_wildcard) {
+            glob_matches(&map, p)?
         } else {
             vec![p.trim_matches('/').to_string()]
         };
@@ -960,6 +956,7 @@ mod tests {
             dest,
             owner,
             mode,
+            globs: true,
             made_dirs: if below_is_empty(below) {
                 ((0, 0), 0o755)
             } else {
@@ -1118,9 +1115,12 @@ mod tests {
         assert_eq!(paths(&out), ["lib", "lib/d.so"]);
         let out = copy(&libs(), &["/build/?"], "/srv", None, None).unwrap_err();
         assert!(out.to_string().contains("two exports write /srv/app"), "{out}");
-        let err = copy(&libs(), &["/out/*.dll"], "/lib/", None, None).unwrap_err();
+        // A glob that matches nothing copies nothing; a missing literal path fails.
+        let out = copy(&libs(), &["/out/*.dll", "/out/a.so"], "/lib/", None, None).unwrap();
+        assert_eq!(paths(&out), ["lib", "lib/a.so"]);
+        assert!(copy(&libs(), &["/out/*.dll"], "/lib/", None, None).unwrap().is_empty());
+        let err = copy(&libs(), &["/out/a.dll"], "/lib/", None, None).unwrap_err();
         assert!(matches!(err, BuildError::Plan(_)), "{err}");
-        assert!(err.to_string().contains("/out/*.dll"), "{err}");
     }
 
     #[test]
