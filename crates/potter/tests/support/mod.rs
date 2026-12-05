@@ -398,6 +398,7 @@ impl Ctx {
             network: false,
             cache_mounts: vec![],
             secrets: vec![],
+            binds: vec![],
             timeout,
             run_dir: runs.join("run"),
             keep_whole: vec![],

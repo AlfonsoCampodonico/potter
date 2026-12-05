@@ -33,6 +33,8 @@ pub struct StepRun<'a> {
     pub cache_mounts: Vec<(PathBuf, String)>,
     /// Secret files (host path, target), bound read-only for this step only (spec §5.4).
     pub secrets: Vec<(PathBuf, String)>,
+    /// Bind sources (host path, target), bound read-only for this step only (`RUN --mount=type=bind`).
+    pub binds: Vec<(PathBuf, String)>,
     pub timeout: Duration,
     /// Holds the sandbox's own files and the step's `resolv.conf`.
     pub run_dir: PathBuf,
@@ -75,8 +77,8 @@ pub fn mount_points(r: &StepRun) -> Vec<String> {
     if r.network {
         points.push("etc/resolv.conf".into());
     }
-    // A secret's mount point and the directories made for it.
-    for (_, t) in &r.secrets {
+    // A secret's or a bind's mount point and the directories made for it.
+    for (_, t) in r.secrets.iter().chain(&r.binds) {
         let t = t.trim_start_matches('/');
         points.extend(t.match_indices('/').map(|(i, _)| t[..i].to_string()));
         points.push(t.to_string());
@@ -96,7 +98,7 @@ pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
             writable: true,
         })
         .collect();
-    mounts.extend(r.secrets.iter().map(|(source, target)| Mount::Bind {
+    mounts.extend(r.secrets.iter().chain(&r.binds).map(|(source, target)| Mount::Bind {
         source: source.clone(),
         target: target.into(),
         writable: false,

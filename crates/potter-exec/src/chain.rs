@@ -209,15 +209,16 @@ fn unsupported(what: String, milestone: &'static str) -> BuildError {
     BuildError::Unsupported { what, milestone }
 }
 
-/// Refuses steps potter cannot run yet, naming them and the milestone that ships them.
-fn check_steps(what: &str, steps: &[Step]) -> Result<(), BuildError> {
+/// Refuses the bind mounts of a VM build: kiln's build mode (72c82570) attaches no read-only
+/// disk a step could mount them from.
+fn check_vm_binds(what: &str, steps: &[Step]) -> Result<(), BuildError> {
     for step in steps {
         if let Step::Run { binds, .. } = step
             && !binds.is_empty()
         {
             return Err(unsupported(
-                format!("the bind mounts of step {} of {what}", step.name()),
-                "P5 (the Dockerfile frontend)",
+                format!("the bind mounts of step {} of {what} in a VM build", step.name()),
+                "a kiln build mode that attaches read-only disks (use --executor ns meanwhile)",
             ));
         }
     }
@@ -227,11 +228,6 @@ fn check_steps(what: &str, steps: &[Step]) -> Result<(), BuildError> {
 /// Refuses what potter cannot build yet, naming it and the milestone that ships it.
 pub fn check_supported(target: &Target) -> Result<(), BuildError> {
     let name = &target.name;
-    for (stage, chain) in &target.stages {
-        check_steps(&format!("stage {stage} of target {name}"), &chain.steps)?;
-    }
-    check_steps(&format!("target {name}"), &target.build.steps)?;
-    check_steps(&format!("target {name}'s image"), &target.image.runtime_steps)?;
     let c = &target.image.config;
     if c.entrypoint.is_some()
         || c.cmd.is_some()
@@ -260,7 +256,7 @@ fn now() -> u64 {
 }
 
 /// Opens each layer of `layers` (bottom first) for the merged view.
-fn openers<'a>(store: &'a Store, layers: &'a [LayerRef]) -> Vec<LayerOpen<'a>> {
+pub(crate) fn openers<'a>(store: &'a Store, layers: &'a [LayerRef]) -> Vec<LayerOpen<'a>> {
     layers
         .iter()
         .map(|l| Box::new(move || layer_reader(store, &l.descriptor)) as LayerOpen<'a>)
@@ -433,7 +429,9 @@ pub fn run_steps(
     source_root: &Path,
     role: crate::stopgap::Role,
 ) -> Result<ChainState, BuildError> {
-    check_steps(tname, &chain.steps)?;
+    if ctx.executor == ExecutorClass::Vm {
+        check_vm_binds(tname, &chain.steps)?;
+    }
     if ctx.executor == ExecutorClass::Vm && ctx.backend.is_none() {
         return Err(BuildError::Infra(
             "VM builds need a build VM backend: pass --executor vm with --kernel and --kiln-init (potter's CLI \
@@ -542,6 +540,7 @@ pub fn run_steps(
                     network,
                     cache_mounts,
                     secrets,
+                    binds,
                     timeout_secs,
                     ..
                 } => {
@@ -569,13 +568,19 @@ pub fn run_steps(
                     } else {
                         Vec::new()
                     };
+                    // Each bind's source, built on the host: its digest keys the step (a step
+                    // without binds keys as before), and it is removed when the step is done.
+                    let bound = crate::binds::bind_all(ctx, &sname, binds, source_root, stages_of)?;
                     let secrets_key = potter_cache::secrets_digest(&ctx.tenant_key, &values);
                     let parent = key;
                     // One key per class this build may use, most preferred first (spec §8.4).
                     let mut candidates = Vec::new();
                     for &class in ctx.executor.lookup_order() {
-                        let k = step_key(&parent, &input(step, None, &step_env, &platform, &secrets_key, class))
-                            .map_err(cache_err)?;
+                        let k = step_key(
+                            &parent,
+                            &input(step, bound.digest.as_deref(), &step_env, &platform, &secrets_key, class),
+                        )
+                        .map_err(cache_err)?;
                         candidates.push((class, k));
                     }
                     key = candidates[0].1;
@@ -941,6 +946,7 @@ pub fn run_steps(
                             network: *network,
                             cache_mounts: mounts,
                             secrets: secret_mounts.clone(),
+                            binds: bound.mounts.clone(),
                             timeout,
                             run_dir: run.join("run"),
                             keep_whole: keep_whole(&values),
@@ -1315,6 +1321,7 @@ mod tests {
 
     use potter_plan::*;
 
+    use super::tests_support::with_ctx;
     use super::*;
 
     fn target(base: Base, steps: Vec<Step>) -> Target {
@@ -1364,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn run_steps_refuses_unsupported_steps_itself() {
+    fn run_steps_refuses_binds_in_a_vm_build_itself() {
         let dir = tempfile::tempdir().unwrap();
         let store = kiln_store::Store::open(dir.path().join("kiln")).unwrap();
         let home = PotterHome::open(dir.path().join("potter")).unwrap();
@@ -1384,7 +1391,7 @@ mod tests {
             platform: kiln_oci::Platform::host(),
             no_cache: false,
             auth: kiln_registry::DockerConfig::anonymous(),
-            executor: ExecutorClass::Ns,
+            executor: ExecutorClass::Vm,
             backend: None,
             secrets: &BTreeMap::new(),
             tenant_key: [0u8; 32],
@@ -1419,45 +1426,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("bind mounts"), "{err}");
-    }
-
-    /// A store, a potter home and a build context over them on `platform`, with `catalog`.
-    fn with_ctx<R>(
-        dir: &std::path::Path,
-        platform: &str,
-        catalog: Option<&CatalogCtx>,
-        f: impl FnOnce(&mut BuildCtx) -> R,
-    ) -> R {
-        let store = kiln_store::Store::open(dir.join("kiln")).unwrap();
-        let home = PotterHome::open(dir.join("potter")).unwrap();
-        let tenant = Tenant::local();
-        let index = home.index(&tenant).unwrap();
-        let sandbox = crate::sandboxed::SandboxCtx {
-            potter: "/nonexistent/potter".into(),
-            runs: home.runs(),
-        };
-        let mut progress = |_: Progress| {};
-        let mut ctx = BuildCtx {
-            store: &store,
-            home: &home,
-            tenant: &tenant,
-            index: &index,
-            sandbox: &sandbox,
-            platform: kiln_oci::Platform::parse(platform).unwrap(),
-            no_cache: false,
-            auth: kiln_registry::DockerConfig::anonymous(),
-            executor: ExecutorClass::Ns,
-            backend: None,
-            secrets: &BTreeMap::new(),
-            tenant_key: [0u8; 32],
-            cache_from: None,
-            cache_to: None,
-            deps: BTreeMap::new(),
-            stages: Default::default(),
-            catalog,
-            progress: &mut progress,
-        };
-        f(&mut ctx)
+        assert!(err.to_string().contains("VM build"), "{err}");
     }
 
     /// A catalog in an OCI layout under `dir`, for aarch64: `os-min` (a base with `/bin/sh`)
@@ -2146,14 +2115,6 @@ mod tests {
 
     #[test]
     fn what_p2b_does_not_ship_is_refused_by_name() {
-        let copy = Step::CopyFrom {
-            name: "copy".into(),
-            from: CopySource::Stage("build".into()),
-            paths: vec!["/x".into()],
-            dest: "/x".into(),
-            owner: "0:0".into(),
-            mode: None,
-        };
         let mut secret = run("secret");
         if let Step::Run { secrets, .. } = &mut secret {
             secrets.push(SecretRef {
@@ -2171,6 +2132,15 @@ mod tests {
                 stop_signal: "SIGQUIT".into(),
             }],
         );
+        let mut ports = target(oci(), vec![]);
+        ports.image.config.exposed_ports.push("80/tcp".into());
+        let cases = [(ports, "ports"), (services, "services")];
+        for (t, named) in cases {
+            let err = check_supported(&t).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{err}");
+            assert!(err.to_string().contains(named), "{err}");
+        }
+        // Bind mounts are supported, in stages too (a VM build refuses them in `run_steps`).
         let mut bound = run("bound");
         if let Step::Run { binds, .. } = &mut bound {
             binds.push(Bind {
@@ -2180,28 +2150,15 @@ mod tests {
                 exclude: vec![],
             });
         }
-        // A bind in a stage is refused too, naming the stage.
-        let mut staged = target(oci(), vec![copy]);
+        let mut staged = target(oci(), vec![bound.clone()]);
         staged.stages.insert(
             "build".into(),
             Chain {
                 base: oci(),
-                steps: vec![bound.clone()],
+                steps: vec![bound],
             },
         );
-        let mut ports = target(oci(), vec![]);
-        ports.image.config.exposed_ports.push("80/tcp".into());
-        let cases = [
-            (target(oci(), vec![bound]), "bind mounts"),
-            (staged, "stage build of target app"),
-            (ports, "ports"),
-            (services, "services"),
-        ];
-        for (t, named) in cases {
-            let err = check_supported(&t).unwrap_err();
-            assert_eq!(err.exit_code(), 2, "{err}");
-            assert!(err.to_string().contains(named), "{err}");
-        }
+        assert!(check_supported(&staged).is_ok(), "{:?}", check_supported(&staged));
     }
 }
 
@@ -2209,6 +2166,45 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::*;
+
+    /// A store, a potter home and a build context over them on `platform`, with `catalog`.
+    pub fn with_ctx<R>(
+        dir: &std::path::Path,
+        platform: &str,
+        catalog: Option<&CatalogCtx>,
+        f: impl FnOnce(&mut BuildCtx) -> R,
+    ) -> R {
+        let store = kiln_store::Store::open(dir.join("kiln")).unwrap();
+        let home = PotterHome::open(dir.join("potter")).unwrap();
+        let tenant = Tenant::local();
+        let index = home.index(&tenant).unwrap();
+        let sandbox = crate::sandboxed::SandboxCtx {
+            potter: "/nonexistent/potter".into(),
+            runs: home.runs(),
+        };
+        let mut progress = |_: Progress| {};
+        let mut ctx = BuildCtx {
+            store: &store,
+            home: &home,
+            tenant: &tenant,
+            index: &index,
+            sandbox: &sandbox,
+            platform: kiln_oci::Platform::parse(platform).unwrap(),
+            no_cache: false,
+            auth: kiln_registry::DockerConfig::anonymous(),
+            executor: ExecutorClass::Ns,
+            backend: None,
+            secrets: &BTreeMap::new(),
+            tenant_key: [0u8; 32],
+            cache_from: None,
+            cache_to: None,
+            deps: BTreeMap::new(),
+            stages: Default::default(),
+            catalog,
+            progress: &mut progress,
+        };
+        f(&mut ctx)
+    }
 
     /// The key of `t`'s first step, a `Run` straight on its OCI base, under `class`.
     pub fn run_key(store: &Store, t: &Target, class: ExecutorClass) -> potter_cache::CacheKey {

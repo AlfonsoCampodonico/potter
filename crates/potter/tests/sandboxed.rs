@@ -301,6 +301,36 @@ fn stage_results_are_cached() {
 }
 
 #[test]
+fn a_bind_is_seen_read_only_and_left_out_of_the_layer() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let repo = repo(&[("go.mod", "module x\n"), ("main.go", "package main\n")]);
+    let mut step = run(
+        "bound",
+        "cat /src/go.mod && grep -q 'module x' /src/go.mod && ! touch /src/go.mod && test ! -e /src/main.go \
+         && echo ok > /done",
+    );
+    if let potter_plan::Step::Run { binds, .. } = &mut step {
+        binds.push(potter_plan::Bind {
+            from: potter_plan::BindSource::Context,
+            source: "go.mod".into(),
+            target: "/src/go.mod".into(),
+            exclude: vec![],
+        });
+    }
+    let target = ctx.target(&base, vec![step]);
+    let state = ctx.chain(&target, repo.path()).unwrap();
+    let paths = ctx.layer_paths(state.layers.last().unwrap());
+    assert!(paths.contains(&"done".to_string()), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.starts_with("src")), "{paths:?}");
+    // Editing the bound file reruns the step; editing another file does not.
+    std::fs::write(repo.path().join("main.go"), "package other\n").unwrap();
+    assert_eq!(ctx.chain(&target, repo.path()).unwrap().executed, 0);
+    std::fs::write(repo.path().join("go.mod"), "module x // edited\n").unwrap();
+    assert_eq!(ctx.chain(&target, repo.path()).unwrap().executed, 1);
+}
+
+#[test]
 fn a_failing_step_reports_its_tail_and_caches_nothing() {
     let Some(ctx) = Ctx::new() else { return };
     let (_reg, _dir, base) = support::serve_busybox();
