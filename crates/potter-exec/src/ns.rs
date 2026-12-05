@@ -104,7 +104,7 @@ pub fn check_bind_source(source: &std::path::Path) -> Result<(), BuildError> {
 /// source (a bind's tree, a cache directory), so vmkit never creates it: nothing on the way may be
 /// a symlink, and a mount inside a file is refused. Returns the mounts and the mount points made,
 /// in the order they were made. Each want is (source, target, writable).
-pub(crate) fn plan_mounts(wants: Vec<(PathBuf, String, bool)>) -> Result<(Vec<Mount>, Vec<PathBuf>), BuildError> {
+pub(crate) fn plan_mounts(wants: Vec<(PathBuf, String, bool)>) -> Result<(Vec<Mount>, Vec<Made>), BuildError> {
     let mut wants = wants
         .into_iter()
         .map(|(source, target, writable)| {
@@ -141,26 +141,39 @@ pub(crate) fn plan_mounts(wants: Vec<(PathBuf, String, bool)>) -> Result<(Vec<Mo
         let outer_show = format!("/{}", outer.join("/"));
         let refuse =
             |why: &str| BuildError::Plan(format!("the mount at {show} {why} inside the mount at {outer_show}"));
-        if !std::fs::symlink_metadata(outer_source).is_ok_and(|m| m.is_dir()) {
+        // Walked from a descriptor of the outer source, one component at a time, following
+        // nothing: a cache directory's content is the steps' to change.
+        let Some(mut cur) = open_dir_nofollow(rustix::fs::CWD, outer_source.as_os_str())? else {
             return Err(refuse("would need a mount point in a file"));
-        }
+        };
         let dir = source.is_dir();
-        let mut at = outer_source.clone();
         let rest = &parts[outer.len()..];
         for (k, c) in rest.iter().enumerate() {
             let last = k + 1 == rest.len();
-            let here = at.join(c);
-            match std::fs::symlink_metadata(&here) {
-                Ok(m) if m.file_type().is_symlink() => return Err(refuse("passes through a symlink")),
-                Ok(m) if !last && !m.is_dir() => return Err(refuse("passes through a file")),
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    make_point(&at, &here, last && !dir)?;
-                    made.push(here.clone());
+            let want_dir = !last || dir;
+            let found = match rustix::fs::statat(&cur, c.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => Some(rustix::fs::FileType::from_raw_mode(st.st_mode)),
+                Err(rustix::io::Errno::NOENT) => None,
+                Err(e) => return Err(io(format!("reading {show}"))(e.into())),
+            };
+            match found {
+                Some(rustix::fs::FileType::Symlink) => return Err(refuse("passes through a symlink")),
+                Some(rustix::fs::FileType::Directory) if want_dir => {}
+                Some(rustix::fs::FileType::RegularFile) if !want_dir => {}
+                Some(_) if !last => return Err(refuse("passes through a file")),
+                Some(_) => return Err(refuse("has a mount point of another kind")),
+                None => {
+                    make_point(&cur, c, !want_dir).map_err(io(format!("creating the mount point of {show}")))?;
+                    made.push(Made {
+                        root: outer_source.clone(),
+                        rel: rest[..=k].to_vec(),
+                        dir: want_dir,
+                    });
                 }
-                Err(e) => return Err(io(format!("reading {}", here.display()))(e)),
             }
-            at = here;
+            if !last {
+                cur = open_dir_nofollow(&cur, c.as_str())?.ok_or_else(|| refuse("passes through a file"))?;
+            }
         }
     }
     let mounts = wants
@@ -174,53 +187,104 @@ pub(crate) fn plan_mounts(wants: Vec<(PathBuf, String, bool)>) -> Result<(Vec<Mo
     Ok((mounts, made))
 }
 
-/// Makes `point` (an empty file when `file`, else a directory) in the directory `dir`, opening
-/// `dir`'s owner write permission for it when that is missing (a bind's tree keeps its modes).
-fn make_point(dir: &std::path::Path, point: &std::path::Path, file: bool) -> Result<(), BuildError> {
-    use std::os::unix::fs::PermissionsExt;
-    let make = || {
+/// Opens the directory `name` in `dir` without following a symlink; `None` when it is not a
+/// directory (a symlink included).
+fn open_dir_nofollow<Fd: std::os::fd::AsFd, P: rustix::path::Arg>(
+    dir: Fd,
+    name: P,
+) -> Result<Option<std::os::fd::OwnedFd>, BuildError> {
+    use rustix::fs::{Mode, OFlags};
+    match rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP | rustix::io::Errno::NOENT) => Ok(None),
+        Err(e) => Err(io("opening a mount's directory")(e.into())),
+    }
+}
+
+/// Makes `name` in the directory `dir` (an empty file when `file`, else a directory), never
+/// following a link, opening `dir`'s owner write permission for it when that is missing (a bind's
+/// tree keeps its modes).
+fn make_point(dir: &std::os::fd::OwnedFd, name: &str, file: bool) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let make = || -> rustix::io::Result<()> {
         if file {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(point)
-                .map(drop)
+            rustix::fs::openat(
+                dir,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o644),
+            )
+            .map(drop)
         } else {
-            std::fs::create_dir(point)
+            rustix::fs::mkdirat(dir, name, Mode::from_raw_mode(0o755))
         }
     };
     match make() {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let mode = std::fs::metadata(dir)
-                .map_err(io(format!("reading {}", dir.display())))?
-                .permissions()
-                .mode();
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700))
-                .map_err(io(format!("opening {}", dir.display())))?;
+        Err(rustix::io::Errno::ACCESS) => {
+            let mode = rustix::fs::fstat(dir)?.st_mode;
+            rustix::fs::fchmod(dir, Mode::from_raw_mode(mode | 0o700))?;
             let r = make();
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode));
+            let _ = rustix::fs::fchmod(dir, Mode::from_raw_mode(mode));
             r
         }
         r => r,
     }
-    .map_err(io(format!("creating the mount point {}", point.display())))
+    .map_err(Into::into)
+}
+
+/// A mount point potter made: `rel` below the outer mount's source `root`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Made {
+    root: PathBuf,
+    rel: Vec<String>,
+    dir: bool,
+}
+
+impl Made {
+    #[cfg(test)]
+    fn path(&self) -> PathBuf {
+        self.rel.iter().fold(self.root.clone(), |p, c| p.join(c))
+    }
+
+    /// Removes the point if it is still an empty directory or file, walking to it from `root`
+    /// without following anything: a step may have swapped a directory on the way for a link.
+    fn remove(&self) {
+        let Some((name, parents)) = self.rel.split_last() else {
+            return;
+        };
+        let Ok(Some(mut cur)) = open_dir_nofollow(rustix::fs::CWD, self.root.as_os_str()) else {
+            return;
+        };
+        for c in parents {
+            match open_dir_nofollow(&cur, c.as_str()) {
+                Ok(Some(next)) => cur = next,
+                _ => return,
+            }
+        }
+        if self.dir {
+            // Removes only an empty directory, and never a link.
+            let _ = rustix::fs::unlinkat(&cur, name.as_str(), rustix::fs::AtFlags::REMOVEDIR);
+        } else if let Ok(st) = rustix::fs::statat(&cur, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            && rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::RegularFile
+            && st.st_size == 0
+        {
+            let _ = rustix::fs::unlinkat(&cur, name.as_str(), rustix::fs::AtFlags::empty());
+        }
+    }
 }
 
 /// Mount points made in other mounts' sources, removed (deepest first, when still empty) on drop.
-struct MadePoints(Vec<PathBuf>);
+struct MadePoints(Vec<Made>);
 
 impl Drop for MadePoints {
     fn drop(&mut self) {
-        for p in self.0.iter().rev() {
-            match std::fs::symlink_metadata(p) {
-                Ok(m) if m.is_dir() => {
-                    let _ = std::fs::remove_dir(p);
-                }
-                Ok(m) if m.is_file() && m.len() == 0 => {
-                    let _ = std::fs::remove_file(p);
-                }
-                _ => {}
-            }
+        for m in self.0.iter().rev() {
+            m.remove();
         }
     }
 }
@@ -391,7 +455,7 @@ mod tests {
         assert_eq!(targets(&mounts), ["/app", "/app/target"]);
         assert!(matches!(&mounts[0], Mount::Bind { writable: false, .. }));
         assert!(tree.join("target").is_dir());
-        assert_eq!(made, [tree.join("target")]);
+        assert_eq!(made.iter().map(Made::path).collect::<Vec<_>>(), [tree.join("target")]);
         let mode = std::fs::metadata(&tree).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o555, "the tree's mode is restored");
         std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -438,7 +502,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(targets(&mounts), ["/src", "/src/go.mod"]);
-        assert_eq!(made, [tree.join("go.mod")]);
+        assert_eq!(made.iter().map(Made::path).collect::<Vec<_>>(), [tree.join("go.mod")]);
         assert!(tree.join("go.mod").is_file());
         // Siblings and unrelated mounts keep a stable, sorted order and make nothing.
         let (mounts, made) = plan_mounts(vec![
@@ -449,6 +513,54 @@ mod tests {
         .unwrap();
         assert_eq!(targets(&mounts), ["/app", "/run/secrets/a", "/run/secrets/b"]);
         assert!(made.is_empty());
+    }
+
+    /// The step swaps a directory potter made in its cache for a link out of it: the cleanup
+    /// walks without following it and touches nothing outside.
+    #[test]
+    fn cleanup_never_follows_a_link_the_step_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, file, outside) = (
+            dir.path().join("cache"),
+            dir.path().join("f"),
+            dir.path().join("outside"),
+        );
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(&file, "m").unwrap();
+        std::fs::write(outside.join("go.mod"), "").unwrap();
+        std::fs::create_dir(outside.join("empty")).unwrap();
+        let (_, made) = plan_mounts(vec![
+            (cache.clone(), "/c".into(), true),
+            (file.clone(), "/c/d/go.mod".into(), false),
+            (outside.clone(), "/c/e/empty".into(), false),
+        ])
+        .unwrap();
+        assert_eq!(made.len(), 4, "{made:?}");
+        // What the step does: `mv d moved && ln -s <outside> d`, the same for `e`.
+        for d in ["d", "e"] {
+            std::fs::rename(cache.join(d), cache.join(format!("moved-{d}"))).unwrap();
+            std::os::unix::fs::symlink(&outside, cache.join(d)).unwrap();
+        }
+        drop(MadePoints(made));
+        assert!(outside.join("go.mod").is_file(), "nothing outside is unlinked");
+        assert!(outside.join("empty").is_dir(), "nothing outside is removed");
+        assert!(
+            std::fs::symlink_metadata(cache.join("d"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // A link where a made point was is left alone too.
+        let (_, made) = plan_mounts(vec![
+            (cache.clone(), "/c".into(), true),
+            (file.clone(), "/c/x".into(), false),
+        ])
+        .unwrap();
+        std::fs::remove_file(cache.join("x")).unwrap();
+        std::os::unix::fs::symlink(outside.join("go.mod"), cache.join("x")).unwrap();
+        drop(MadePoints(made));
+        assert!(outside.join("go.mod").is_file());
     }
 
     #[test]
@@ -473,7 +585,13 @@ mod tests {
             vec![(cache.clone(), "/c".into(), true), (file.clone(), "/c/".into(), false)],
             vec![(cache.clone(), "/".into(), true)],
             vec![(cache.clone(), "/a/../b".into(), true)],
+            // A mount point of another kind already there: a directory for a file.
+            vec![
+                (cache.clone(), "/c".into(), true),
+                (file.clone(), "/c/dir".into(), false),
+            ],
         ];
+        std::fs::create_dir(cache.join("dir")).unwrap();
         for wants in cases {
             let e = plan_mounts(wants.clone()).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{wants:?}: {e}");

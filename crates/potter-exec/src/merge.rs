@@ -699,8 +699,19 @@ impl Below {
                     kind: Kind::Symlink(_), ..
                 }) => return Some(format!("/{at}")),
                 Some(_) => {}
-                // Nothing further down exists: no symlink can be on the way.
-                None => return None,
+                // A directory no layer lists but a deeper entry implies (unpacking makes it):
+                // keep walking while anything lies below it.
+                None => {
+                    let below = format!("{at}/");
+                    if !self
+                        .map
+                        .range(below.clone()..)
+                        .next()
+                        .is_some_and(|(k, _)| k.starts_with(&below))
+                    {
+                        return None;
+                    }
+                }
             }
         }
         None
@@ -750,6 +761,11 @@ mod tests {
         assert_eq!(below.symlink_on("/usr/../src/x").as_deref(), Some("/src"));
         assert_eq!(below.symlink_on("/new/dir"), None);
         assert_eq!(below.symlink_on("/"), None);
+        // A link whose parent no layer lists, as unpacking makes that parent a directory.
+        let implied = Below::with(&[("src/link", Some("/home/u/x")), ("srcx", None)]);
+        assert_eq!(implied.symlink_on("/src/link/go.mod").as_deref(), Some("/src/link"));
+        assert_eq!(implied.symlink_on("/src/other/go.mod"), None);
+        assert_eq!(implied.symlink_on("/sr/link"), None);
     }
 
     fn layer(bytes: Vec<u8>) -> LayerOpen<'static> {

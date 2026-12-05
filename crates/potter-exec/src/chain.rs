@@ -685,6 +685,11 @@ pub fn run_steps(
                         .map(|m| ("cache mount", m.target.as_str()))
                         .chain(secrets.iter().map(|s| ("secret", s.target.as_str())))
                         .chain(binds.iter().map(|b| ("bind", b.target.as_str())))
+                        // The namespace executor binds its own resolv.conf for a networked step.
+                        .chain(
+                            (*network && ctx.executor == ExecutorClass::Ns)
+                                .then_some(("resolv.conf", "/etc/resolv.conf")),
+                        )
                         .collect();
                     check_mount_targets(ctx, &sname, &state.layers, &targets)?;
                     let started = Instant::now();
@@ -2003,6 +2008,32 @@ mod tests {
         assert!(text.contains("step bound"), "{text}");
         assert!(text.contains("bind target /src/go.mod"), "{text}");
         assert!(text.contains("symlink /src"), "{text}");
+    }
+
+    /// A networked step on the namespace executor binds `/etc/resolv.conf`: a symlinked `/etc`
+    /// or `/etc/resolv.conf` below is refused like any mount target.
+    #[test]
+    fn a_networked_step_refuses_a_symlinked_resolv_conf() {
+        use kiln_erofs::testtar::{Opts, TarBuilder};
+        let o = Opts::default();
+        let mut linked_file = TarBuilder::new();
+        linked_file.dir("etc", &o.clone().mode(0o755)).symlink(
+            "etc/resolv.conf",
+            "../run/systemd/resolve/stub-resolv.conf",
+            &o,
+        );
+        let mut linked_dir = TarBuilder::new();
+        linked_dir.symlink("etc", "/home/u/x", &o);
+        for (tar, link) in [(linked_file, "/etc/resolv.conf"), (linked_dir, "/etc")] {
+            let (reg, _reg_dir) = crate::testing::registry_with_layers("1", &[tar.finish()], &[], "/");
+            let dir = tempfile::tempdir().unwrap();
+            let t = target(registry_base(&format!("{}/lib/base:1", reg.host())), vec![run("net")]);
+            let err = with_ctx(dir.path(), &host(), None, |ctx| run_chain(ctx, &t, dir.path())).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{err}");
+            let text = err.to_string();
+            assert!(text.contains("step net") && text.contains("/etc/resolv.conf"), "{text}");
+            assert!(text.contains(&format!("symlink {link} ")), "{text}");
+        }
     }
 
     #[test]
