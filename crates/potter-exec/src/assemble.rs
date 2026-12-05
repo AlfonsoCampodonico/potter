@@ -324,6 +324,10 @@ pub fn default_process(processes: &BTreeMap<String, Process>) -> Option<&Process
         .or_else(|| (processes.len() == 1).then(|| processes.values().next()).flatten())
 }
 
+/// The Docker config fields kiln-oci's `ContainerConfig` cannot carry yet; `image_config` drops
+/// them, and a comparison against buildx's config must leave them out.
+pub const UNSUPPORTED_CONFIG_FIELDS: &[&str] = &["ExposedPorts", "Healthcheck", "Volumes"];
+
 /// The OCI config of `image` on `platform`, over a base with `base_env` and `base_labels`. The
 /// labels are inherited, as an image's are, so that a rebase can tell them from the image's own.
 pub fn image_config(
@@ -339,6 +343,19 @@ pub fn image_config(
     if let Some(p) = process {
         env.extend(p.env.clone());
     }
+    // A Dockerfile image sets its own entrypoint and cmd (and has no processes); only when it sets
+    // neither does the default process decide.
+    let dockerfile_process = image.config.entrypoint.is_some() || image.config.cmd.is_some();
+    let (entrypoint, cmd) = if dockerfile_process {
+        (image.config.entrypoint.clone(), image.config.cmd.clone())
+    } else {
+        (process.map(|p| p.command.clone()), None)
+    };
+    // Its labels sit on top of the base's; an image with processes keeps the base's alone.
+    let mut labels = base_labels.clone();
+    if image.processes.is_empty() {
+        labels.extend(image.config.labels.clone());
+    }
     ImageConfig {
         architecture: platform.architecture.clone(),
         os: platform.os.clone(),
@@ -346,15 +363,15 @@ pub fn image_config(
         config: Some(ContainerConfig {
             user: Some(image.config.user.clone()),
             env: Some(env.into_iter().map(|(k, v)| format!("{k}={v}")).collect()),
-            entrypoint: process.map(|p| p.command.clone()),
-            cmd: None,
+            entrypoint,
+            cmd,
             working_dir: Some(
                 process
                     .and_then(|p| p.workdir.clone())
                     .unwrap_or_else(|| image.config.workdir.clone()),
             ),
             stop_signal: image.config.stop_signal.clone(),
-            labels: Some(base_labels.clone()),
+            labels: Some(labels),
         }),
         rootfs: RootFs {
             fs_type: "layers".into(),
@@ -826,6 +843,65 @@ mod tests {
             .config
             .unwrap();
         assert_eq!(c.working_dir.as_deref(), Some("/srv"));
+    }
+
+    #[test]
+    fn dockerfile_config_fields() {
+        let mut img = image(&[]);
+        img.config.entrypoint = Some(vec!["/app".into()]);
+        img.config.cmd = Some(vec!["serve".into()]);
+        img.config.exposed_ports.push("80/tcp".into());
+        img.config.labels.insert("a".into(), "b".into());
+        let base_labels: BTreeMap<String, String> = [("base".to_string(), "x".to_string())].into();
+        let c = image_config(&Platform::host(), &BTreeMap::new(), &base_labels, &img, vec![])
+            .config
+            .unwrap();
+        assert_eq!(c.entrypoint.unwrap(), ["/app"]);
+        assert_eq!(c.cmd.unwrap(), ["serve"]);
+        let labels = c.labels.unwrap();
+        assert_eq!((labels["a"].as_str(), labels["base"].as_str()), ("b", "x"));
+        assert!(UNSUPPORTED_CONFIG_FIELDS.contains(&"ExposedPorts"));
+    }
+
+    #[test]
+    fn cmd_only_keeps_base_entrypoint_rule() {
+        let mut img = image(&[("web", &["/app/run"])]);
+        img.config.cmd = Some(vec!["x".into()]);
+        let c = image_config(&Platform::host(), &BTreeMap::new(), &BTreeMap::new(), &img, vec![])
+            .config
+            .unwrap();
+        assert_eq!(
+            c.entrypoint, None,
+            "a Dockerfile's config, not the default process, decides"
+        );
+        assert_eq!(c.cmd.unwrap(), ["x"]);
+    }
+
+    #[test]
+    fn process_images_keep_base_labels_only() {
+        let mut img = image(&[("web", &["w"])]);
+        img.config.labels.insert("team".into(), "a".into());
+        let c = image_config(&Platform::host(), &BTreeMap::new(), &BTreeMap::new(), &img, vec![])
+            .config
+            .unwrap();
+        assert!(c.labels.unwrap().is_empty());
+    }
+
+    #[test]
+    fn detected_image_config_unchanged() {
+        let base_labels: BTreeMap<String, String> =
+            [("org.opencontainers.image.version".to_string(), "13".to_string())].into();
+        let c = image_config(
+            &Platform::parse("linux/arm64").unwrap(),
+            &BTreeMap::new(),
+            &base_labels,
+            &image(&[("worker", &["w"]), ("web", &["/app/run", "--port", "8080"])]),
+            vec![Digest::of(b"a")],
+        );
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            r#"{"architecture":"arm64","os":"linux","config":{"User":"1000:1000","Env":["B=image","C=web","PATH=/usr/local/bin:/bin"],"Entrypoint":["/app/run","--port","8080"],"WorkingDir":"/app","StopSignal":"SIGQUIT","Labels":{"org.opencontainers.image.version":"13"}},"rootfs":{"type":"layers","diff_ids":["sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"]}}"#
+        );
     }
 
     fn resolution() -> potter_catalog::Resolution {

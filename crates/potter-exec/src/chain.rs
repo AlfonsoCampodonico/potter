@@ -228,18 +228,6 @@ fn check_vm_binds(what: &str, steps: &[Step]) -> Result<(), BuildError> {
 /// Refuses what potter cannot build yet, naming it and the milestone that ships it.
 pub fn check_supported(target: &Target) -> Result<(), BuildError> {
     let name = &target.name;
-    let c = &target.image.config;
-    if c.entrypoint.is_some()
-        || c.cmd.is_some()
-        || !c.exposed_ports.is_empty()
-        || c.healthcheck.is_some()
-        || !c.volumes.is_empty()
-    {
-        return Err(unsupported(
-            format!("the entrypoint, cmd, ports, healthcheck or volumes of target {name}'s image"),
-            "P5 (the Dockerfile frontend)",
-        ));
-    }
     if !target.image.services.is_empty() {
         return Err(unsupported(
             format!("the services of target {name} (nginx and php-fpm)"),
@@ -2235,14 +2223,19 @@ mod tests {
                 stop_signal: "SIGQUIT".into(),
             }],
         );
-        let mut ports = target(oci(), vec![]);
-        ports.image.config.exposed_ports.push("80/tcp".into());
-        let cases = [(ports, "ports"), (services, "services")];
+        let cases = [(services, "services")];
         for (t, named) in cases {
             let err = check_supported(&t).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{err}");
             assert!(err.to_string().contains(named), "{err}");
         }
+        // A Dockerfile image's entrypoint, cmd, ports, healthcheck and volumes build.
+        let mut docker = target(oci(), vec![]);
+        docker.image.config.entrypoint = Some(vec!["/app".into()]);
+        docker.image.config.cmd = Some(vec!["serve".into()]);
+        docker.image.config.exposed_ports.push("80/tcp".into());
+        docker.image.config.volumes.push("/data".into());
+        assert!(check_supported(&docker).is_ok());
         // Bind mounts are supported, in stages too (a VM build refuses them in `run_steps`).
         let mut bound = run("bound");
         if let Step::Run { binds, .. } = &mut bound {
