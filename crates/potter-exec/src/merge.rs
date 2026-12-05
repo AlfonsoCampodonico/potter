@@ -224,52 +224,139 @@ pub fn export_layer<W: Write>(
     out: W,
 ) -> Result<(W, ExportSummary), BuildError> {
     let map = merged(layers)?;
-    export_from(layers, &map, spec, None, None, out)
+    export_from(layers, &map, spec, None, None, None, out)
 }
 
 /// What a `copy_from` step copies (spec §9.6 step 2).
 pub struct CopySpec<'a> {
+    /// Absolute paths in the source; a component with `*`, `?` or `[` makes a glob, each of
+    /// whose matches is a path of its own.
     pub paths: &'a [String],
     /// A trailing `/` makes it a directory for single files.
     pub dest: &'a str,
     pub owner: Option<(u64, u64)>,
     pub mode: Option<u32>,
+    /// The owner and permissions of the directories the copy makes because they are missing
+    /// below.
+    pub made_dirs: ((u64, u64), u32),
     pub epoch: u64,
     pub spill_dir: &'a Path,
+    /// The filesystem the layer goes on.
+    pub below: &'a Below,
+}
+
+/// Whether a path component is a glob (Go's `filepath.Match` syntax, as `COPY` takes).
+fn is_wildcard(component: &str) -> bool {
+    component.contains(['*', '?', '['])
+}
+
+/// The paths of `map` that `pattern` (absolute) matches, each component against one: the part
+/// before the first glob component is resolved through symlinks, as a literal path is.
+fn glob_matches(map: &BTreeMap<String, Node>, pattern: &str) -> Result<Vec<String>, BuildError> {
+    let parts: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+    let first = parts.iter().position(|c| is_wildcard(c)).unwrap_or(parts.len());
+    let Some(prefix) = resolve(map, &parts[..first].join("/")) else {
+        return Ok(Vec::new());
+    };
+    let rest = &parts[first..];
+    let matcher = GlobBuilder::new(&rest.join("/"))
+        .literal_separator(true)
+        .build()
+        .map_err(|e| BuildError::Plan(format!("copy_from: the path {pattern:?} is not a valid pattern: {e}")))?
+        .compile_matcher();
+    let under = |k: &str| -> Option<String> {
+        if prefix.is_empty() {
+            return Some(k.to_string());
+        }
+        k.strip_prefix(&prefix)?.strip_prefix('/').map(str::to_string)
+    };
+    Ok(map
+        .keys()
+        .filter_map(|k| under(k))
+        .filter(|rel| rel.split('/').count() == rest.len() && matcher.is_match(rel))
+        .map(|rel| {
+            if prefix.is_empty() {
+                rel
+            } else {
+                format!("{prefix}/{rel}")
+            }
+        })
+        .collect())
 }
 
 /// One layer of `paths` from the merged view of `layers` at `dest`, as Docker's `COPY --from`
-/// places them: a directory's contents go into `dest`; a file becomes `dest`, or lands inside it
-/// when `dest` ends in `/` or several paths are copied.
+/// places them over the filesystem below: a directory's contents go into `dest`; a file becomes
+/// `dest`, or lands inside it when `dest` ends in `/`, several paths are copied or `dest` is a
+/// directory below; each match of a glob is a path of its own, and a glob must match something.
+/// `dest` is resolved through the symlinks below. Directories that exist below keep their
+/// metadata (the layer has no entry for them); missing ones are made with `made_dirs`, except
+/// `dest` itself when a directory's contents go there, which takes that directory's metadata (as
+/// BuildKit's copier creates it). A copied directory onto a non-directory below, or anything
+/// else onto a directory below, is refused.
 pub fn copy_layer<W: Write>(layers: &[LayerOpen], spec: &CopySpec, out: W) -> Result<(W, ExportSummary), BuildError> {
     let map = merged(layers)?;
-    let into = spec.dest.ends_with('/') || spec.paths.len() > 1;
-    let dest = spec.dest.trim_end_matches('/');
-    let mut exports = Vec::new();
+    // (the name the path was asked by, its resolved path, whether it is a directory)
+    let mut found = Vec::new();
     for p in spec.paths {
-        let missing = || BuildError::Plan(format!("copy_from: {p} does not exist in the source"));
-        // Symlinks on the way, the last one too, resolve in the source (as COPY --from does).
-        let rel = resolve(&map, p).ok_or_else(missing)?;
-        let dir = rel.is_empty() || map.get(&rel).ok_or_else(missing)?.kind == Kind::Dir;
-        let to = if dir || !into {
-            dest.to_string()
+        let asked = if p.split('/').any(is_wildcard) {
+            let matches = glob_matches(&map, p)?;
+            if matches.is_empty() {
+                return Err(BuildError::Plan(format!(
+                    "copy_from: {p} matches nothing in the source"
+                )));
+            }
+            matches
         } else {
-            let asked = p.trim_matches('/');
-            let base = asked.rsplit('/').next().unwrap_or(asked);
-            format!("{dest}/{base}")
+            vec![p.trim_matches('/').to_string()]
         };
-        exports.push(Export {
-            path: format!("/{rel}"),
-            dest: if to.is_empty() { "/".into() } else { to },
-            exclude: vec![],
-        });
+        for a in asked {
+            let missing = || BuildError::Plan(format!("copy_from: /{a} does not exist in the source"));
+            // Symlinks on the way, the last one too, resolve in the source (as COPY --from does).
+            let rel = resolve(&map, &a).ok_or_else(missing)?;
+            let dir = rel.is_empty() || map.get(&rel).ok_or_else(missing)?.kind == Kind::Dir;
+            let name = a.rsplit('/').next().unwrap_or(&a).to_string();
+            found.push((name, rel, dir));
+        }
     }
+    // Symlinks below on the way to `dest` are followed, inside the image root: nothing is
+    // written that would shadow a link.
+    let dest = spec.below.resolve(spec.dest.trim_matches('/'))?;
+    let into =
+        spec.dest.ends_with('/') || found.len() > 1 || (!dest.is_empty() && spec.below.find(&dest) == Found::Dir);
+    let exports: Vec<Export> = found
+        .into_iter()
+        .map(|(name, rel, dir)| {
+            let to = if dir || !into {
+                dest.clone()
+            } else if dest.is_empty() {
+                name
+            } else {
+                format!("{dest}/{name}")
+            };
+            Export {
+                path: format!("/{rel}"),
+                dest: format!("/{to}"),
+                exclude: vec![],
+            }
+        })
+        .collect();
     let export = ExportSpec {
         exports: &exports,
         epoch: spec.epoch,
         spill_dir: spec.spill_dir,
     };
-    export_from(layers, &map, &export, spec.owner, spec.mode, out)
+    let place = Placement {
+        below: spec.below,
+        made_dirs: spec.made_dirs,
+    };
+    export_from(layers, &map, &export, spec.owner, spec.mode, Some(place), out)
+}
+
+/// Where a copy goes: over the filesystem `below`, making missing directories with `made_dirs`.
+#[derive(Clone, Copy)]
+struct Placement<'a> {
+    below: &'a Below,
+    made_dirs: ((u64, u64), u32),
 }
 
 /// `path` in the merged view with every symlink on the way resolved (40 at most); `None` for
@@ -311,13 +398,14 @@ fn resolve(map: &BTreeMap<String, Node>, path: &str) -> Option<String> {
 }
 
 /// The selection of `spec` from `map` (the merged view of `layers`), with optional owner and
-/// mode overrides, as one flattened layer.
+/// mode overrides, as one flattened layer: on its own, or placed over the filesystem below.
 fn export_from<W: Write>(
     layers: &[LayerOpen],
     map: &BTreeMap<String, Node>,
     spec: &ExportSpec,
     owner: Option<(u64, u64)>,
     mode: Option<u32>,
+    place: Option<Placement>,
     out: W,
 ) -> Result<(W, ExportSummary), BuildError> {
     // The output: path -> (source path, node).
@@ -384,7 +472,28 @@ fn export_from<W: Write>(
             }
         }
     }
-    // Missing parents of every exported path, as root directories.
+    if let Some(Placement { below, .. }) = place {
+        // What is copied replaces nothing that is not its kind (BuildKit's Dockerfile COPY never
+        // sets alwaysReplaceExistingDestPaths), and a directory that exists below keeps its
+        // metadata.
+        for (path, (_, n)) in &chosen {
+            match (n.kind == Kind::Dir, below.find_no_follow(path)) {
+                (true, Found::Other) => {
+                    return Err(BuildError::Plan(format!("cannot copy to non-directory: /{path}")));
+                }
+                (false, Found::Dir) => {
+                    return Err(BuildError::Plan(format!(
+                        "cannot replace to directory /{path} with file"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        chosen.retain(|path, (_, n)| n.kind != Kind::Dir || below.find_no_follow(path) != Found::Dir);
+    }
+    // Missing parents of every exported path: root's 0755 ones on their own, or over the
+    // filesystem below, those it does not have, made as the placement says.
+    let ((uid, gid), made_mode) = place.map_or(((0, 0), 0o755), |p| p.made_dirs);
     let parents: Vec<String> = chosen
         .keys()
         .flat_map(|p| {
@@ -392,6 +501,7 @@ fn export_from<W: Write>(
                 .map(|(i, _)| p[..i].to_string())
                 .collect::<Vec<_>>()
         })
+        .filter(|p| place.is_none_or(|pl| pl.below.find(p) != Found::Dir))
         .collect();
     for p in parents {
         chosen.entry(p).or_insert_with(|| {
@@ -399,9 +509,9 @@ fn export_from<W: Write>(
                 String::new(),
                 Node {
                     kind: Kind::Dir,
-                    mode: 0o755,
-                    uid: 0,
-                    gid: 0,
+                    mode: made_mode,
+                    uid,
+                    gid,
                     from: 0,
                     xattrs: Vec::new(),
                 },
@@ -830,6 +940,19 @@ mod tests {
         owner: Option<(u64, u64)>,
         mode: Option<u32>,
     ) -> Result<Out, BuildError> {
+        copy_over(layers, paths, dest, owner, mode, &Below::empty())
+    }
+
+    /// [`copy`] over `below`, making missing directories with the owner and mode, as a
+    /// Dockerfile's copy makes them (with neither, root's 0755 ones).
+    fn copy_over(
+        layers: &[LayerOpen],
+        paths: &[&str],
+        dest: &str,
+        owner: Option<(u64, u64)>,
+        mode: Option<u32>,
+        below: &Below,
+    ) -> Result<Out, BuildError> {
         let dir = tempfile::tempdir().unwrap();
         let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
         let spec = CopySpec {
@@ -837,8 +960,14 @@ mod tests {
             dest,
             owner,
             mode,
+            made_dirs: if below_is_empty(below) {
+                ((0, 0), 0o755)
+            } else {
+                (owner.unwrap_or((0, 0)), mode.map_or(0o755, |m| m & 0o777))
+            },
             epoch: 0,
             spill_dir: dir.path(),
+            below,
         };
         let (bytes, _) = copy_layer(layers, &spec, Vec::new())?;
         let mut a = ::tar::Archive::new(bytes.as_slice());
@@ -947,6 +1076,112 @@ mod tests {
         assert_eq!(via_parent.iter().find(|e| e.0 == "opt/x").unwrap().4, b"lib");
         let root = copy(&layers, &["/"], "/snapshot", None, None).unwrap();
         assert!(paths(&root).contains(&"snapshot/usr/lib/x"), "{:?}", paths(&root));
+    }
+
+    fn below_is_empty(below: &Below) -> bool {
+        below.map.is_empty()
+    }
+
+    fn libs() -> Vec<LayerOpen<'static>> {
+        let o = Opts::default().mode(0o755);
+        let mut t = TarBuilder::new();
+        t.dir("out", &o)
+            .file("out/a.so", b"a", &o)
+            .file("out/b.so", b"b", &o)
+            .file("out/c.txt", b"c", &o)
+            .dir("out/sub", &o)
+            .file("out/sub/d.so", b"d", &o)
+            .dir("build", &o)
+            .dir("build/x", &o)
+            .file("build/x/app", b"x", &o)
+            .dir("build/y", &o)
+            .file("build/y/app", b"y", &o);
+        vec![layer(t.finish())]
+    }
+
+    #[test]
+    fn copy_from_globs() {
+        let out = copy(&libs(), &["/out/*.so"], "/lib/", None, None).unwrap();
+        assert_eq!(
+            paths(&out),
+            ["lib", "lib/a.so", "lib/b.so"],
+            "a glob does not cross `/`"
+        );
+        // Several matches go inside `dest`, even without a trailing `/`.
+        let out = copy(&libs(), &["/out/[ab].so"], "/lib", None, None).unwrap();
+        assert_eq!(paths(&out), ["lib", "lib/a.so", "lib/b.so"]);
+        // One match is a path of its own: a file becomes `dest`.
+        let out = copy(&libs(), &["/out/a.*"], "/usr/lib/liba.so", None, None).unwrap();
+        assert!(paths(&out).contains(&"usr/lib/liba.so"), "{:?}", paths(&out));
+        // A glob in a middle component; a matched directory places its contents.
+        let out = copy(&libs(), &["/o*/sub/d.so"], "/lib/", None, None).unwrap();
+        assert_eq!(paths(&out), ["lib", "lib/d.so"]);
+        let out = copy(&libs(), &["/build/?"], "/srv", None, None).unwrap_err();
+        assert!(out.to_string().contains("two exports write /srv/app"), "{out}");
+        let err = copy(&libs(), &["/out/*.dll"], "/lib/", None, None).unwrap_err();
+        assert!(matches!(err, BuildError::Plan(_)), "{err}");
+        assert!(err.to_string().contains("/out/*.dll"), "{err}");
+    }
+
+    #[test]
+    fn a_copy_over_the_filesystem_below_keeps_its_directories_and_follows_its_links() {
+        let below = Below::with(&[
+            ("usr", None),
+            ("usr/lib", None),
+            ("lib", Some("usr/lib")),
+            ("srv", None),
+        ]);
+        let o = Opts::default().mode(0o700).uid(5);
+        let mut t = TarBuilder::new();
+        t.dir("dist", &o)
+            .file("dist/index.html", b"<h1>", &o)
+            .dir("dist/js", &o)
+            .file("bin", b"elf", &o);
+        let src = vec![layer(t.finish())];
+        // Parents that exist below get no entry; `dest` is resolved through `/lib`.
+        let out = copy_over(&src, &["/bin"], "/lib/app", Some((33, 33)), None, &below).unwrap();
+        assert_eq!(paths(&out), ["usr/lib/app"]);
+        // A file onto a directory below lands inside it.
+        let out = copy_over(&src, &["/bin"], "/srv", None, None, &below).unwrap();
+        assert_eq!(paths(&out), ["srv/bin"]);
+        // A directory's contents into a directory below: `dest` keeps its metadata.
+        let out = copy_over(&src, &["/dist"], "/srv", Some((33, 33)), None, &below).unwrap();
+        assert_eq!(paths(&out), ["srv/index.html", "srv/js"]);
+        // Missing parents are made with the step's owner and mode; a missing `dest` of a
+        // directory's contents takes that directory's metadata, with the overrides.
+        let out = copy_over(&src, &["/dist"], "/srv/www/site", Some((33, 33)), None, &below).unwrap();
+        let get = |p: &str| out.iter().find(|e| e.0 == p).unwrap().clone();
+        assert_eq!((get("srv/www").2 & 0o7777, get("srv/www").3), (0o755, 33));
+        assert_eq!((get("srv/www/site").2 & 0o7777, get("srv/www/site").3), (0o700, 33));
+        assert!(!paths(&out).contains(&"srv"), "{:?}", paths(&out));
+        // What is copied replaces nothing that is not its kind.
+        // A link at `dest` is followed, even to nothing; one inside it is not.
+        let linked = Below::with(&[
+            ("etc", None),
+            ("etc/conf", Some("/nowhere")),
+            ("etc/www", None),
+            ("etc/www/js", Some("/x")),
+        ]);
+        let out = copy_over(&src, &["/dist"], "/etc/conf", None, None, &linked).unwrap();
+        assert_eq!(paths(&out), ["nowhere", "nowhere/index.html", "nowhere/js"]);
+        let err = copy_over(&src, &["/dist"], "/etc/www", None, None, &linked).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot copy to non-directory: /etc/www/js"),
+            "{err}"
+        );
+        let err = copy_over(
+            &src,
+            &["/bin"],
+            "/x/",
+            None,
+            None,
+            &Below::with(&[("x", None), ("x/bin", None)]),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot replace to directory /x/bin with file"),
+            "{err}"
+        );
     }
 
     #[test]

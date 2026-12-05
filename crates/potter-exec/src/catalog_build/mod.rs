@@ -123,6 +123,7 @@ pub fn build(parts: &mut Parts, req: &Request) -> Result<Report, BuildError> {
                 cache_to: None,
                 catalog: catalog.as_ref(),
                 deps: Default::default(),
+                stages: Default::default(),
                 progress: &mut *parts.progress,
             };
             run_chain(&mut ctx, &recipe.target, &recipe.dir)?
@@ -353,11 +354,13 @@ fn smoke(
         cache_to: None,
         catalog: Some(catalog),
         deps: Default::default(),
+        stages: Default::default(),
         progress: &mut *parts.progress,
     };
     match run_steps(
         &mut ctx,
         &format!("{name}:smoke"),
+        name,
         &chain,
         &recipe.dir,
         crate::stopgap::Role::Build,

@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime};
 use kiln_oci::{Descriptor, Platform, media};
 use kiln_registry::DockerConfig;
 use kiln_store::{Digest, Store};
-use potter_cache::{Entry, ExecutorClass, Index, PotterHome, StepInput, Tenant, base_key, step_key};
+use potter_cache::{CacheKey, Entry, ExecutorClass, Index, PotterHome, StepInput, Tenant, base_key, step_key};
 use potter_catalog::{Arch, Location, Resolution, Verified, fetch_layer, is_php_only, resolve};
-use potter_plan::{Base, CacheMount, CatalogRef, Chain, InputsLayout, Step, Target};
+use potter_plan::{Base, CacheMount, CatalogRef, Chain, CopySource, InputsLayout, Step, Target};
 
 use crate::base::{BaseImage, layer_reader, resolve_base};
 use crate::error::{BuildError, io};
@@ -50,6 +50,9 @@ pub struct BuildCtx<'a> {
     pub catalog: Option<&'a CatalogCtx>,
     /// The final layers of the targets built so far, for `copy_from` (spec §9.6 step 2).
     pub deps: BTreeMap<String, Vec<LayerRef>>,
+    /// Where each stage chain ended, by (target, stage): what `Base::Stage` stacks and
+    /// `CopySource::Stage` reads. A target's stages are built before its build chain.
+    pub stages: BTreeMap<(String, String), ChainState>,
     pub progress: &'a mut dyn FnMut(Progress),
 }
 
@@ -178,42 +181,44 @@ pub struct ChainState {
     pub records: Vec<StepRecord>,
     /// What the catalog resolved the base to, for a composite base.
     pub catalog: Option<Resolution>,
+    /// The key the chain ended on: a chain on this one as its stage base goes on from it.
+    pub key: CacheKey,
+}
+
+impl ChainState {
+    /// A chain at the start, on `base` (resolved from `base_ref`, as `resolution` says for a
+    /// composite).
+    fn on(base: BaseImage, base_ref: String, resolution: Option<Resolution>) -> Self {
+        ChainState {
+            layers: layer_refs(&base),
+            env: base.env(),
+            workdir: base.workdir().unwrap_or_else(|| "/".into()),
+            user: base.user().unwrap_or_else(|| "0:0".into()),
+            executed: 0,
+            cached: 0,
+            records: Vec::new(),
+            base_ref,
+            key: base_key(&base.key_digest()),
+            base,
+            catalog: resolution,
+        }
+    }
 }
 
 fn unsupported(what: String, milestone: &'static str) -> BuildError {
     BuildError::Unsupported { what, milestone }
 }
 
-fn check_base(base: &Base, what: &str) -> Result<(), BuildError> {
-    match base {
-        // Catalog bases build on composites, or PHP ones on their stopgap images (lower_base).
-        Base::Oci { .. } | Base::Catalog { .. } => Ok(()),
-        Base::Stage { .. } => Err(unsupported(
-            format!("the stage base of {what}"),
-            "P5 (the Dockerfile frontend)",
-        )),
-    }
-}
-
 /// Refuses steps potter cannot run yet, naming them and the milestone that ships them.
 fn check_steps(what: &str, steps: &[Step]) -> Result<(), BuildError> {
-    const P5: &str = "P5 (the Dockerfile frontend)";
     for step in steps {
-        let s = step.name();
-        let refused = match step {
-            Step::CopyFrom {
-                from: potter_plan::CopySource::Stage(_),
-                ..
-            } => Some(format!("the stage source of step {s} of {what}")),
-            Step::CopyFrom {
-                from: potter_plan::CopySource::Image { .. },
-                ..
-            } => Some(format!("the image source of step {s} of {what}")),
-            Step::Run { binds, .. } if !binds.is_empty() => Some(format!("the bind mounts of step {s} of {what}")),
-            _ => None,
-        };
-        if let Some(refused) = refused {
-            return Err(unsupported(refused, P5));
+        if let Step::Run { binds, .. } = step
+            && !binds.is_empty()
+        {
+            return Err(unsupported(
+                format!("the bind mounts of step {} of {what}", step.name()),
+                "P5 (the Dockerfile frontend)",
+            ));
         }
     }
     Ok(())
@@ -222,16 +227,11 @@ fn check_steps(what: &str, steps: &[Step]) -> Result<(), BuildError> {
 /// Refuses what potter cannot build yet, naming it and the milestone that ships it.
 pub fn check_supported(target: &Target) -> Result<(), BuildError> {
     let name = &target.name;
-    check_base(&target.build.base, &format!("target {name}"))?;
-    check_base(&target.image.base, &format!("target {name}'s image"))?;
+    for (stage, chain) in &target.stages {
+        check_steps(&format!("stage {stage} of target {name}"), &chain.steps)?;
+    }
     check_steps(&format!("target {name}"), &target.build.steps)?;
     check_steps(&format!("target {name}'s image"), &target.image.runtime_steps)?;
-    if !target.stages.is_empty() {
-        return Err(unsupported(
-            format!("the stages of target {name}"),
-            "P5 (the Dockerfile frontend)",
-        ));
-    }
     let c = &target.image.config;
     if c.entrypoint.is_some()
         || c.cmd.is_some()
@@ -297,14 +297,30 @@ fn home_of(passwd: Option<&str>, uid: u64) -> Option<String> {
     })
 }
 
-/// Runs `target`'s build chain from `repo_root`.
+/// Runs `target`'s build chain from `repo_root`, after the stages it uses (each kept in
+/// `ctx.stages`).
 pub fn run_chain(ctx: &mut BuildCtx, target: &Target, repo_root: &Path) -> Result<ChainState, BuildError> {
     check_supported(target)?;
+    let source_root = repo_root.join(&target.root);
+    for stage in crate::graph::stage_order(target)? {
+        let chain = &target.stages[&stage];
+        let what = format!("stage {stage} of target {}", target.name);
+        let state = run_steps(
+            ctx,
+            &what,
+            &target.name,
+            chain,
+            &source_root,
+            crate::stopgap::Role::Build,
+        )?;
+        ctx.stages.insert((target.name.clone(), stage), state);
+    }
     run_steps(
         ctx,
         &target.name,
+        &target.name,
         &target.build,
-        &repo_root.join(&target.root),
+        &source_root,
         crate::stopgap::Role::Build,
     )
 }
@@ -316,12 +332,14 @@ pub(crate) enum LoweredBase<'c> {
     Oci { reference: String, digest: Option<String> },
     /// The composite of these catalog layers.
     Catalog(&'c [CatalogRef]),
+    /// Where the stage of this name ended.
+    Stage(&'c str),
 }
 
 /// `chain`'s base and the steps that run on it. A catalog base with a PHP-only layer is lowered
 /// onto its stopgap image and install steps, with the stopgap's `apt` lowering; any other catalog
 /// base is resolved against the catalog, with no install steps, and its `apt` steps pin a Debian
-/// snapshot (spec §4.3).
+/// snapshot (spec §4.3). A stage base is built on as it ended.
 pub(crate) fn lower_base(
     chain: &Chain,
     role: crate::stopgap::Role,
@@ -353,7 +371,10 @@ pub(crate) fn lower_base(
             LoweredBase::Catalog(layers),
             chain.steps.iter().map(crate::apt::lower).collect(),
         ),
-        Base::Stage { .. } => unreachable!("check_base refuses stages"),
+        Base::Stage { name } => (
+            LoweredBase::Stage(name),
+            chain.steps.iter().map(crate::stopgap::lower_step).collect(),
+        ),
     })
 }
 
@@ -382,16 +403,36 @@ fn catalog_base(ctx: &BuildCtx, refs: &[CatalogRef]) -> Result<(BaseImage, Resol
     Ok((base, r))
 }
 
-/// Runs `chain` for the target `tname`, whose sources are under `source_root`, on the base
-/// [`lower_base`] makes of it.
+/// The layers of `base`, bottom first.
+fn layer_refs(base: &BaseImage) -> Vec<LayerRef> {
+    base.layers()
+        .iter()
+        .zip(base.diff_ids())
+        .map(|(d, id)| LayerRef {
+            descriptor: d.clone(),
+            diff_id: id.clone(),
+        })
+        .collect()
+}
+
+/// The layers of the image `reference` (pinned to `digest`), resolved like an OCI base and
+/// fetched into the store: the source of a `COPY --from=<image>` or a bind from an image.
+pub(crate) fn image_layers(ctx: &BuildCtx, reference: &str, digest: Option<&str>) -> Result<Vec<LayerRef>, BuildError> {
+    let image = resolve_base(ctx.store, reference, digest, &ctx.platform, ctx.auth.clone())?;
+    Ok(layer_refs(&image))
+}
+
+/// Runs `chain` (named `tname` in progress, records and errors), whose sources are under
+/// `source_root`, on the base [`lower_base`] makes of it. Its stage base and stage sources are
+/// the stages of the target `stages_of` in `ctx.stages`.
 pub fn run_steps(
     ctx: &mut BuildCtx,
     tname: &str,
+    stages_of: &str,
     chain: &Chain,
     source_root: &Path,
     role: crate::stopgap::Role,
 ) -> Result<ChainState, BuildError> {
-    check_base(&chain.base, tname)?;
     check_steps(tname, &chain.steps)?;
     if ctx.executor == ExecutorClass::Vm && ctx.backend.is_none() {
         return Err(BuildError::Infra(
@@ -401,7 +442,7 @@ pub fn run_steps(
         ));
     }
     let (lowered, steps) = lower_base(chain, role)?;
-    let (base, base_ref, resolution) = match lowered {
+    let mut state = match lowered {
         LoweredBase::Oci { reference, digest } => {
             let base = resolve_base(
                 ctx.store,
@@ -410,37 +451,34 @@ pub fn run_steps(
                 &ctx.platform,
                 ctx.auth.clone(),
             )?;
-            (base, reference, None)
+            ChainState::on(base, reference, None)
         }
         LoweredBase::Catalog(refs) => {
             let (base, r) = catalog_base(ctx, refs)?;
-            (base, format!("potter-catalog@{}", r.index_digest), Some(r))
+            ChainState::on(base, format!("potter-catalog@{}", r.index_digest), Some(r))
         }
-    };
-    let mut state = ChainState {
-        layers: base
-            .layers()
-            .iter()
-            .zip(base.diff_ids())
-            .map(|(d, id)| LayerRef {
-                descriptor: d.clone(),
-                diff_id: id.clone(),
-            })
-            .collect(),
-        env: base.env(),
-        workdir: base.workdir().unwrap_or_else(|| "/".into()),
-        user: base.user().unwrap_or_else(|| "0:0".into()),
-        executed: 0,
-        cached: 0,
-        records: Vec::new(),
-        base_ref,
-        base,
-        catalog: resolution,
+        // The stage as it ended: its base, its layers (and their records), env, workdir, user
+        // and key.
+        LoweredBase::Stage(name) => {
+            let stage = ctx
+                .stages
+                .get(&(stages_of.to_string(), name.to_string()))
+                .ok_or_else(|| {
+                    BuildError::Plan(format!(
+                        "{tname} builds on the stage {name}, which target {stages_of} did not build first"
+                    ))
+                })?;
+            ChainState {
+                executed: 0,
+                cached: 0,
+                ..stage.clone()
+            }
+        }
     };
     // Unpacked directories of the layers, filled in as misses need them.
     let mut lowers: Vec<Option<PathBuf>> = vec![None; state.layers.len()];
     let platform = ctx.platform.to_string();
-    let mut key = base_key(&state.base.key_digest());
+    let mut key = state.key;
     let mut runs: Vec<PathBuf> = Vec::new();
     let tname = tname.to_string();
     let mut warned = false;
@@ -471,7 +509,7 @@ pub fn run_steps(
                     // Built ahead when a VM booted for the chain, else now.
                     let layer = match prebuilt.remove(&i) {
                         Some(l) => l,
-                        None => host_layer(ctx, step, &state.layers, source_root)?,
+                        None => host_layer(ctx, step, &state.layers, source_root, stages_of)?,
                     };
                     let d = layer.diff_id.clone();
                     // The layer's digest is the step's input (spec §8.1).
@@ -695,7 +733,7 @@ pub fn run_steps(
                                     Step::Inputs { .. } | Step::CopyFrom { .. } | Step::Write { .. } => {
                                         let l = match prebuilt.get(&j) {
                                             Some(l) => l.clone(),
-                                            None => host_layer(ctx, s, &state.layers, source_root)?,
+                                            None => host_layer(ctx, s, &state.layers, source_root, stages_of)?,
                                         };
                                         prebuilt.insert(j, l.clone());
                                         later.push((j, l));
@@ -992,7 +1030,7 @@ pub fn run_steps(
     for run in runs {
         let _ = ctx.sandbox.remove(&run);
     }
-    result.map(|()| state)
+    result.map(|()| ChainState { key, ..state })
 }
 
 /// Ends the build VM, if any. An unclean shutdown after the diffs were verified and stored
@@ -1049,8 +1087,15 @@ fn cache_uses(sname: &str, mounts: &[CacheMount]) -> Result<Vec<crate::vm::cache
 }
 
 /// The layer of an `Inputs`, `CopyFrom` or `Write` step, built on the host over `layers` (whose
-/// `/etc/passwd` and `/etc/group` resolve an owner's names), stored.
-fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Path) -> Result<LayerRef, BuildError> {
+/// `/etc/passwd` and `/etc/group` resolve an owner's names), stored. A copy's stage source is a
+/// stage of the target `stages_of`.
+fn host_layer(
+    ctx: &BuildCtx,
+    step: &Step,
+    layers: &[LayerRef],
+    source_root: &Path,
+    stages_of: &str,
+) -> Result<LayerRef, BuildError> {
     use std::io::Seek;
     let sname = step.name();
     std::fs::create_dir_all(ctx.home.runs()).map_err(io("creating the runs directory"))?;
@@ -1104,23 +1149,43 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
             mode,
             ..
         } => {
-            let potter_plan::CopySource::Target(source) = from else {
-                unreachable!("check_steps refuses stage and image sources")
+            let source_layers = match from {
+                CopySource::Target(source) => ctx.deps.get(source).cloned().ok_or_else(|| {
+                    BuildError::Plan(format!("step {sname} copies from {source}, which was not built first"))
+                })?,
+                CopySource::Stage(stage) => ctx
+                    .stages
+                    .get(&(stages_of.to_string(), stage.clone()))
+                    .map(|s| s.layers.clone())
+                    .ok_or_else(|| {
+                        BuildError::Plan(format!(
+                            "step {sname} copies from the stage {stage}, which target {stages_of} did not build first"
+                        ))
+                    })?,
+                CopySource::Image { reference, digest } => image_layers(ctx, reference, digest.as_deref())?,
             };
-            let source_layers = ctx.deps.get(source).ok_or_else(|| {
-                BuildError::Plan(format!("step {sname} copies from {source}, which was not built first"))
-            })?;
             let (uid, gid, _) = ids(who, ctx.store, layers, &format!("step {sname}"))?;
+            // The directories a Dockerfile's copy makes are the step's, as BuildKit's `mkdir -p`
+            // makes them; a copy between targets keeps making root's 0755 ones.
+            let made_dirs = match from {
+                CopySource::Target(_) => ((0, 0), 0o755),
+                _ => ((uid, gid), mode.map_or(0o755, |m| m & 0o777)),
+            };
+            let below = Below::of(&openers(ctx.store, layers))?;
             let spill = ctx.home.runs();
             let spec = crate::merge::CopySpec {
                 paths,
                 dest,
                 owner: Some((uid, gid)),
                 mode: *mode,
+                made_dirs,
                 epoch: epoch(),
                 spill_dir: &spill,
+                below: &below,
             };
-            crate::merge::copy_layer(&openers(ctx.store, source_layers), &spec, file)?.0
+            crate::merge::copy_layer(&openers(ctx.store, &source_layers), &spec, file)
+                .map_err(in_step(sname))?
+                .0
         }
         _ => unreachable!("only inputs, copies and writes are built on the host"),
     };
@@ -1145,15 +1210,15 @@ fn in_step(sname: &str) -> impl Fn(BuildError) -> BuildError + '_ {
 
 /// Whether the host can build `step`'s layer before the steps ahead of it run: its owner is
 /// numeric, so no earlier step's `/etc/passwd` can change it, and it does not look at the
-/// filesystem below it (docker-layout inputs and write steps do), which earlier steps change.
+/// filesystem below it (docker-layout inputs, copies and write steps do), which earlier steps
+/// change.
 fn buildable_ahead(step: &Step) -> bool {
     match step {
         Step::Inputs {
             owner,
             layout: InputsLayout::Tree,
             ..
-        }
-        | Step::CopyFrom { owner, .. } => owner_is_numeric(owner),
+        } => owner_is_numeric(owner),
         _ => false,
     }
 }
@@ -1315,24 +1380,34 @@ mod tests {
             cache_from: None,
             cache_to: None,
             deps: BTreeMap::new(),
+            stages: Default::default(),
             catalog: None,
             progress: &mut progress,
         };
-        let copy = Step::CopyFrom {
-            name: "copy".into(),
-            from: CopySource::Stage("build".into()),
-            paths: vec!["/x".into()],
-            dest: "/x".into(),
-            owner: "0:0".into(),
-            mode: None,
-        };
+        let mut bound = run("bound");
+        if let Step::Run { binds, .. } = &mut bound {
+            binds.push(Bind {
+                from: BindSource::Context,
+                source: ".".into(),
+                target: "/src".into(),
+                exclude: vec![],
+            });
+        }
         let chain = Chain {
             base: oci(),
-            steps: vec![copy],
+            steps: vec![bound],
         };
-        let err = run_steps(&mut ctx, "app:run", &chain, dir.path(), crate::stopgap::Role::Run).unwrap_err();
+        let err = run_steps(
+            &mut ctx,
+            "app:run",
+            "app",
+            &chain,
+            dir.path(),
+            crate::stopgap::Role::Run,
+        )
+        .unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
-        assert!(err.to_string().contains("stage"), "{err}");
+        assert!(err.to_string().contains("bind mounts"), "{err}");
     }
 
     /// A store, a potter home and a build context over them on `platform`, with `catalog`.
@@ -1367,6 +1442,7 @@ mod tests {
             cache_from: None,
             cache_to: None,
             deps: BTreeMap::new(),
+            stages: Default::default(),
             catalog,
             progress: &mut progress,
         };
@@ -1508,7 +1584,7 @@ mod tests {
         );
         assert!(steps.is_empty(), "no prelude steps: {steps:?}");
         let state = with_ctx(dir.path(), "linux/arm64", Some(&cat), |ctx| {
-            run_steps(ctx, "app", &chain, dir.path(), crate::stopgap::Role::Build)
+            run_steps(ctx, "app", "app", &chain, dir.path(), crate::stopgap::Role::Build)
         })
         .unwrap();
         assert_eq!(state.base.repository, crate::composite::REPOSITORY);
@@ -1522,7 +1598,7 @@ mod tests {
 
         // A non-PHP catalog base with no catalog loaded is potter's bug, not the plan's.
         let err = with_ctx(dir.path(), "linux/arm64", None, |ctx| {
-            run_steps(ctx, "app", &chain, dir.path(), crate::stopgap::Role::Build)
+            run_steps(ctx, "app", "app", &chain, dir.path(), crate::stopgap::Role::Build)
         })
         .unwrap_err();
         assert_eq!(err.exit_code(), 4, "{err}");
@@ -1586,7 +1662,7 @@ mod tests {
         let run = |base: Base, platform: &str| {
             let chain = Chain { base, steps: vec![] };
             with_ctx(dir.path(), platform, Some(&cat), |ctx| {
-                run_steps(ctx, "app", &chain, dir.path(), crate::stopgap::Role::Build)
+                run_steps(ctx, "app", "app", &chain, dir.path(), crate::stopgap::Role::Build)
             })
             .unwrap_err()
         };
@@ -1733,6 +1809,262 @@ mod tests {
         assert!(check_supported(&t).is_ok(), "{:?}", check_supported(&t));
     }
 
+    fn write(name: &str, path: &str) -> Step {
+        Step::Write {
+            name: name.into(),
+            dirs: vec![],
+            files: vec![GeneratedFile {
+                path: path.into(),
+                content: format!("{name}\n"),
+                mode: 0o644,
+            }],
+            owner: "0:0".into(),
+        }
+    }
+
+    fn copy_from(name: &str, from: CopySource, paths: &[&str], dest: &str) -> Step {
+        Step::CopyFrom {
+            name: name.into(),
+            from,
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            dest: dest.into(),
+            owner: "0:0".into(),
+            mode: None,
+        }
+    }
+
+    fn scratch() -> Base {
+        Base::Oci {
+            reference: crate::base::SCRATCH.into(),
+            digest: None,
+        }
+    }
+
+    fn registry_base(reference: &str) -> Base {
+        Base::Oci {
+            reference: reference.into(),
+            digest: None,
+        }
+    }
+
+    /// The paths in the layer blob `layer`.
+    fn layer_paths(store: &Store, layer: &LayerRef) -> Vec<String> {
+        let blob = store.open_blob(&layer.descriptor.digest).unwrap();
+        ::tar::Archive::new(blob)
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().display().to_string())
+            .collect()
+    }
+
+    fn host() -> String {
+        kiln_oci::Platform::host().to_string()
+    }
+
+    #[test]
+    fn stage_base_stacks_layers() {
+        let (reg, _reg_dir) =
+            crate::testing::registry_with_image("1", &[("etc/os-release", b"ID=x\n")], &["PATH=/bin", "A=1"], "/srv");
+        let reference = format!("{}/lib/base:1", reg.host());
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = target(Base::Stage { name: "s".into() }, vec![write("y", "/y")]);
+        let meta = Step::Meta {
+            name: "env".into(),
+            env: [("B".to_string(), "2".to_string())].into(),
+            workdir: Some("/app".into()),
+            user: None,
+            labels: BTreeMap::new(),
+        };
+        t.stages.insert(
+            "s".into(),
+            Chain {
+                base: registry_base(&reference),
+                steps: vec![meta, write("x", "/x")],
+            },
+        );
+        let (stage, state, again) = with_ctx(dir.path(), &host(), None, |ctx| {
+            let state = run_chain(ctx, &t, dir.path()).unwrap();
+            let stage = ctx.stages[&("app".to_string(), "s".to_string())].clone();
+            let again = run_chain(ctx, &t, dir.path()).unwrap();
+            (stage, state, again)
+        });
+        // The build chain's layers start with the stage's: the base's, then the stage's own.
+        assert_eq!(stage.layers.len(), 2);
+        assert_eq!(state.layers[..2], stage.layers[..]);
+        assert_eq!(state.layers.len(), 3);
+        // Env, workdir and the base go on from the stage.
+        assert_eq!((state.env["A"].as_str(), state.env["B"].as_str()), ("1", "2"));
+        assert_eq!(state.workdir, "/app");
+        assert_eq!(state.base_ref, reference);
+        assert_eq!(state.base.key_digest(), stage.base.key_digest());
+        // Every layer above the base is recorded, the stage's under the stage's name.
+        let records: Vec<(&str, &str)> = state
+            .records
+            .iter()
+            .map(|r| (r.chain.as_str(), r.step.as_str()))
+            .collect();
+        assert_eq!(records, [("stage s of target app", "x"), ("app", "y")]);
+        // Its key goes on from the stage's, and the same plan keys the same way again.
+        assert_eq!(state.records[1].key, again.records[1].key);
+        assert_eq!(state.key, again.key);
+        assert_ne!(state.key, stage.key);
+    }
+
+    #[test]
+    fn copy_from_stage_reads_merged_view() {
+        use kiln_erofs::testtar::{Opts, TarBuilder};
+        let o = Opts::default();
+        let mut l0 = TarBuilder::new();
+        l0.dir("out", &o).file("out/app", b"app", &o).file("out/gone", b"g", &o);
+        let mut l1 = TarBuilder::new();
+        l1.whiteout("out/gone");
+        let (reg, _reg_dir) = crate::testing::registry_with_layers("1", &[l0.finish(), l1.finish()], &[], "/");
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = target(
+            scratch(),
+            vec![
+                copy_from("one", CopySource::Stage("s".into()), &["/out/app"], "/app"),
+                copy_from("all", CopySource::Stage("s".into()), &["/out"], "/all"),
+                copy_from("glob", CopySource::Stage("s".into()), &["/out/*"], "/glob/"),
+            ],
+        );
+        t.stages.insert(
+            "s".into(),
+            Chain {
+                base: registry_base(&format!("{}/lib/base:1", reg.host())),
+                steps: vec![write("new", "/out/new")],
+            },
+        );
+        let listings = with_ctx(dir.path(), &host(), None, |ctx| {
+            let state = run_chain(ctx, &t, dir.path()).unwrap();
+            state
+                .layers
+                .iter()
+                .map(|l| layer_paths(ctx.store, l))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            listings,
+            [
+                vec!["app"],
+                vec!["all", "all/app", "all/new"],
+                vec!["glob", "glob/app", "glob/new"]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stage_nobody_built_is_a_plan_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Chain {
+            base: Base::Stage { name: "s".into() },
+            steps: vec![],
+        };
+        let err = with_ctx(dir.path(), &host(), None, |ctx| {
+            run_steps(ctx, "app", "app", &chain, dir.path(), crate::stopgap::Role::Build)
+        })
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let copy = Chain {
+            base: scratch(),
+            steps: vec![copy_from("c", CopySource::Stage("s".into()), &["/x"], "/x")],
+        };
+        let err = with_ctx(dir.path(), &host(), None, |ctx| {
+            run_steps(ctx, "app", "app", &copy, dir.path(), crate::stopgap::Role::Build)
+        })
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("step c"), "{err}");
+    }
+
+    #[test]
+    fn scratch_base_has_no_layers() {
+        use crate::assemble::build_target;
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = target(scratch(), vec![write("x", "/x")]);
+        t.image.config.env.insert("K".into(), "V".into());
+        let built = with_ctx(dir.path(), &host(), None, |ctx| build_target(ctx, &t, dir.path(), &[])).unwrap();
+        let store = kiln_store::Store::open(dir.path().join("kiln")).unwrap();
+        let m: kiln_oci::ImageManifest =
+            serde_json::from_slice(&store.read_metadata(&built.manifest_digest).unwrap()).unwrap();
+        assert_eq!(m.layers.len(), 1, "the write step's layer alone");
+        let config: kiln_oci::ImageConfig =
+            serde_json::from_slice(&store.read_metadata(&m.config.digest).unwrap()).unwrap();
+        let env = config.config.and_then(|c| c.env).unwrap_or_default();
+        assert_eq!(env, ["K=V"], "no env from any base");
+        assert!(built.bases.is_empty(), "the empty base is no image: {:?}", built.bases);
+    }
+
+    #[test]
+    fn copy_from_image() {
+        let (reg, _reg_dir) =
+            crate::testing::registry_with_image("1", &[("usr/share/site/index.html", b"hi")], &["PATH=/bin"], "/");
+        let reference = format!("{}/lib/site:1", reg.host());
+        let dir = tempfile::tempdir().unwrap();
+        let image = |digest: Option<String>| CopySource::Image {
+            reference: reference.clone(),
+            digest,
+        };
+        let digest = with_ctx(dir.path(), &host(), None, |ctx| {
+            resolve_base(ctx.store, &reference, None, &ctx.platform, ctx.auth.clone())
+                .unwrap()
+                .key_digest()
+        });
+        let t = target(
+            scratch(),
+            vec![
+                copy_from("tag", image(None), &["/usr/share/site/index.html"], "/www/"),
+                copy_from("pinned", image(Some(digest)), &["/usr/share/site"], "/pinned"),
+            ],
+        );
+        let listings = with_ctx(dir.path(), &host(), None, |ctx| {
+            let state = run_chain(ctx, &t, dir.path()).unwrap();
+            state
+                .layers
+                .iter()
+                .map(|l| layer_paths(ctx.store, l))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            listings,
+            [vec!["www", "www/index.html"], vec!["pinned", "pinned/index.html"]]
+        );
+    }
+
+    #[test]
+    fn stages_scratch_and_stage_and_image_sources_are_accepted() {
+        let copy = |from: CopySource| Step::CopyFrom {
+            name: "copy".into(),
+            from,
+            paths: vec!["/out/*.so".into()],
+            dest: "/lib/".into(),
+            owner: "app".into(),
+            mode: None,
+        };
+        let scratch = Base::Oci {
+            reference: crate::base::SCRATCH.into(),
+            digest: None,
+        };
+        let mut t = target(
+            Base::Stage { name: "build".into() },
+            vec![
+                copy(CopySource::Stage("build".into())),
+                copy(CopySource::Image {
+                    reference: "nginx".into(),
+                    digest: None,
+                }),
+            ],
+        );
+        t.stages.insert(
+            "build".into(),
+            Chain {
+                base: scratch,
+                steps: vec![run("make")],
+            },
+        );
+        assert!(check_supported(&t).is_ok(), "{:?}", check_supported(&t));
+    }
+
     #[test]
     fn what_p2b_does_not_ship_is_refused_by_name() {
         let copy = Step::CopyFrom {
@@ -1760,14 +2092,6 @@ mod tests {
                 stop_signal: "SIGQUIT".into(),
             }],
         );
-        let stage = Base::Stage { name: "build".into() };
-        let mut image_copy = copy.clone();
-        if let Step::CopyFrom { from, .. } = &mut image_copy {
-            *from = CopySource::Image {
-                reference: "nginx".into(),
-                digest: None,
-            };
-        }
         let mut bound = run("bound");
         if let Step::Run { binds, .. } = &mut bound {
             binds.push(Bind {
@@ -1777,22 +2101,20 @@ mod tests {
                 exclude: vec![],
             });
         }
-        let mut staged = target(oci(), vec![]);
+        // A bind in a stage is refused too, naming the stage.
+        let mut staged = target(oci(), vec![copy]);
         staged.stages.insert(
             "build".into(),
             Chain {
                 base: oci(),
-                steps: vec![],
+                steps: vec![bound.clone()],
             },
         );
         let mut ports = target(oci(), vec![]);
         ports.image.config.exposed_ports.push("80/tcp".into());
         let cases = [
-            (target(stage, vec![]), "stage"),
-            (target(oci(), vec![copy]), "stage"),
-            (target(oci(), vec![image_copy]), "image source"),
             (target(oci(), vec![bound]), "bind mounts"),
-            (staged, "stages"),
+            (staged, "stage build of target app"),
             (ports, "ports"),
             (services, "services"),
         ];

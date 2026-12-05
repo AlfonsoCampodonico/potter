@@ -193,6 +193,113 @@ fn a_chain_runs_then_hits_and_undeclared_changes_keep_every_key() {
     assert_eq!(ctx.chain(&target, repo.path()).unwrap().executed, 1);
 }
 
+/// A target on `base` whose stages are `stages` (name, base stage or `None` for `base`, steps).
+fn staged(
+    ctx: &Ctx,
+    base: &str,
+    stages: &[(&str, Option<&str>, Vec<potter_plan::Step>)],
+    build_base: Option<&str>,
+    steps: Vec<potter_plan::Step>,
+) -> potter_plan::Target {
+    let on = |stage: Option<&str>| match stage {
+        Some(name) => potter_plan::Base::Stage { name: name.into() },
+        None => potter_plan::Base::Oci {
+            reference: base.into(),
+            digest: None,
+        },
+    };
+    let mut target = ctx.target(base, steps);
+    target.build.base = on(build_base);
+    target.image.base = target.build.base.clone();
+    for (name, stage_base, steps) in stages {
+        target.stages.insert(
+            name.to_string(),
+            potter_plan::Chain {
+                base: on(*stage_base),
+                steps: steps.clone(),
+            },
+        );
+    }
+    target
+}
+
+fn copy_stage(name: &str, stage: &str, paths: &[&str], dest: &str) -> potter_plan::Step {
+    potter_plan::Step::CopyFrom {
+        name: name.into(),
+        from: potter_plan::CopySource::Stage(stage.into()),
+        paths: paths.iter().map(|p| p.to_string()).collect(),
+        dest: dest.into(),
+        owner: "0:0".into(),
+        mode: None,
+    }
+}
+
+#[test]
+fn stage_base_stacks_layers() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let repo = repo(&[]);
+    let target = staged(
+        &ctx,
+        &base,
+        &[("s", None, vec![run("x", "echo x > /x")])],
+        Some("s"),
+        vec![run("check", "test -f /x && test ! -e /y && echo y > /y")],
+    );
+    let state = ctx.chain(&target, repo.path()).unwrap();
+    // busybox, the stage's step, the build chain's step.
+    assert_eq!(state.layers.len(), 3);
+    assert!(ctx.layer_paths(&state.layers[1]).contains(&"x".to_string()));
+    assert!(ctx.layer_paths(&state.layers[2]).contains(&"y".to_string()));
+    assert_eq!(state.executed, 1, "the stage's step runs in the stage's chain");
+}
+
+#[test]
+fn stage_results_are_cached() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let repo = repo(&[]);
+    let target = staged(
+        &ctx,
+        &base,
+        &[
+            ("a", None, vec![run("make-a", "mkdir -p /out && echo a > /out/a")]),
+            ("b", Some("a"), vec![run("make-b", "rm /out/a && echo b > /out/b")]),
+            ("unused", None, vec![run("never", "exit 1")]),
+        ],
+        None,
+        vec![
+            copy_stage("pick", "b", &["/out"], "/app"),
+            run("check", "test -f /app/b && test ! -e /app/a"),
+        ],
+    );
+    let (first, events) = ctx.chain_events(&target, repo.path());
+    first.unwrap();
+    let ran: Vec<(&str, &str)> = events
+        .iter()
+        .filter(|(_, _, s)| matches!(s, potter_exec::chain::StepState::Done { .. }))
+        .map(|(t, s, _)| (t.as_str(), s.as_str()))
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            ("stage a of target app", "make-a"),
+            ("stage b of target app", "make-b"),
+            ("app", "check"),
+        ]
+    );
+    let (second, events) = ctx.chain_events(&target, repo.path());
+    second.unwrap();
+    let hits: Vec<(&str, &str)> = events.iter().map(|(t, s, _)| (t.as_str(), s.as_str())).collect();
+    assert_eq!(hits, ran, "every step of every stage reports once");
+    assert!(
+        events
+            .iter()
+            .all(|(_, _, s)| *s == potter_exec::chain::StepState::Cached),
+        "{events:?}"
+    );
+}
+
 #[test]
 fn a_failing_step_reports_its_tail_and_caches_nothing() {
     let Some(ctx) = Ctx::new() else { return };

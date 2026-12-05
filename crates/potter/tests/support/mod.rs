@@ -161,6 +161,9 @@ fn serve_root(root: Vec<u8>) -> (kiln_registry::testregistry::TestRegistry, temp
     (reg, dir, reference)
 }
 
+/// A step's progress: its chain, its name and its state.
+pub type StepEvent = (String, String, potter_exec::chain::StepState);
+
 /// A step's run: where its upper and run directory are.
 pub struct Ran {
     pub outcome: potter_exec::ns::StepOutcome,
@@ -224,6 +227,7 @@ impl Ctx {
             cache_from: None,
             cache_to: None,
             deps: Default::default(),
+            stages: Default::default(),
             catalog: None,
             progress: &mut progress,
         };
@@ -256,6 +260,7 @@ impl Ctx {
             cache_from: None,
             cache_to: None,
             deps: Default::default(),
+            stages: Default::default(),
             catalog: None,
             progress: &mut progress,
         };
@@ -295,12 +300,52 @@ impl Ctx {
             cache_from: None,
             cache_to: None,
             deps: Default::default(),
+            stages: Default::default(),
             catalog: None,
             progress: &mut progress,
         };
         let r = potter_exec::chain::run_chain(&mut ctx, target, repo);
         drop(ctx);
         (r, lines)
+    }
+
+    /// Runs `target`'s chain, collecting the step progress events.
+    pub fn chain_events(
+        &self,
+        target: &potter_plan::Target,
+        repo: &Path,
+    ) -> (Result<potter_exec::chain::ChainState, BuildError>, Vec<StepEvent>) {
+        let tenant = potter_cache::Tenant::local();
+        let index = self.home.index(&tenant).unwrap();
+        let mut events = Vec::new();
+        let mut progress = |p: potter_exec::chain::Progress| {
+            if let potter_exec::chain::Progress::Step { target, step, state } = p {
+                events.push((target, step, state));
+            }
+        };
+        let mut ctx = potter_exec::chain::BuildCtx {
+            store: &self.store,
+            home: &self.home,
+            tenant: &tenant,
+            index: &index,
+            sandbox: &self.sandbox,
+            platform: kiln_oci::Platform::host(),
+            no_cache: false,
+            auth: kiln_registry::DockerConfig::anonymous(),
+            executor: potter_cache::ExecutorClass::Ns,
+            backend: None,
+            secrets: &Default::default(),
+            tenant_key: [7u8; 32],
+            cache_from: None,
+            cache_to: None,
+            deps: Default::default(),
+            stages: Default::default(),
+            catalog: None,
+            progress: &mut progress,
+        };
+        let r = potter_exec::chain::run_chain(&mut ctx, target, repo);
+        drop(ctx);
+        (r, events)
     }
 
     pub fn index_entries(&self) -> usize {
@@ -501,6 +546,7 @@ impl Ctx {
             cache_from: None,
             cache_to: None,
             deps: Default::default(),
+            stages: Default::default(),
             catalog: None,
             progress: &mut progress,
         };

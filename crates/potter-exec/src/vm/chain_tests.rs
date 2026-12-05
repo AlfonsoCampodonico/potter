@@ -158,6 +158,7 @@ fn with_ctx<R>(
         cache_from: None,
         cache_to: None,
         deps: BTreeMap::new(),
+        stages: BTreeMap::new(),
         catalog: None,
         progress: &mut progress,
     };

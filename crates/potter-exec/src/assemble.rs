@@ -568,6 +568,7 @@ pub fn build_target(
         let run = run_steps(
             ctx,
             &format!("{}:run", target.name),
+            &target.name,
             &run_chain,
             &repo_root.join(&target.root),
             crate::stopgap::Role::Run,
@@ -575,7 +576,8 @@ pub fn build_target(
         let mut layers = run.layers.clone();
         let run_base = RunBase::of(ctx.store, &run).map_err(|e| infra(&e))?;
         steps.extend(run.records.iter().cloned());
-        if run.catalog.is_none() {
+        // Neither a composite nor the empty base is an image of its own.
+        if run.catalog.is_none() && run.base_ref != crate::base::SCRATCH {
             bases.push(BaseRecord {
                 reference: run.base_ref.clone(),
                 digest: run.base.resolved.manifest_digest.clone(),
@@ -631,7 +633,10 @@ pub fn build_target(
         layers.iter().map(|l| l.diff_id.clone()).collect(),
     );
     steps.extend(chain.records.iter().cloned());
-    if chain.catalog.is_none() && !bases.iter().any(|b| b.digest == chain.base.resolved.manifest_digest) {
+    if chain.catalog.is_none()
+        && chain.base_ref != crate::base::SCRATCH
+        && !bases.iter().any(|b| b.digest == chain.base.resolved.manifest_digest)
+    {
         bases.insert(
             0,
             BaseRecord {

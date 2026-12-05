@@ -922,6 +922,7 @@ fn rebase(
         cache_from: None,
         cache_to: None,
         deps: Default::default(),
+        stages: Default::default(),
         catalog: catalog.as_ref(),
         progress: &mut progress,
     };
@@ -1219,6 +1220,7 @@ fn build(
         cache_from: cache_from.as_ref(),
         cache_to: cache_to.as_ref(),
         deps: Default::default(),
+        stages: Default::default(),
         catalog: catalog.as_ref(),
         progress: &mut progress,
     };

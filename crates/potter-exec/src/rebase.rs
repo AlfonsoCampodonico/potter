@@ -617,7 +617,7 @@ pub fn rebase(ctx: &mut BuildCtx, req: &Request) -> Result<Rebased, BuildError> 
     // The run chain has no inputs: its steps see an empty source root.
     std::fs::create_dir_all(ctx.home.runs()).map_err(io("creating the runs directory"))?;
     let empty = tempfile::tempdir_in(ctx.home.runs()).map_err(io("creating an empty source root"))?;
-    let run = run_steps(ctx, "rebase", &chain, empty.path(), crate::stopgap::Role::Run)?;
+    let run = run_steps(ctx, "rebase", "rebase", &chain, empty.path(), crate::stopgap::Role::Run)?;
     // Nothing is tagged yet. The soname gate counts the layers kept byte for byte and the new
     // runtime steps' layers, never the old ones the rebase drops.
     let (replaced, verdicts) = match catalog {
