@@ -525,7 +525,12 @@ fn expand_template(t: &str) -> String {
 fn replace(pat: &[Pat], value: &str, replacement: &str, all: bool) -> String {
     let text: Vec<char> = value.chars().collect();
     let find = |from: usize| (from..=text.len()).find_map(|s| match_at(pat, &text, s, true).map(|e| (s, e)));
-    let repl = expand_template(replacement);
+    // lex.go uses the replacement literally for `/`; only `//` (ReplaceAllString) expands `$` templates.
+    let repl = if all {
+        expand_template(replacement)
+    } else {
+        replacement.to_string()
+    };
     let mut out = String::new();
     if !all {
         return match find(0) {
@@ -809,6 +814,8 @@ mod tests {
             ("${FOO///}", &[], Some("")),
             ("${FOO/b*r/X}", &[("FOO", "foobarbaz")], Some("fooXbaz")),
             ("${FOO//o/0}", &[("FOO", "foo")], Some("f00")),
+            (r"${FOO/a/\$x}", &[("FOO", "bab")], Some(r"b\$xb")),
+            (r"${FOO//a/\$x}", &[("FOO", "bab")], Some(r"b\b")),
         ];
         for (input, env, want) in cases {
             let vars = v(env);
