@@ -581,6 +581,27 @@ fn name_owner_resolves_from_stage_passwd() {
 }
 
 #[test]
+fn copied_entries_that_clash_with_the_filesystem_below_name_the_step() {
+    // A write step makes /app/a.txt a directory; copying the file src/a.txt onto it fails.
+    let w = world();
+    let [copy, _] = <[Step; 2]>::try_from(copy_and_write("1000:1000")).unwrap();
+    let dir = Step::Write {
+        name: "mkdir".into(),
+        dirs: vec!["/app/a.txt".into()],
+        files: vec![],
+        owner: "0:0".into(),
+    };
+    let t = target(&w, vec![dir, copy]);
+    let err = chain(&w, &t, ExecutorClass::Ns, None, &BTreeMap::new()).0.unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert!(
+        err.to_string()
+            .contains("step copy: cannot replace to directory /app/a.txt with file"),
+        "{err}"
+    );
+}
+
+#[test]
 fn layers_that_look_below_wait_for_the_steps_before_them() {
     // Write steps and docker-layout inputs see the filesystem below them, which the steps
     // before them change: whatever their owner, they are built when reached, and the chain

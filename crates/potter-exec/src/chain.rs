@@ -1084,7 +1084,7 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
                 mode: *mode,
                 below: &below,
             };
-            build_inputs(&spec, file)?.0
+            build_inputs(&spec, file).map_err(in_step(sname))?.0
         }
         Step::Write {
             dirs,
@@ -1094,7 +1094,7 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
         } => {
             let (uid, gid, _) = ids(who, ctx.store, layers, &format!("step {sname}"))?;
             let below = Below::of(&openers(ctx.store, layers))?;
-            crate::write::build_write(dirs, files, (uid, gid), epoch(), &below, file)?
+            crate::write::build_write(dirs, files, (uid, gid), epoch(), &below, file).map_err(in_step(sname))?
         }
         Step::CopyFrom {
             from,
@@ -1133,6 +1133,14 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
         descriptor: Descriptor::new(media::OCI_LAYER_TAR, d.clone(), size),
         diff_id: d,
     })
+}
+
+/// Names the step in a plan error about it.
+fn in_step(sname: &str) -> impl Fn(BuildError) -> BuildError + '_ {
+    move |e| match e {
+        BuildError::Plan(m) => BuildError::Plan(format!("step {sname}: {m}")),
+        e => e,
+    }
 }
 
 /// Whether the host can build `step`'s layer before the steps ahead of it run: its owner is

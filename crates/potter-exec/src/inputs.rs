@@ -697,8 +697,22 @@ fn docker_layer(
                             .and_then(|p| p.strip_prefix('/'))
                             .unwrap_or(&path)
                     };
+                    let to = join(dest, below);
+                    // What is inside a copied directory is not resolved through the symlinks
+                    // below, and replaces nothing that is not its kind (BuildKit's Dockerfile
+                    // COPY never sets alwaysReplaceExistingDestPaths): a directory onto a
+                    // symlink or file, or a file onto a directory, fails as it does there.
+                    match (&item.kind, spec.below.find_no_follow(&to)) {
+                        (Kind::Dir, Found::Other) => {
+                            return Err(BuildError::Plan(format!("cannot copy to non-directory: /{to}")));
+                        }
+                        (Kind::File { .. } | Kind::Symlink { .. }, Found::Dir) => {
+                            return Err(BuildError::Plan(format!("cannot replace to directory /{to} with file")));
+                        }
+                        _ => {}
+                    }
                     let meta = copied(&item);
-                    layer.insert(join(dest, below), Entry { kind: item.kind, meta });
+                    layer.insert(to, Entry { kind: item.kind, meta });
                 }
             }
         }
@@ -1089,6 +1103,43 @@ mod tests {
         assert_eq!(paths("src", "/lib"), ["usr/lib/f"]);
         // `/lib` itself is a directory through its link: the file goes inside.
         assert_eq!(paths("x", "/lib"), ["usr/lib/x"]);
+    }
+
+    #[test]
+    fn docker_dir_entries_onto_non_directories_below_fail() {
+        // `COPY rootfs/ /` onto a merged-usr base: `rootfs/lib` would shadow the `/lib` link.
+        let below = Below::with(&[
+            ("usr", None),
+            ("usr/lib", None),
+            ("lib", Some("usr/lib")),
+            ("etc", None),
+        ]);
+        let t = context(&[("rootfs/lib/x", "x"), ("rootfs/usr/lib/y", "y")]);
+        let Err(err) = docker_over(t.path(), &["rootfs"], "/", &below) else {
+            panic!("a plan error")
+        };
+        assert!(
+            matches!(&err, BuildError::Plan(m) if m == "cannot copy to non-directory: /lib"),
+            "{err:?}"
+        );
+        assert_eq!(err.exit_code(), 2);
+        // Through the real directory it is fine (copied directories carry their own metadata),
+        // and the link itself is left alone.
+        let t = context(&[("rootfs/usr/lib/y", "y")]);
+        let paths: Vec<String> = entries(&docker_over(t.path(), &["rootfs"], "/", &below).unwrap())
+            .into_iter()
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(paths, ["usr", "usr/lib", "usr/lib/y"]);
+        // A file onto a directory below fails too, as BuildKit does.
+        let t = context(&[("rootfs/etc", "e")]);
+        let Err(err) = docker_over(t.path(), &["rootfs"], "/", &below) else {
+            panic!("a plan error")
+        };
+        assert!(
+            matches!(&err, BuildError::Plan(m) if m == "cannot replace to directory /etc with file"),
+            "{err:?}"
+        );
     }
 
     #[test]

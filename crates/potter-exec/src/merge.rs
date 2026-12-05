@@ -551,6 +551,30 @@ impl Below {
         resolve(&self.map, path).ok_or_else(|| BuildError::Plan(format!("a symlink loop below /{path}")))
     }
 
+    /// What `path` itself is, its last component not followed (a symlink is `Other`); the
+    /// symlinks on the way to it are followed, as [`Below::resolve`] follows them.
+    pub fn find_no_follow(&self, path: &str) -> Found {
+        let path = path.trim_matches('/');
+        let (parent, name) = match path.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None if path.is_empty() => return Found::Dir,
+            None => ("", path),
+        };
+        let Some(parent) = resolve(&self.map, parent) else {
+            return Found::Other;
+        };
+        let at = if parent.is_empty() {
+            name.to_string()
+        } else {
+            format!("{parent}/{name}")
+        };
+        match self.map.get(&at) {
+            Some(Node { kind: Kind::Dir, .. }) => Found::Dir,
+            Some(_) => Found::Other,
+            None => Found::Missing,
+        }
+    }
+
     /// A view holding directories, and symlinks where a target is given, for tests.
     #[cfg(test)]
     pub(crate) fn with(entries: &[(&str, Option<&str>)]) -> Self {
