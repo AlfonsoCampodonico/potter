@@ -181,6 +181,7 @@ impl Ctx {
             root: ".".into(),
             platform: None,
             provider: "none".into(),
+            stages: Default::default(),
             build: potter_plan::Chain {
                 base: base.clone(),
                 steps,

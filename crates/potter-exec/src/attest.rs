@@ -594,6 +594,7 @@ mod tests {
             root: ".".into(),
             platform: None,
             provider: "none".into(),
+            stages: Default::default(),
             build: Chain {
                 base: base.clone(),
                 steps: vec![
@@ -603,6 +604,9 @@ mod tests {
                         exclude: vec![],
                         dest: "/app".into(),
                         owner: "0:0".into(),
+                        layout: Default::default(),
+                        ignore: Default::default(),
+                        mode: None,
                     },
                     Step::Run {
                         name: "build".into(),
@@ -613,6 +617,7 @@ mod tests {
                         network: false,
                         cache_mounts: vec![],
                         secrets: vec![],
+                        binds: vec![],
                         timeout_secs: None,
                     },
                 ],

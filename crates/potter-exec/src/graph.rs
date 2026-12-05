@@ -13,6 +13,8 @@ fn sources(target: &Target) -> Result<Vec<&str>, BuildError> {
         if let Step::CopyFrom { name, from, .. } = step {
             match from {
                 CopySource::Target(t) => out.push(t.as_str()),
+                // An image is resolved like a base; no target builds it.
+                CopySource::Image { .. } => {}
                 CopySource::Stage(_) => {
                     return Err(BuildError::Unsupported {
                         what: format!("the stage source of step {name} of target {}", target.name),
@@ -102,6 +104,7 @@ mod tests {
             root: ".".into(),
             platform: None,
             provider: "none".into(),
+            stages: Default::default(),
             build: Chain {
                 base: base.clone(),
                 steps: copies

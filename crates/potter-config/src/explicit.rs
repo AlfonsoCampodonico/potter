@@ -133,6 +133,7 @@ pub fn explicit_target(
         root: root.into(),
         platform: None,
         provider: "none".into(),
+        stages: BTreeMap::new(),
         build: Chain {
             base: build_base,
             steps,

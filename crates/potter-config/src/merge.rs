@@ -1,6 +1,9 @@
 //! Applying potter.toml overrides onto detector output (spec §6.2, §18).
 
-use potter_plan::{CacheMount, Command, Decision, Export, Process, Sharing, Step, Target, is_name, is_relative_path};
+use potter_plan::{
+    CacheMount, Command, Decision, Export, IgnoreRules, InputsLayout, Process, Sharing, Step, Target, is_name,
+    is_relative_path,
+};
 
 use crate::error::ConfigError;
 use crate::file::{AptConfig, DEFAULT_APT_SNAPSHOT, StepConfig, TargetConfig};
@@ -34,6 +37,7 @@ pub(crate) fn run_step(name: &str, command: Command, sc: &StepConfig, key: &str)
         network: sc.network.unwrap_or(true),
         cache_mounts: cache_mounts(sc.cache.as_deref().unwrap_or(&[]), key)?,
         secrets,
+        binds: vec![],
         timeout_secs: None,
     })
 }
@@ -45,6 +49,9 @@ pub(crate) fn inputs_step(name: &str, include: &[String]) -> Step {
         exclude: vec![],
         dest: "/app".into(),
         owner: "0:0".into(),
+        layout: InputsLayout::Tree,
+        ignore: IgnoreRules::Potter,
+        mode: None,
     }
 }
 

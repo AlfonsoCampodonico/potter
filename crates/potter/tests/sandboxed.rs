@@ -140,6 +140,9 @@ fn inputs(name: &str, include: &[&str], dest: &str) -> potter_plan::Step {
         exclude: vec![],
         dest: dest.into(),
         owner: "0:0".into(),
+        layout: Default::default(),
+        ignore: Default::default(),
+        mode: None,
     }
 }
 
@@ -153,6 +156,7 @@ fn run(name: &str, script: &str) -> potter_plan::Step {
         network: false,
         cache_mounts: vec![],
         secrets: vec![],
+        binds: vec![],
         timeout_secs: None,
     }
 }

@@ -332,6 +332,7 @@ fn smoke(
             network: false,
             cache_mounts: vec![],
             secrets: vec![],
+            binds: vec![],
             timeout_secs: None,
         }],
     };

@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use potter_plan::{
-    Base, CacheMount, CatalogRef, Chain, Command, Decision, Export, Image, ImageConfig, Origin, Sharing, Step, Target,
+    Base, CacheMount, CatalogRef, Chain, Command, Decision, Export, IgnoreRules, Image, ImageConfig, InputsLayout,
+    Origin, Sharing, Step, Target,
 };
 
 use crate::catalog::VersionSource;
@@ -21,6 +22,9 @@ pub(crate) fn inputs(name: &str, include: Vec<String>) -> Step {
         exclude: vec![],
         dest: APP.into(),
         owner: "0:0".into(),
+        layout: InputsLayout::Tree,
+        ignore: IgnoreRules::Potter,
+        mode: None,
     }
 }
 
@@ -46,6 +50,7 @@ pub(crate) fn run(name: &str, command: Command, env: &[(&str, &str)], cache: &[(
             })
             .collect(),
         secrets: vec![],
+        binds: vec![],
         timeout_secs: None,
     }
 }
@@ -74,6 +79,7 @@ pub(crate) fn new_target(
         root: ".".into(),
         platform: None,
         provider: provider.as_str().into(),
+        stages: BTreeMap::new(),
         build: Chain {
             base: Base::Catalog { layers: build_layers },
             steps,

@@ -28,6 +28,10 @@ fn summary(step: &Step) -> String {
         Step::CopyFrom { paths, .. } => paths.join(" "),
         Step::Apt { packages, .. } => packages.join(" "),
         Step::Meta { .. } => String::new(),
+        Step::Write { dirs, files, .. } => {
+            let paths = dirs.iter().chain(files.iter().map(|f| &f.path));
+            paths.map(String::as_str).collect::<Vec<_>>().join(" ")
+        }
     }
 }
 

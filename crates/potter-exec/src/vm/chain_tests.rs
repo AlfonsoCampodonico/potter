@@ -65,6 +65,7 @@ fn run(name: &str) -> Step {
         network: false,
         cache_mounts: vec![],
         secrets: vec![],
+        binds: vec![],
         timeout_secs: None,
     }
 }
@@ -76,6 +77,9 @@ fn inputs(name: &str, file: &str) -> Step {
         exclude: vec![],
         dest: "/src".into(),
         owner: "0:0".into(),
+        layout: Default::default(),
+        ignore: Default::default(),
+        mode: None,
     }
 }
 
@@ -89,6 +93,7 @@ fn target(w: &World, steps: Vec<Step>) -> Target {
         root: ".".into(),
         platform: None,
         provider: "none".into(),
+        stages: Default::default(),
         build: Chain {
             base: base.clone(),
             steps,

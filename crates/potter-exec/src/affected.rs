@@ -110,6 +110,9 @@ mod tests {
             exclude: vec![],
             dest: "/app".into(),
             owner: "0:0".into(),
+            layout: Default::default(),
+            ignore: Default::default(),
+            mode: None,
         }];
         steps.extend(extra);
         Target {
@@ -117,6 +120,7 @@ mod tests {
             root: root.into(),
             platform: None,
             provider: "none".into(),
+            stages: Default::default(),
             build: Chain {
                 base: base.clone(),
                 steps,

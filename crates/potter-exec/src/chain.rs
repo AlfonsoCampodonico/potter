@@ -10,7 +10,7 @@ use kiln_registry::DockerConfig;
 use kiln_store::{Digest, Store};
 use potter_cache::{Entry, ExecutorClass, Index, PotterHome, StepInput, Tenant, base_key, step_key};
 use potter_catalog::{Arch, Location, Resolution, Verified, fetch_layer, is_php_only, resolve};
-use potter_plan::{Base, CacheMount, CatalogRef, Chain, Step, Target};
+use potter_plan::{Base, CacheMount, CatalogRef, Chain, IgnoreRules, InputsLayout, Step, Target};
 
 use crate::base::{BaseImage, layer_reader, resolve_base};
 use crate::error::{BuildError, io};
@@ -197,17 +197,29 @@ fn check_base(base: &Base, what: &str) -> Result<(), BuildError> {
 
 /// Refuses steps potter cannot run yet, naming them and the milestone that ships them.
 fn check_steps(what: &str, steps: &[Step]) -> Result<(), BuildError> {
+    const P5: &str = "P5 (the Dockerfile frontend)";
     for step in steps {
-        if let Step::CopyFrom {
-            name: s,
-            from: potter_plan::CopySource::Stage(_),
-            ..
-        } = step
-        {
-            return Err(unsupported(
-                format!("the stage source of step {s} of {what}"),
-                "P5 (the Dockerfile frontend)",
-            ));
+        let s = step.name();
+        let refused = match step {
+            Step::CopyFrom {
+                from: potter_plan::CopySource::Stage(_),
+                ..
+            } => Some(format!("the stage source of step {s} of {what}")),
+            Step::CopyFrom {
+                from: potter_plan::CopySource::Image { .. },
+                ..
+            } => Some(format!("the image source of step {s} of {what}")),
+            Step::Inputs {
+                layout, ignore, mode, ..
+            } if *layout != InputsLayout::Tree || *ignore != IgnoreRules::Potter || mode.is_some() => {
+                Some(format!("the docker layout, ignore rules or mode of step {s} of {what}"))
+            }
+            Step::Run { binds, .. } if !binds.is_empty() => Some(format!("the bind mounts of step {s} of {what}")),
+            Step::Write { .. } => Some(format!("the write step {s} of {what}")),
+            _ => None,
+        };
+        if let Some(refused) = refused {
+            return Err(unsupported(refused, P5));
         }
     }
     Ok(())
@@ -220,6 +232,24 @@ pub fn check_supported(target: &Target) -> Result<(), BuildError> {
     check_base(&target.image.base, &format!("target {name}'s image"))?;
     check_steps(&format!("target {name}"), &target.build.steps)?;
     check_steps(&format!("target {name}'s image"), &target.image.runtime_steps)?;
+    if !target.stages.is_empty() {
+        return Err(unsupported(
+            format!("the stages of target {name}"),
+            "P5 (the Dockerfile frontend)",
+        ));
+    }
+    let c = &target.image.config;
+    if c.entrypoint.is_some()
+        || c.cmd.is_some()
+        || !c.exposed_ports.is_empty()
+        || c.healthcheck.is_some()
+        || !c.volumes.is_empty()
+    {
+        return Err(unsupported(
+            format!("the entrypoint, cmd, ports, healthcheck or volumes of target {name}'s image"),
+            "P5 (the Dockerfile frontend)",
+        ));
+    }
     if !target.image.services.is_empty() {
         return Err(unsupported(
             format!("the services of target {name} (nginx and php-fpm)"),
@@ -951,6 +981,7 @@ pub fn run_steps(
                     });
                 }
                 Step::Apt { .. } => unreachable!("lowered to a run step"),
+                Step::Write { .. } => unreachable!("check_steps refuses write steps"),
             }
         }
         Ok(())
@@ -1054,7 +1085,7 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
             ..
         } => {
             let potter_plan::CopySource::Target(source) = from else {
-                unreachable!("check_steps refuses stages")
+                unreachable!("check_steps refuses stage and image sources")
             };
             let source_layers = ctx.deps.get(source).ok_or_else(|| {
                 BuildError::Plan(format!("step {sname} copies from {source}, which was not built first"))
@@ -1182,6 +1213,7 @@ mod tests {
             root: ".".into(),
             platform: None,
             provider: "none".into(),
+            stages: BTreeMap::new(),
             build: Chain {
                 base: base.clone(),
                 steps,
@@ -1216,6 +1248,7 @@ mod tests {
             network: true,
             cache_mounts: vec![],
             secrets: vec![],
+            binds: vec![],
             timeout_secs: None,
         }
     }
@@ -1672,9 +1705,57 @@ mod tests {
             }],
         );
         let stage = Base::Stage { name: "build".into() };
+        let mut image_copy = copy.clone();
+        if let Step::CopyFrom { from, .. } = &mut image_copy {
+            *from = CopySource::Image {
+                reference: "nginx".into(),
+                digest: None,
+            };
+        }
+        let mut bound = run("bound");
+        if let Step::Run { binds, .. } = &mut bound {
+            binds.push(Bind {
+                from: BindSource::Context,
+                source: ".".into(),
+                target: "/src".into(),
+                exclude: vec![],
+            });
+        }
+        let write = Step::Write {
+            name: "workdir".into(),
+            dirs: vec!["/app".into()],
+            files: vec![],
+            owner: "0:0".into(),
+        };
+        let docker_inputs = Step::Inputs {
+            name: "context".into(),
+            include: vec!["**".into()],
+            exclude: vec![],
+            dest: "/app".into(),
+            owner: "0:0".into(),
+            layout: InputsLayout::Docker,
+            ignore: IgnoreRules::Docker,
+            mode: None,
+        };
+        let mut staged = target(oci(), vec![]);
+        staged.stages.insert(
+            "build".into(),
+            Chain {
+                base: oci(),
+                steps: vec![],
+            },
+        );
+        let mut ports = target(oci(), vec![]);
+        ports.image.config.exposed_ports.push("80/tcp".into());
         let cases = [
             (target(stage, vec![]), "stage"),
             (target(oci(), vec![copy]), "stage"),
+            (target(oci(), vec![image_copy]), "image source"),
+            (target(oci(), vec![bound]), "bind mounts"),
+            (target(oci(), vec![docker_inputs]), "docker layout"),
+            (target(oci(), vec![write]), "write step"),
+            (staged, "stages"),
+            (ports, "ports"),
             (services, "services"),
         ];
         for (t, named) in cases {
