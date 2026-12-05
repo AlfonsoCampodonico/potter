@@ -607,10 +607,11 @@ enum Source {
 
 /// The docker layout, as `COPY` places its sources: a file goes to `dest`, or inside it when
 /// `dest` ends in `/`, there are several sources, or `dest` is a directory below; a directory's
-/// contents go to `dest`; each match of a wildcard is a source. A source the ignore rules leave
-/// out does not exist. What is copied gets the owner and the mode override; directories it
-/// needs are made when missing below, with the owner (as BuildKit's `mkdir -p` makes them), and
-/// left alone when they exist.
+/// contents go to `dest`; each match of a wildcard is a source, and a wildcard may match
+/// nothing. A source the ignore rules leave out does not exist. `dest` is resolved through the
+/// symlinks below. What is copied gets the owner and the mode override; directories it needs
+/// are made when missing below, with the owner and the mode override's permissions (else 0755),
+/// as BuildKit's `mkdir -p` makes them, and left alone when they exist.
 fn docker_layer(
     spec: &InputsSpec,
     rules: &Rules,
@@ -645,7 +646,9 @@ fn docker_layer(
                 _ => return Err(BuildError::SpecialFile { path: rel }),
             }
         }
-        if found.len() == before {
+        // A wildcard may match nothing (BuildKit's AllowEmptyWildcard); a path must exist.
+        let wildcard = pattern.split('/').any(is_wildcard);
+        if found.len() == before && !wildcard {
             return Err(BuildError::Plan(format!(
                 "the source {pattern:?} matches nothing in the context (after its ignore rules)"
             )));
@@ -664,6 +667,10 @@ fn docker_layer(
         Kind::Symlink { .. } => meta(0o777),
         _ => meta(spec.mode.unwrap_or(item.mode)),
     };
+    // Symlinks below on the way to `dest` are followed, inside the image root (a link that
+    // climbs out stops at `/`): nothing is written that would shadow a link with a directory.
+    let dest = spec.below.resolve(dest)?;
+    let dest = dest.as_str();
     let into = spec.dest.ends_with('/') || found.len() > 1 || (!dest.is_empty() && spec.below.find(dest) == Found::Dir);
     let mut layer = BTreeMap::new();
     // Directories the placement needs besides the parents of what it places.
@@ -696,7 +703,13 @@ fn docker_layer(
             }
         }
     }
-    make_missing_dirs(&mut layer, needed, spec.below, meta(0o755));
+    // As BuildKit's `mkdir -p` makes them: with `--chmod`'s permissions when given.
+    make_missing_dirs(
+        &mut layer,
+        needed,
+        spec.below,
+        meta(spec.mode.map_or(0o755, |m| m & 0o777)),
+    );
     Ok(layer)
 }
 
@@ -967,12 +980,18 @@ mod tests {
     #[test]
     fn docker_layout_missing_source_is_an_error() {
         let t = context(&[("a.txt", "a")]);
-        for missing in ["nope", "*.nope", "sub/nope"] {
+        for missing in ["nope", "sub/nope"] {
             let err = docker(t.path(), &["a.txt", missing], &[], "/x/", None).unwrap_err();
             assert!(matches!(err, BuildError::Plan(_)), "{err}");
             assert_eq!(err.exit_code(), 2);
             assert!(err.to_string().contains(missing), "{err}");
         }
+        // A wildcard may match nothing (BuildKit's AllowEmptyWildcard): it copies nothing.
+        assert_eq!(listing(&docker(t.path(), &["*.nope"], &[], "/x/", None).unwrap()), []);
+        assert_eq!(
+            files(&docker(t.path(), &["a.txt", "*.nope", "sub/*"], &[], "/x/", None).unwrap()),
+            ["x/a.txt"]
+        );
         // A source the ignore rules leave out does not exist either.
         let err = docker(t.path(), &["a.txt"], &["a.txt"], "/x/", None).unwrap_err();
         assert!(err.to_string().contains("a.txt"), "{err}");
@@ -1034,7 +1053,7 @@ mod tests {
         let usrmerge = Below::with(&[("usr", None), ("usr/lib", None), ("lib", Some("usr/lib"))]);
         assert_eq!(
             listing(&docker_over(t.path(), &["a.txt"], "/lib/a.txt", &usrmerge).unwrap()),
-            [e("lib/a.txt", 0o644, 1000, 'f')]
+            [e("usr/lib/a.txt", 0o644, 1000, 'f')]
         );
         // A directory source onto an existing directory merges into it.
         let app = Below::with(&[("app", None)]);
@@ -1042,6 +1061,34 @@ mod tests {
             listing(&docker_over(t.path(), &["src"], "/app", &app).unwrap()),
             [e("app/f", 0o644, 1000, 'f')]
         );
+    }
+
+    #[test]
+    fn docker_dest_is_written_through_symlinks_below() {
+        // A merged-usr base: /lib, /bin and /sbin are links into /usr; /sbin climbs out of the
+        // root and stops at `/`, as in a chroot.
+        let below = Below::with(&[
+            ("usr", None),
+            ("usr/lib", None),
+            ("usr/bin", None),
+            ("lib", Some("usr/lib")),
+            ("bin", Some("/usr/bin")),
+            ("sbin", Some("../../../usr/bin")),
+        ]);
+        let t = context(&[("x", "x"), ("src/f", "f")]);
+        let paths = |include: &str, dest: &str| -> Vec<String> {
+            entries(&docker_over(t.path(), &[include], dest, &below).unwrap())
+                .into_iter()
+                .map(|e| e.0)
+                .collect()
+        };
+        assert_eq!(paths("x", "/lib/x"), ["usr/lib/x"]);
+        assert_eq!(paths("x", "/lib/new/"), ["usr/lib/new", "usr/lib/new/x"]);
+        assert_eq!(paths("x", "/bin/"), ["usr/bin/x"]);
+        assert_eq!(paths("x", "/sbin/"), ["usr/bin/x"]);
+        assert_eq!(paths("src", "/lib"), ["usr/lib/f"]);
+        // `/lib` itself is a directory through its link: the file goes inside.
+        assert_eq!(paths("x", "/lib"), ["usr/lib/x"]);
     }
 
     #[test]
@@ -1131,8 +1178,9 @@ mod tests {
         assert_eq!(
             l,
             [
-                e("a", 0o755, 1000, 'd'),
-                e("a/b", 0o755, 1000, 'd'),
+                // Made as BuildKit's `mkdir -p` makes them: with `--chmod`'s permissions.
+                e("a", 0o600, 1000, 'd'),
+                e("a/b", 0o600, 1000, 'd'),
                 e("a/b/g", 0o600, 1000, 'f'),
                 e("a/b/m", 0o600, 1000, 'd'),
                 e("a/b/m/f", 0o600, 1000, 'f')

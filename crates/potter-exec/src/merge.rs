@@ -544,6 +544,13 @@ impl Below {
         }
     }
 
+    /// `path` (relative to `/`) with every symlink on the way followed, inside the root: an
+    /// absolute target starts again at `/` and `..` stops there, as in a chroot. Missing
+    /// components are kept as they are.
+    pub fn resolve(&self, path: &str) -> Result<String, BuildError> {
+        resolve(&self.map, path).ok_or_else(|| BuildError::Plan(format!("a symlink loop below /{path}")))
+    }
+
     /// A view holding directories, and symlinks where a target is given, for tests.
     #[cfg(test)]
     pub(crate) fn with(entries: &[(&str, Option<&str>)]) -> Self {

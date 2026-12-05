@@ -30,7 +30,8 @@ fn relative(path: &str, dir: bool) -> Result<String, BuildError> {
 /// Writes a layer of `files` (each with its mode) and `dirs`, owned by `owner`, to `out`, over
 /// the filesystem `below`. As BuildKit's `mkdir -p` (WORKDIR) and `COPY` make them, the
 /// directories `dirs` names and the parents of every entry are made 0755 and owned by `owner`
-/// only when they are missing below; a directory that exists below is left alone.
+/// only when they are missing below; a directory that exists below is left alone. Paths are
+/// resolved through the symlinks below.
 pub fn build_write<W: Write>(
     dirs: &[String],
     files: &[GeneratedFile],
@@ -48,17 +49,19 @@ pub fn build_write<W: Write>(
     };
     // Path -> the file, or `None` for a directory.
     let mut layer: BTreeMap<String, Option<&GeneratedFile>> = BTreeMap::new();
+    // Symlinks below on the way are followed, inside the image root, as BuildKit's mkdir and
+    // copy follow them: nothing is written that would shadow a link with a directory.
     for d in dirs {
-        let rel = relative(d, true)?;
+        let rel = below.resolve(&relative(d, true)?)?;
         if !rel.is_empty() {
             layer.insert(rel, None);
         }
     }
     for f in files {
-        let rel = relative(&f.path, false)?;
-        if layer.contains_key(&rel) {
+        let rel = below.resolve(&relative(&f.path, false)?)?;
+        if rel.is_empty() || layer.contains_key(&rel) {
             return Err(BuildError::Plan(format!(
-                "the write step puts two entries at {:?}",
+                "the write step cannot put {:?} there: another entry, or the root, is there",
                 f.path
             )));
         }
@@ -203,6 +206,25 @@ mod tests {
                 ("var/www/html".to_string(), 33)
             ]
         );
+    }
+
+    #[test]
+    fn paths_are_written_through_symlinks_below() {
+        // A merged-usr base: /lib and /bin are links into /usr, one climbing out of the root.
+        let below = Below::with(&[
+            ("usr", None),
+            ("usr/lib", None),
+            ("lib", Some("usr/lib")),
+            ("bin", Some("../../usr/bin")),
+        ]);
+        let files = vec![GeneratedFile {
+            path: "/bin/tool".into(),
+            content: "t".into(),
+            mode: 0o755,
+        }];
+        let tar = build_write(&["/lib/app".into()], &files, (7, 7), 0, &below, Vec::new()).unwrap();
+        let l: Vec<String> = listing(&tar).into_iter().map(|e| e.0).collect();
+        assert_eq!(l, ["usr/bin", "usr/bin/tool", "usr/lib/app"]);
     }
 
     #[test]
