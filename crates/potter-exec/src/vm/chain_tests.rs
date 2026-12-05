@@ -363,6 +363,96 @@ fn a_vm_build_refuses_binds_before_any_lookup_or_boot() {
 }
 
 #[test]
+fn a_bind_in_a_later_chain_is_refused_before_any_chain_boots() {
+    let w = world();
+    let mut bound = run("bound");
+    if let Step::Run { binds, .. } = &mut bound {
+        binds.push(potter_plan::Bind {
+            from: potter_plan::BindSource::Context,
+            source: "src".into(),
+            target: "/src".into(),
+            exclude: vec![],
+        });
+    }
+    // The stage, built first, has no bind; the build chain's second step has one.
+    let mut t = target(&w, vec![run("first"), bound]);
+    t.stages.insert(
+        "s".into(),
+        Chain {
+            base: t.build.base.clone(),
+            steps: vec![run("stage-step")],
+        },
+    );
+    t.build.base = Base::Stage { name: "s".into() };
+    let fake = FakeBackend::new(
+        31,
+        vec![Script::files(&[("app/s", "1")]), Script::files(&[("app/f", "1")])],
+    );
+    let e = vm(&w, &t, &fake).unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert!(e.to_string().contains("step bound of target app"), "{e}");
+    let s = fake.state();
+    assert!(s.specs.is_empty() && s.steps.is_empty(), "no VM booted, no step ran");
+    drop(s);
+    assert_eq!(index_entries(&w), 0, "nothing was recorded");
+    // In the runtime steps too.
+    let mut t = target(&w, vec![run("first")]);
+    t.image.runtime_steps = t.build.steps.clone();
+    if let Step::Run { binds, .. } = &mut t.image.runtime_steps[0] {
+        binds.push(potter_plan::Bind {
+            from: potter_plan::BindSource::Context,
+            source: "src".into(),
+            target: "/src".into(),
+            exclude: vec![],
+        });
+    }
+    let e = vm(&w, &t, &fake).unwrap_err();
+    assert!(e.to_string().contains("target app's image"), "{e}");
+    assert!(fake.state().specs.is_empty());
+}
+
+/// An earlier step's layer puts a symlink where a later step mounts its cache: refused on both
+/// executors before the step runs (vmkit would make the mount point on the host through it).
+#[test]
+fn a_cache_target_through_a_symlink_an_earlier_step_made_is_refused() {
+    let w = world();
+    std::fs::create_dir(w.dir.path().join("ctx")).unwrap();
+    std::os::unix::fs::symlink("/home/u/x", w.dir.path().join("ctx/src")).unwrap();
+    let link = Step::Inputs {
+        name: "link".into(),
+        include: vec!["ctx".into()],
+        exclude: vec![],
+        dest: "/".into(),
+        owner: "0:0".into(),
+        layout: InputsLayout::Docker,
+        ignore: IgnoreRules::Docker,
+        mode: None,
+    };
+    let mut cached = run("cached");
+    if let Step::Run { cache_mounts, .. } = &mut cached {
+        cache_mounts.push(CacheMount {
+            id: "c".into(),
+            target: "/src/cache".into(),
+            sharing: Default::default(),
+        });
+    }
+    let t = target(&w, vec![link, cached]);
+    let fake = FakeBackend::new(31, vec![Script::files(&[("app/x", "1")])]);
+    let e = vm(&w, &t, &fake).unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    let text = e.to_string();
+    assert!(
+        text.contains("step cached") && text.contains("/src/cache") && text.contains("symlink /src"),
+        "{text}"
+    );
+    assert!(fake.state().specs.is_empty(), "no VM booted");
+    let (r, _) = chain(&w, &t, ExecutorClass::Ns, None, &BTreeMap::new());
+    let e = r.unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert!(e.to_string().contains("symlink /src"), "{e}");
+}
+
+#[test]
 fn a_vm_build_without_a_backend_fails_with_4() {
     let w = world();
     let t = target(&w, vec![run("a")]);

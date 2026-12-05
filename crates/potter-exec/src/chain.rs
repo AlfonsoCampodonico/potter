@@ -297,6 +297,15 @@ fn home_of(passwd: Option<&str>, uid: u64) -> Option<String> {
 /// `ctx.stages`).
 pub fn run_chain(ctx: &mut BuildCtx, target: &Target, repo_root: &Path) -> Result<ChainState, BuildError> {
     check_supported(target)?;
+    // Every chain of the target, before any of them looks anything up or boots a VM.
+    if ctx.executor == ExecutorClass::Vm {
+        let name = &target.name;
+        for (stage, chain) in &target.stages {
+            check_vm_binds(&format!("stage {stage} of target {name}"), &chain.steps)?;
+        }
+        check_vm_binds(&format!("target {name}"), &target.build.steps)?;
+        check_vm_binds(&format!("target {name}'s image"), &target.image.runtime_steps)?;
+    }
     let source_root = repo_root.join(&target.root);
     for stage in crate::graph::stage_order(target)? {
         let chain = &target.stages[&stage];
@@ -669,6 +678,15 @@ pub fn run_steps(
                         .find(|(c, _)| *c == ctx.executor)
                         .expect("a build looks up its own class")
                         .1;
+                    // A mount target through a symlink below would be followed on the host when
+                    // the sandbox makes its mount point: refused on both executors.
+                    let targets: Vec<(&str, &str)> = cache_mounts
+                        .iter()
+                        .map(|m| ("cache mount", m.target.as_str()))
+                        .chain(secrets.iter().map(|s| ("secret", s.target.as_str())))
+                        .chain(binds.iter().map(|b| ("bind", b.target.as_str())))
+                        .collect();
+                    check_mount_targets(ctx, &sname, &state.layers, &targets)?;
                     let started = Instant::now();
                     let (d, size, upper) = if ctx.executor == ExecutorClass::Vm {
                         let (uid, gid, passwd) = ids(user, ctx.store, &state.layers, &format!("step {sname}"))?;
@@ -958,7 +976,7 @@ pub fn run_steps(
                         for (file, _) in &secret_files {
                             let _ = std::fs::remove_file(file);
                         }
-                        let outcome = outcome?;
+                        let outcome = outcome.map_err(in_step(&sname))?;
                         drop(held);
                         if !outcome.status.success() {
                             (ctx.progress)(Progress::Step {
@@ -1037,6 +1055,29 @@ pub fn run_steps(
         let _ = ctx.sandbox.remove(&run);
     }
     result.map(|()| ChainState { key, ..state })
+}
+
+/// Refuses any of `targets` (what, path) of step `sname` whose path, walked one component at a
+/// time without following anything in the filesystem of `layers`, passes through a symlink.
+fn check_mount_targets(
+    ctx: &BuildCtx,
+    sname: &str,
+    layers: &[LayerRef],
+    targets: &[(&str, &str)],
+) -> Result<(), BuildError> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let below = Below::of(&openers(ctx.store, layers))?;
+    for (what, target) in targets {
+        if let Some(link) = below.symlink_on(target) {
+            return Err(BuildError::Plan(format!(
+                "step {sname}: the {what} target {target} passes through the symlink {link} in the filesystem \
+                 below the step, which the sandbox would follow on the host"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Ends the build VM, if any. An unclean shutdown after the diffs were verified and stored
@@ -1932,6 +1973,36 @@ mod tests {
                 vec!["glob", "glob/app", "glob/new"]
             ]
         );
+    }
+
+    /// An image whose `/src` is a symlink to a host path: a bind at `/src/go.mod` is refused
+    /// before the step runs, and the key of a step without mounts is unaffected.
+    #[test]
+    fn a_bind_target_through_an_image_symlink_is_refused() {
+        use kiln_erofs::testtar::{Opts, TarBuilder};
+        let mut l0 = TarBuilder::new();
+        l0.symlink("src", "/home/u/x", &Opts::default());
+        let (reg, _reg_dir) = crate::testing::registry_with_layers("1", &[l0.finish()], &[], "/");
+        let dir = tempfile::tempdir().unwrap();
+        let ctx_dir = dir.path().join("ctx");
+        std::fs::create_dir(&ctx_dir).unwrap();
+        std::fs::write(ctx_dir.join("go.mod"), "module x\n").unwrap();
+        let mut bound = run("bound");
+        if let Step::Run { binds, .. } = &mut bound {
+            binds.push(Bind {
+                from: BindSource::Context,
+                source: "go.mod".into(),
+                target: "/src/go.mod".into(),
+                exclude: vec![],
+            });
+        }
+        let t = target(registry_base(&format!("{}/lib/base:1", reg.host())), vec![bound]);
+        let err = with_ctx(dir.path(), &host(), None, |ctx| run_chain(ctx, &t, &ctx_dir)).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let text = err.to_string();
+        assert!(text.contains("step bound"), "{text}");
+        assert!(text.contains("bind target /src/go.mod"), "{text}");
+        assert!(text.contains("symlink /src"), "{text}");
     }
 
     #[test]

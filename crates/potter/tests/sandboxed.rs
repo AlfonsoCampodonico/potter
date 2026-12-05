@@ -330,6 +330,45 @@ fn a_bind_is_seen_read_only_and_left_out_of_the_layer() {
     assert_eq!(ctx.chain(&target, repo.path()).unwrap().executed, 1);
 }
 
+/// A cache inside a read-only bind and two nested binds listed deeper first all attach, parents
+/// first, and nothing of the mount points reaches the layer.
+#[test]
+fn nested_mounts_attach_parents_first() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let repo = repo(&[("go.mod", "module x\n"), ("lib/a.txt", "a")]);
+    let bind = |source: &str, target: &str| potter_plan::Bind {
+        from: potter_plan::BindSource::Context,
+        source: source.into(),
+        target: target.into(),
+        exclude: vec![],
+    };
+    let mut step = run(
+        "nested",
+        "echo built > /app/target/out && test -f /app/go.mod && ! touch /app/new \
+         && test -f /src/a.txt && grep -q 'module x' /src/go.mod && echo ok > /done",
+    );
+    if let potter_plan::Step::Run {
+        binds, cache_mounts, ..
+    } = &mut step
+    {
+        cache_mounts.push(potter_plan::CacheMount {
+            id: "target".into(),
+            target: "/app/target".into(),
+            sharing: Default::default(),
+        });
+        binds.extend([bind(".", "/app"), bind("go.mod", "/src/go.mod"), bind("lib", "/src")]);
+    }
+    let target = ctx.target(&base, vec![step]);
+    let state = ctx.chain(&target, repo.path()).unwrap();
+    let paths = ctx.layer_paths(state.layers.last().unwrap());
+    assert!(paths.contains(&"done".to_string()), "{paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.starts_with("app") || p.starts_with("src")),
+        "{paths:?}"
+    );
+}
+
 #[test]
 fn a_failing_step_reports_its_tail_and_caches_nothing() {
     let Some(ctx) = Ctx::new() else { return };

@@ -681,6 +681,31 @@ impl Below {
         }
     }
 
+    /// The first component of `path` (relative to `/`), walked one at a time without following
+    /// anything, that is a symlink here, as `/a/b`; `None` when there is none.
+    pub fn symlink_on(&self, path: &str) -> Option<String> {
+        let mut at = String::new();
+        for c in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
+            if c == ".." {
+                at = at.rsplit_once('/').map_or(String::new(), |(p, _)| p.to_string());
+                continue;
+            }
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(c);
+            match self.map.get(&at) {
+                Some(Node {
+                    kind: Kind::Symlink(_), ..
+                }) => return Some(format!("/{at}")),
+                Some(_) => {}
+                // Nothing further down exists: no symlink can be on the way.
+                None => return None,
+            }
+        }
+        None
+    }
+
     /// A view holding directories, and symlinks where a target is given, for tests.
     #[cfg(test)]
     pub(crate) fn with(entries: &[(&str, Option<&str>)]) -> Self {
@@ -709,6 +734,23 @@ mod tests {
     use potter_plan::Export;
 
     use super::*;
+
+    #[test]
+    fn symlink_on_walks_without_following() {
+        let below = Below::with(&[
+            ("src", Some("/home/u/x")),
+            ("app", None),
+            ("app/link", Some("..")),
+            ("usr", None),
+        ]);
+        assert_eq!(below.symlink_on("/src/go.mod").as_deref(), Some("/src"));
+        assert_eq!(below.symlink_on("/src").as_deref(), Some("/src"));
+        assert_eq!(below.symlink_on("/app/link/x").as_deref(), Some("/app/link"));
+        assert_eq!(below.symlink_on("/app/./x/y"), None);
+        assert_eq!(below.symlink_on("/usr/../src/x").as_deref(), Some("/src"));
+        assert_eq!(below.symlink_on("/new/dir"), None);
+        assert_eq!(below.symlink_on("/"), None);
+    }
 
     fn layer(bytes: Vec<u8>) -> LayerOpen<'static> {
         Box::new(move || Ok(Box::new(std::io::Cursor::new(bytes.clone())) as Box<dyn Read + Send>))
