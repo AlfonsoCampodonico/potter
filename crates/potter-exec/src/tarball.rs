@@ -230,6 +230,9 @@ mod tests {
         assert_eq!(owner("root", None, None), Ok((0, 0)));
         assert_eq!(owner("www-data", Some(passwd), None), Ok((33, 33)));
         assert_eq!(owner("www-data:staff", Some(passwd), Some(group)), Ok((33, 50)));
+        assert_eq!(owner("1000:staff", Some(passwd), Some(group)), Ok((1000, 50)));
+        assert_eq!(owner("www-data:7", Some(passwd), Some(group)), Ok((33, 7)));
+        assert!(owner("www-data:nogroup", Some(passwd), Some(group)).is_err());
         assert!(owner("nobody-here", Some(passwd), None).is_err());
         assert!(owner("www-data", None, None).is_err());
         assert!(owner("", None, None).is_err());

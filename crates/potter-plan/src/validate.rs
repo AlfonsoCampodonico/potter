@@ -64,29 +64,33 @@ fn is_numeric_id(s: &str) -> bool {
         && s.parse::<u64>().is_ok_and(|n| n <= MAX_ID)
 }
 
+/// A user or group name: `[A-Za-z0-9._-]{1,32}`, not starting with `-`, and not all digits
+/// (those are ids).
 fn is_user_name(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    match bytes.next() {
-        Some(b) if b.is_ascii_lowercase() || b == b'_' => {}
-        _ => return false,
-    }
-    s.len() <= 32 && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.starts_with('-')
+        && !s.bytes().all(|b| b.is_ascii_digit())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// `uid`, `name`, or either of them, `:`, a gid or a group name.
 fn is_user(s: &str) -> bool {
-    match s.split_once(':') {
-        Some((u, g)) => is_numeric_id(u) && is_numeric_id(g),
-        None => is_numeric_id(s) || is_user_name(s),
-    }
-}
-
-/// `uid:gid`, `uid`, `name`, `name:group`, `uid:group` or `name:gid`.
-fn is_owner(s: &str) -> bool {
     let id = |p: &str| is_numeric_id(p) || is_user_name(p);
     match s.split_once(':') {
         Some((u, g)) => id(u) && id(g),
         None => id(s),
     }
+}
+
+/// `uid:gid`, `uid`, `name`, `name:group`, `uid:group` or `name:gid`.
+fn is_owner(s: &str) -> bool {
+    is_user(s)
+}
+
+/// A build secret's id: `[A-Za-z0-9._-]{1,64}`.
+pub fn is_secret_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 /// `"<port>/<tcp|udp|sctp>"`, port 1-65535.
@@ -196,7 +200,10 @@ impl Validator {
 
     fn user(&mut self, at: &str, s: &str) {
         if !is_user(s) {
-            self.issue(at, "must be a user name, a numeric id up to 2^31-1, or uid:gid");
+            self.issue(
+                at,
+                "must be a user name or a numeric id up to 2^31-1, optionally with :group or :gid",
+            );
         }
     }
 
@@ -374,7 +381,12 @@ impl Validator {
                     self.abs(&format!("{at}.cache_mounts[{i}].target"), &m.target);
                 }
                 for (i, sec) in secrets.iter().enumerate() {
-                    self.name(&format!("{at}.secrets[{i}].id"), &sec.id);
+                    if !is_secret_id(&sec.id) {
+                        self.issue(
+                            &format!("{at}.secrets[{i}].id"),
+                            format!("`{}` must match [A-Za-z0-9._-]{{1,64}}", sec.id),
+                        );
+                    }
                     self.abs(&format!("{at}.secrets[{i}].target"), &sec.target);
                 }
                 for (i, b) in binds.iter().enumerate() {
@@ -697,7 +709,17 @@ mod tests {
             ("1000", true),
             ("1000:1000", true),
             ("2147483648", false),
-            ("Root", false),
+            ("Root", true),
+            ("app:app", true),
+            ("node:staff", true),
+            ("1000:Staff", true),
+            ("node:1000", true),
+            ("1000:2147483648", false),
+            ("-x", false),
+            ("x:-y", false),
+            ("a b", false),
+            ("a:", false),
+            (":a", false),
             ("", false),
         ] {
             let mut p = sample_plan();
@@ -708,9 +730,32 @@ mod tests {
         }
         let mut p = sample_plan();
         if let Step::Inputs { owner, .. } = &mut p.targets[0].build.steps[0] {
-            *owner = "Root".into();
+            *owner = "-root".into();
         }
         assert!(has(&issues(&p), "targets[0].build.steps[0].owner"));
+    }
+
+    #[test]
+    fn secret_ids() {
+        for (id, ok) in [
+            ("npm", true),
+            ("GITHUB_TOKEN", true),
+            ("a.b-c_d", true),
+            (&"x".repeat(64), true),
+            (&"x".repeat(65), false),
+            ("", false),
+            ("a b", false),
+            ("a/b", false),
+        ] {
+            let mut p = sample_plan();
+            if let Step::Run { secrets, .. } = &mut p.targets[0].build.steps[1] {
+                secrets.push(SecretRef {
+                    id: id.to_string(),
+                    target: "/run/secrets/x".into(),
+                });
+            }
+            assert_eq!(issues(&p).is_empty(), ok, "secret id {id:?}");
+        }
     }
 
     #[test]

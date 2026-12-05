@@ -504,6 +504,109 @@ fn inputs_owned_by_a_name_wait_for_the_steps_before_them() {
     assert_eq!((f.specs[1].root, f.specs[1].layers.len()), (3, 3));
 }
 
+/// A `COPY src /app` owned by `owner`, and a write step owned by `owner` too.
+fn copy_and_write(owner: &str) -> Vec<Step> {
+    vec![
+        Step::Inputs {
+            name: "copy".into(),
+            include: vec!["src".into()],
+            exclude: vec![],
+            dest: "/app".into(),
+            owner: owner.into(),
+            layout: InputsLayout::Docker,
+            ignore: IgnoreRules::Docker,
+            mode: None,
+        },
+        Step::Write {
+            name: "conf".into(),
+            dirs: vec![],
+            files: vec![GeneratedFile {
+                path: "/etc/a.conf".into(),
+                content: "x".into(),
+                mode: 0o644,
+            }],
+            owner: owner.into(),
+        },
+    ]
+}
+
+/// (path, uid, gid) of every entry of `layer`.
+fn owners(w: &World, layer: &crate::chain::LayerRef) -> Vec<(String, u64, u64)> {
+    let r = crate::base::layer_reader(&w.store, &layer.descriptor).unwrap();
+    let mut a = ::tar::Archive::new(r);
+    a.entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let h = e.header();
+            (
+                e.path().unwrap().display().to_string(),
+                h.uid().unwrap(),
+                h.gid().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn name_owner_resolves_from_stage_passwd() {
+    let w = world();
+    let t = target(&w, copy_and_write("app:app"));
+    let (s, _) = chain(&w, &t, ExecutorClass::Ns, None, &BTreeMap::new());
+    let s = s.unwrap();
+    let n = s.layers.len();
+    assert_eq!(
+        owners(&w, &s.layers[n - 2]),
+        [
+            ("app".to_string(), 1000, 1000),
+            ("app/a.txt".to_string(), 1000, 1000),
+            ("app/b.txt".to_string(), 1000, 1000)
+        ]
+    );
+    assert_eq!(
+        owners(&w, &s.layers[n - 1]),
+        [("etc".to_string(), 0, 0), ("etc/a.conf".to_string(), 1000, 1000)]
+    );
+    // A name the stage doesn't know is a plan error naming the step.
+    for (i, step) in ["copy", "conf"].into_iter().enumerate() {
+        let mut steps = copy_and_write("app");
+        match &mut steps[i] {
+            Step::Inputs { owner, .. } | Step::Write { owner, .. } => *owner = "ghost".into(),
+            _ => unreachable!(),
+        }
+        let t = target(&w, steps);
+        let err = chain(&w, &t, ExecutorClass::Ns, None, &BTreeMap::new()).0.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains(&format!("step {step}")), "{err}");
+        assert!(err.to_string().contains("ghost"), "{err}");
+    }
+}
+
+#[test]
+fn write_steps_owned_by_a_name_wait_for_the_steps_before_them() {
+    let w = world();
+    let fake = || {
+        FakeBackend::new(
+            31,
+            vec![Script::files(&[("app/a", "1")]), Script::files(&[("app/b", "2")])],
+        )
+    };
+    let write = |owner: &str| copy_and_write(owner).remove(1);
+    // A numeric owner: built ahead and attached at boot.
+    let numeric = fake();
+    vm(&w, &target(&w, vec![run("a"), write("1000:1000"), run("b")]), &numeric).unwrap();
+    let f = numeric.state();
+    assert_eq!(f.specs.len(), 1);
+    assert_eq!(f.specs[0].layers.len(), 2, "the base, then the write layer");
+    // A name: the layer is built when reached, and a new VM boots before the next step.
+    let named = fake();
+    vm(&w, &target(&w, vec![run("c"), write("app"), run("d")]), &named).unwrap();
+    let f = named.state();
+    assert_eq!(f.specs.len(), 2);
+    assert_eq!(f.specs[0].layers.len(), 1, "nothing built ahead");
+    assert_eq!((f.specs[1].root, f.specs[1].layers.len()), (3, 3));
+}
+
 fn net(name: &str, on: bool) -> Step {
     let mut s = run(name);
     if let Step::Run { network, .. } = &mut s {

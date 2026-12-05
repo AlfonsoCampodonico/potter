@@ -28,5 +28,6 @@ pub mod tarball;
 mod testing;
 pub mod unpack;
 pub mod vm;
+pub mod write;
 
 pub use error::{BuildError, RefusedBy};

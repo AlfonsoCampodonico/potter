@@ -10,7 +10,7 @@ use kiln_registry::DockerConfig;
 use kiln_store::{Digest, Store};
 use potter_cache::{Entry, ExecutorClass, Index, PotterHome, StepInput, Tenant, base_key, step_key};
 use potter_catalog::{Arch, Location, Resolution, Verified, fetch_layer, is_php_only, resolve};
-use potter_plan::{Base, CacheMount, CatalogRef, Chain, IgnoreRules, InputsLayout, Step, Target};
+use potter_plan::{Base, CacheMount, CatalogRef, Chain, Step, Target};
 
 use crate::base::{BaseImage, layer_reader, resolve_base};
 use crate::error::{BuildError, io};
@@ -209,13 +209,7 @@ fn check_steps(what: &str, steps: &[Step]) -> Result<(), BuildError> {
                 from: potter_plan::CopySource::Image { .. },
                 ..
             } => Some(format!("the image source of step {s} of {what}")),
-            Step::Inputs {
-                layout, ignore, mode, ..
-            } if *layout != InputsLayout::Tree || *ignore != IgnoreRules::Potter || mode.is_some() => {
-                Some(format!("the docker layout, ignore rules or mode of step {s} of {what}"))
-            }
             Step::Run { binds, .. } if !binds.is_empty() => Some(format!("the bind mounts of step {s} of {what}")),
-            Step::Write { .. } => Some(format!("the write step {s} of {what}")),
             _ => None,
         };
         if let Some(refused) = refused {
@@ -473,7 +467,7 @@ pub fn run_steps(
                         state.user = u.clone();
                     }
                 }
-                Step::Inputs { .. } | Step::CopyFrom { .. } => {
+                Step::Inputs { .. } | Step::CopyFrom { .. } | Step::Write { .. } => {
                     // Built ahead when a VM booted for the chain, else now.
                     let layer = match prebuilt.remove(&i) {
                         Some(l) => l,
@@ -693,8 +687,12 @@ pub fn run_steps(
                                         vm_caches = more;
                                         vm_network = net;
                                     }
-                                    Step::Inputs { .. } | Step::CopyFrom { .. } if !buildable_ahead(s) => break,
-                                    Step::Inputs { .. } | Step::CopyFrom { .. } => {
+                                    Step::Inputs { .. } | Step::CopyFrom { .. } | Step::Write { .. }
+                                        if !buildable_ahead(s) =>
+                                    {
+                                        break;
+                                    }
+                                    Step::Inputs { .. } | Step::CopyFrom { .. } | Step::Write { .. } => {
                                         let l = match prebuilt.get(&j) {
                                             Some(l) => l.clone(),
                                             None => host_layer(ctx, s, &state.layers, source_root)?,
@@ -981,7 +979,6 @@ pub fn run_steps(
                     });
                 }
                 Step::Apt { .. } => unreachable!("lowered to a run step"),
-                Step::Write { .. } => unreachable!("check_steps refuses write steps"),
             }
         }
         Ok(())
@@ -1051,7 +1048,8 @@ fn cache_uses(sname: &str, mounts: &[CacheMount]) -> Result<Vec<crate::vm::cache
     Ok(uses)
 }
 
-/// The layer of an `Inputs` or `CopyFrom` step, built on the host over `layers`, stored.
+/// The layer of an `Inputs`, `CopyFrom` or `Write` step, built on the host over `layers` (whose
+/// `/etc/passwd` and `/etc/group` resolve an owner's names), stored.
 fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Path) -> Result<LayerRef, BuildError> {
     use std::io::Seek;
     let sname = step.name();
@@ -1063,6 +1061,9 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
             exclude,
             dest,
             owner: who,
+            layout,
+            ignore,
+            mode,
             ..
         } => {
             let (uid, gid, _) = ids(who, ctx.store, layers, &format!("step {sname}"))?;
@@ -1073,8 +1074,20 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
                 dest,
                 owner: (uid, gid),
                 epoch: epoch(),
+                layout: *layout,
+                ignore: *ignore,
+                mode: *mode,
             };
             build_inputs(&spec, file)?.0
+        }
+        Step::Write {
+            dirs,
+            files,
+            owner: who,
+            ..
+        } => {
+            let (uid, gid, _) = ids(who, ctx.store, layers, &format!("step {sname}"))?;
+            crate::write::build_write(dirs, files, (uid, gid), epoch(), file)?
         }
         Step::CopyFrom {
             from,
@@ -1102,7 +1115,7 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
             };
             crate::merge::copy_layer(&openers(ctx.store, source_layers), &spec, file)?.0
         }
-        _ => unreachable!("only inputs and copies are built on the host"),
+        _ => unreachable!("only inputs, copies and writes are built on the host"),
     };
     file.rewind().map_err(io(format!("reading the layer of {sname}")))?;
     let (d, size) = ctx
@@ -1119,7 +1132,9 @@ fn host_layer(ctx: &BuildCtx, step: &Step, layers: &[LayerRef], source_root: &Pa
 /// numeric, so no earlier step's `/etc/passwd` can change it.
 fn buildable_ahead(step: &Step) -> bool {
     match step {
-        Step::Inputs { owner, .. } | Step::CopyFrom { owner, .. } => owner_is_numeric(owner),
+        Step::Inputs { owner, .. } | Step::CopyFrom { owner, .. } | Step::Write { owner, .. } => {
+            owner_is_numeric(owner)
+        }
         _ => false,
     }
 }
@@ -1128,7 +1143,7 @@ fn owner_is_numeric(spec: &str) -> bool {
     spec.split(':').all(|p| p.parse::<u64>().is_ok() || p == "root")
 }
 
-/// The class in the key of a step the host builds (`Meta`, `Inputs`, `CopyFrom`). It is the
+/// The class in the key of a step the host builds (`Meta`, `Inputs`, `CopyFrom`, `Write`). It is the
 /// same for every executor, so an `ns` build can follow a `vm` chain through those steps; what
 /// keeps `vm` and `ns` entries apart is the class in each `Run` step's key, which every later
 /// key inherits through its parent (spec §8.4).
@@ -1678,6 +1693,28 @@ mod tests {
     }
 
     #[test]
+    fn docker_inputs_name_owners_and_write_steps_are_accepted() {
+        let write = Step::Write {
+            name: "workdir".into(),
+            dirs: vec!["/app".into()],
+            files: vec![],
+            owner: "node:node".into(),
+        };
+        let docker_inputs = Step::Inputs {
+            name: "context".into(),
+            include: vec!["**".into()],
+            exclude: vec![],
+            dest: "/app".into(),
+            owner: "node".into(),
+            layout: InputsLayout::Docker,
+            ignore: IgnoreRules::Docker,
+            mode: Some(0o600),
+        };
+        let t = target(oci(), vec![docker_inputs, write]);
+        assert!(check_supported(&t).is_ok(), "{:?}", check_supported(&t));
+    }
+
+    #[test]
     fn what_p2b_does_not_ship_is_refused_by_name() {
         let copy = Step::CopyFrom {
             name: "copy".into(),
@@ -1721,22 +1758,6 @@ mod tests {
                 exclude: vec![],
             });
         }
-        let write = Step::Write {
-            name: "workdir".into(),
-            dirs: vec!["/app".into()],
-            files: vec![],
-            owner: "0:0".into(),
-        };
-        let docker_inputs = Step::Inputs {
-            name: "context".into(),
-            include: vec!["**".into()],
-            exclude: vec![],
-            dest: "/app".into(),
-            owner: "0:0".into(),
-            layout: InputsLayout::Docker,
-            ignore: IgnoreRules::Docker,
-            mode: None,
-        };
         let mut staged = target(oci(), vec![]);
         staged.stages.insert(
             "build".into(),
@@ -1752,8 +1773,6 @@ mod tests {
             (target(oci(), vec![copy]), "stage"),
             (target(oci(), vec![image_copy]), "image source"),
             (target(oci(), vec![bound]), "bind mounts"),
-            (target(oci(), vec![docker_inputs]), "docker layout"),
-            (target(oci(), vec![write]), "write step"),
             (staged, "stages"),
             (ports, "ports"),
             (services, "services"),

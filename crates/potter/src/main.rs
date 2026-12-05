@@ -698,8 +698,11 @@ fn read_secrets(flags: &[String]) -> Result<std::collections::BTreeMap<String, V
         let (Some(id), Some(src)) = (id, src) else {
             return Err((format!("--secret {flag:?}: expected id=<id>,src=<file>"), 2));
         };
-        if !potter_plan::is_name(id) {
-            return Err((format!("--secret {flag:?}: {id:?} is not a name"), 2));
+        if !potter_plan::is_secret_id(id) {
+            return Err((
+                format!("--secret {flag:?}: {id:?} is not a secret id ([A-Za-z0-9._-]{{1,64}})"),
+                2,
+            ));
         }
         let value = std::fs::read(src).map_err(|e| (format!("--secret {id}: reading {src}: {e}"), 4))?;
         out.insert(id.to_string(), value);
