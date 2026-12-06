@@ -430,6 +430,16 @@ fn dockerignore_lines_no_context_path_matches_still_validate() {
 }
 
 #[test]
+fn an_empty_copy_from_copies_from_the_context() {
+    let l = ok("FROM alpine\nCOPY --from= a /a\n");
+    assert!(
+        matches!(&l.target.build.steps[0], Step::Inputs { include, dest, .. } if *include == s(&["a"]) && dest == "/a"),
+        "{:?}",
+        l.target.build.steps
+    );
+}
+
+#[test]
 fn secret_ids_take_upper_case_and_dots() {
     let l = ok("FROM alpine\nRUN --mount=type=secret,id=GITHUB_TOKEN a\nRUN --mount=type=secret,id=npm.rc b");
     let r = runs(&l.target.build.steps);

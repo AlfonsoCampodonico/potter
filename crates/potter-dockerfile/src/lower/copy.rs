@@ -77,7 +77,12 @@ impl Lowerer<'_> {
         let chmod = flags.string("chmod")?;
         flags.bool("link")?; // Every potter layer is already independent of the ones below.
         let excludes = flags.strings("exclude")?;
-        let from = if add { None } else { flags.string("from")? };
+        // `--from=` with no value is no `--from` (BuildKit tests `c.From != ""`).
+        let from = if add {
+            None
+        } else {
+            flags.string("from")?.filter(|f| !f.is_empty())
+        };
         if !add && flags.bool("parents")? {
             return Err(LowerError::at(line, "COPY --parents is not supported (labs syntax)"));
         }
