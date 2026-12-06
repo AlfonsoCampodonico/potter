@@ -368,6 +368,10 @@ pub struct GeneratedFile {
     pub path: String,
     pub content: String,
     pub mode: u32,
+    /// In a write step, the name the file takes inside `path` when `path` is a directory below
+    /// (`COPY <<EOF /etc` puts `/etc/EOF`, as `COPY` puts a file into a directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_in_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

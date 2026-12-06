@@ -450,6 +450,7 @@ fn a_target_assembles_into_a_kiln_image() {
         path: "/etc/app.conf".into(),
         content: "x=1\n".into(),
         mode: 0o640,
+        name_in_dir: None,
     });
     target.image.config = potter_plan::ImageConfig::new("/app", "1000:1000");
     target.image.config.env.insert("B".into(), "2".into());

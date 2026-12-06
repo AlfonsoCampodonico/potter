@@ -59,6 +59,7 @@ pub(crate) fn sample_plan() -> Plan {
                 path: "/etc/potter/nginx.conf".into(),
                 content: "daemon off;\n".into(),
                 mode: 0o644,
+                name_in_dir: None,
             }],
             config,
             processes: BTreeMap::from([("web".into(), Process::new(&["nginx", "-c", "/etc/potter/nginx.conf"]))]),

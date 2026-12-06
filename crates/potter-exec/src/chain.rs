@@ -1682,6 +1682,7 @@ mod tests {
             path: "/etc/app.conf".into(),
             content: "x\n".into(),
             mode: 0o644,
+            name_in_dir: None,
         }];
         let built = with_ctx(dir.path(), "linux/arm64", Some(&cat), |ctx| {
             build_target(ctx, &t, dir.path(), &[])
@@ -1877,6 +1878,7 @@ mod tests {
                 path: path.into(),
                 content: format!("{name}\n"),
                 mode: 0o644,
+                name_in_dir: None,
             }],
             owner: "0:0".into(),
         }

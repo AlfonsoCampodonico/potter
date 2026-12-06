@@ -107,7 +107,8 @@ expression: l.target
           {
             "path": "/etc/app/indented.conf",
             "content": "indented = no\n",
-            "mode": 420
+            "mode": 420,
+            "name_in_dir": "EOF"
           }
         ],
         "owner": "0:0"

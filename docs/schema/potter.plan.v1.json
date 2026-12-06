@@ -339,6 +339,13 @@
           "format": "uint32",
           "minimum": 0
         },
+        "name_in_dir": {
+          "description": "In a write step, the name the file takes inside `path` when `path` is a directory below\n(`COPY <<EOF /etc` puts `/etc/EOF`, as `COPY` puts a file into a directory).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
           "type": "string"
         }

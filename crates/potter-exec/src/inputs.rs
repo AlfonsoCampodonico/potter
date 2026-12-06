@@ -674,7 +674,8 @@ fn docker_layer(
     // climbs out stops at `/`): nothing is written that would shadow a link with a directory.
     let dest = spec.below.resolve(dest)?;
     let dest = dest.as_str();
-    let into = spec.dest.ends_with('/') || found.len() > 1 || (!dest.is_empty() && spec.below.find(dest) == Found::Dir);
+    // The image root is a directory too.
+    let into = spec.dest.ends_with('/') || found.len() > 1 || dest.is_empty() || spec.below.find(dest) == Found::Dir;
     let mut layer = BTreeMap::new();
     // Directories the placement needs besides the parents of what it places.
     let mut needed = Vec::new();
@@ -687,6 +688,10 @@ fn docker_layer(
                 } else {
                     dest.to_string()
                 };
+                // Nor does a single file replace a directory below (BuildKit's copier).
+                if spec.below.find_no_follow(&to) == Found::Dir {
+                    return Err(BuildError::Plan(format!("cannot replace to directory /{to} with file")));
+                }
                 let meta = copied(&item);
                 layer.insert(to, Entry { kind: item.kind, meta });
             }
@@ -1144,6 +1149,39 @@ mod tests {
         assert!(
             matches!(&err, BuildError::Plan(m) if m == "cannot replace to directory /etc with file"),
             "{err:?}"
+        );
+    }
+
+    #[test]
+    fn docker_single_file_onto_a_directory_below_fails() {
+        // `COPY a.txt /app/` where `/app/a.txt` is a directory below: refused, as BuildKit does.
+        let below = Below::with(&[("app", None), ("app/a.txt", None)]);
+        let t = context(&[("a.txt", "a")]);
+        for dest in ["/app/", "/app"] {
+            let Err(err) = docker_over(t.path(), &["a.txt"], dest, &below) else {
+                panic!("a plan error for {dest}")
+            };
+            assert!(
+                matches!(&err, BuildError::Plan(m) if m == "cannot replace to directory /app/a.txt with file"),
+                "{err:?}"
+            );
+            assert_eq!(err.exit_code(), 2);
+        }
+        // A file named onto the directory itself goes inside it.
+        assert_eq!(
+            listing(&docker_over(t.path(), &["a.txt"], "/app/a.txt", &below).unwrap()),
+            [e("app/a.txt/a.txt", 0o644, 1000, 'f')]
+        );
+    }
+
+    #[test]
+    fn docker_single_file_onto_the_root_goes_inside_it() {
+        // A destination that resolves to the image root (a link to `/`) is a directory.
+        let below = Below::with(&[("top", Some("/"))]);
+        let t = context(&[("a.txt", "a")]);
+        assert_eq!(
+            listing(&docker_over(t.path(), &["a.txt"], "/top", &below).unwrap()),
+            [e("a.txt", 0o644, 1000, 'f')]
         );
     }
 

@@ -691,7 +691,8 @@ fn heredoc_run_and_copy() {
                 &vec![GeneratedFile {
                     path: "/etc/app.conf".into(),
                     content: "x=1\n".into(),
-                    mode: 0o644
+                    mode: 0o644,
+                    name_in_dir: Some("conf".into()),
                 }]
             );
         }
@@ -709,12 +710,14 @@ fn heredoc_copy_expansion_and_directories() {
                 GeneratedFile {
                     path: "/etc/a".into(),
                     content: "n=7 \"q\"\n".into(),
-                    mode: 0o644
+                    mode: 0o644,
+                    name_in_dir: None,
                 },
                 GeneratedFile {
                     path: "/etc/b".into(),
                     content: "n=$N\n".into(),
-                    mode: 0o644
+                    mode: 0o644,
+                    name_in_dir: None,
                 },
             ]
         ),

@@ -58,7 +58,26 @@ pub fn build_write<W: Write>(
         }
     }
     for f in files {
-        let rel = below.resolve(&relative(&f.path, false)?)?;
+        let mut rel = below.resolve(&relative(&f.path, false)?)?;
+        // Onto a directory below (or the root), a file that has a name for it goes inside, as
+        // `COPY` puts a file; one that has none would replace the directory, which is refused.
+        if rel.is_empty() || below.find(&rel) == Found::Dir {
+            match &f.name_in_dir {
+                Some(name) => {
+                    rel = if rel.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{rel}/{name}")
+                    }
+                }
+                None => {
+                    return Err(BuildError::Plan(format!(
+                        "cannot replace to directory {} with file",
+                        f.path
+                    )));
+                }
+            }
+        }
         if rel.is_empty() || layer.contains_key(&rel) {
             return Err(BuildError::Plan(format!(
                 "the write step cannot put {:?} there: another entry, or the root, is there",
@@ -142,6 +161,7 @@ mod tests {
             path: "/etc/a.conf".into(),
             content: "x".into(),
             mode: 0o644,
+            name_in_dir: None,
         }]
     }
 
@@ -168,6 +188,7 @@ mod tests {
             path: "/app/conf/b".into(),
             content: "b".into(),
             mode: 0o600,
+            name_in_dir: None,
         }];
         let tar = build_write(
             &["/app/conf/".into(), "/".into()],
@@ -221,10 +242,49 @@ mod tests {
             path: "/bin/tool".into(),
             content: "t".into(),
             mode: 0o755,
+            name_in_dir: None,
         }];
         let tar = build_write(&["/lib/app".into()], &files, (7, 7), 0, &below, Vec::new()).unwrap();
         let l: Vec<String> = listing(&tar).into_iter().map(|e| e.0).collect();
         assert_eq!(l, ["usr/bin", "usr/bin/tool", "usr/lib/app"]);
+    }
+
+    #[test]
+    fn a_heredoc_onto_a_directory_below_goes_inside_it() {
+        // `COPY <<EOF /etc`: `/etc` is a directory below, so the file is `/etc/EOF`.
+        let below = Below::with(&[("etc", None), ("top", Some("/"))]);
+        let file = |path: &str, name: Option<&str>| GeneratedFile {
+            path: path.into(),
+            content: "x".into(),
+            mode: 0o644,
+            name_in_dir: name.map(Into::into),
+        };
+        let tar = build_write(&[], &[file("/etc", Some("EOF"))], (0, 0), 0, &below, Vec::new()).unwrap();
+        let l: Vec<(String, char)> = listing(&tar).into_iter().map(|e| (e.0, e.4)).collect();
+        assert_eq!(l, [("etc/EOF".to_string(), 'f')]);
+        // Through a link to the root, into the root.
+        let tar = build_write(&[], &[file("/top", Some("EOF"))], (0, 0), 0, &below, Vec::new()).unwrap();
+        let l: Vec<String> = listing(&tar).into_iter().map(|e| e.0).collect();
+        assert_eq!(l, ["EOF"]);
+        // Not a directory below: the path itself.
+        let tar = build_write(
+            &[],
+            &[file("/etc/app.conf", Some("EOF"))],
+            (0, 0),
+            0,
+            &below,
+            Vec::new(),
+        )
+        .unwrap();
+        let l: Vec<String> = listing(&tar).into_iter().map(|e| e.0).collect();
+        assert_eq!(l, ["etc/app.conf"]);
+        // A file with no name for it never replaces the directory.
+        let err = build_write(&[], &[file("/etc", None)], (0, 0), 0, &below, Vec::new()).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string().contains("cannot replace to directory /etc with file"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -240,6 +300,7 @@ mod tests {
                 path: path.into(),
                 content: String::new(),
                 mode: 0o644,
+                name_in_dir: None,
             }];
             let err = build_write(&dirs, &files, (0, 0), 0, &Below::empty(), Vec::new()).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{dirs:?} {path}: {err}");

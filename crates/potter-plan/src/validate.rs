@@ -239,6 +239,11 @@ impl Validator {
         for (i, f) in files.iter().enumerate() {
             self.abs(&format!("{at}[{i}].path"), &f.path);
             self.mode(&format!("{at}[{i}].mode"), Some(f.mode));
+            if let Some(name) = &f.name_in_dir
+                && (name.is_empty() || name.contains('/') || name == "." || name == "..")
+            {
+                self.issue(&format!("{at}[{i}].name_in_dir"), "a file name, without `/`");
+            }
             if !paths.insert(f.path.as_str()) {
                 self.issue(&format!("{at}[{i}].path"), "duplicate generated file");
             }
@@ -942,6 +947,7 @@ mod tests {
             path: "/etc/../x".into(),
             content: "x".into(),
             mode: 0o644,
+            name_in_dir: None,
         };
         p.targets[0].build.steps.push(write_step(&[], vec![file], "0:0"));
         assert!(has(&issues(&p), "targets[0].build.steps[2].files[0].path"));
@@ -951,9 +957,25 @@ mod tests {
             path: "/x".into(),
             content: "x".into(),
             mode: 0o10000,
+            name_in_dir: None,
         };
         p.targets[0].build.steps.push(write_step(&[], vec![file], "0:0"));
         assert!(has(&issues(&p), "targets[0].build.steps[2].files[0].mode"));
+
+        for bad in ["", "a/b", ".."] {
+            let mut p = sample_plan();
+            let file = GeneratedFile {
+                path: "/x".into(),
+                content: "x".into(),
+                mode: 0o644,
+                name_in_dir: Some(bad.into()),
+            };
+            p.targets[0].build.steps.push(write_step(&[], vec![file], "0:0"));
+            assert!(
+                has(&issues(&p), "targets[0].build.steps[2].files[0].name_in_dir"),
+                "{bad:?}"
+            );
+        }
 
         let mut p = sample_plan();
         p.targets[0].build.steps.push(write_step(&["/app"], vec![], "0:0"));

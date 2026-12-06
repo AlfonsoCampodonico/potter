@@ -226,6 +226,8 @@ impl Lowerer<'_> {
                     path,
                     content,
                     mode: mode.unwrap_or(0o644),
+                    // Onto a directory below, the file goes inside it (as COPY puts a file).
+                    name_in_dir: (!into_dir).then(|| h.delimiter.clone()),
                 });
             }
             let suffix = (!steps.is_empty()).then_some("heredoc");

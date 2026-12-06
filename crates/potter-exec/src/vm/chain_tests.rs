@@ -693,6 +693,7 @@ fn copy_and_write(owner: &str) -> Vec<Step> {
                 path: "/etc/a.conf".into(),
                 content: "x".into(),
                 mode: 0o644,
+                name_in_dir: None,
             }],
             owner: owner.into(),
         },
