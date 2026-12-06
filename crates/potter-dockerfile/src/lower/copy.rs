@@ -8,8 +8,11 @@ use crate::error::LowerError;
 use crate::expand;
 use crate::syntax::{Args, Heredoc, Instruction, Keyword};
 
-/// Local `ADD` sources Docker would unpack; P5a refuses them by name.
-const ARCHIVE_SUFFIXES: [&str; 6] = [".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar.zst"];
+/// Local `ADD` sources Docker would unpack; P5a refuses them by name (lower case: names are compared
+/// lower-cased, so `.tar.z` stands for `.tar.Z`).
+const ARCHIVE_SUFFIXES: [&str; 11] = [
+    ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar.z",
+];
 
 /// The `.dockerignore` patterns, read as `ignorefile.ReadAll` does: `#` lines and blank lines dropped, each
 /// pattern trimmed and cleaned, one leading `/` removed, `!` kept.
@@ -154,6 +157,11 @@ impl Lowerer<'_> {
                         format!("ADD {src}: extracting a local archive needs P5b; use COPY to copy it as a file"),
                     ));
                 }
+                // Docker decides by content; lowering sees names only.
+                self.warnings.push(format!(
+                    "Dockerfile:{line}: ADD {src}: archive extraction is not implemented (P5b); an archive under \
+                     another name is copied as-is"
+                ));
             }
             paths.push(src);
         }

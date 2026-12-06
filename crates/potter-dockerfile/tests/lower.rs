@@ -506,6 +506,20 @@ fn refusals_name_the_line() {
 }
 
 #[test]
+fn add_refuses_every_archive_suffix_and_warns_for_other_local_sources() {
+    for name in ["a.tbz", "a.tbz2", "a.txz", "a.tzst", "a.tar.Z", "A.TGZ"] {
+        let e = err(&format!("FROM alpine\nADD {name} /"));
+        assert!(e.message.contains("P5b"), "{name}: {e}");
+    }
+    let l = ok("FROM alpine\nADD c d /x/\nCOPY e /y\nADD <<EOF /z\nz\nEOF");
+    let extraction: Vec<_> = l.warnings.iter().filter(|w| w.contains("extract")).collect();
+    assert_eq!(extraction.len(), 2, "{:?}", l.warnings);
+    assert!(extraction[0].starts_with("Dockerfile:2: ADD c:"), "{extraction:?}");
+    assert!(extraction[1].starts_with("Dockerfile:2: ADD d:"), "{extraction:?}");
+    assert!(extraction[0].contains("copied as-is"), "{extraction:?}");
+}
+
+#[test]
 fn accepted_syntax_directives() {
     for d in [
         "docker/dockerfile:1",
