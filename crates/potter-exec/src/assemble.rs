@@ -330,11 +330,14 @@ pub const UNSUPPORTED_CONFIG_FIELDS: &[&str] = &["ArgsEscaped", "ExposedPorts", 
 
 /// The OCI config of `image` on `platform`, over a base with `base_env` and `base_labels`. The
 /// labels are inherited, as an image's are, so that a rebase can tell them from the image's own.
+/// `dockerfile`: the image is a Dockerfile target's ([`potter_plan::DOCKERFILE_PROVIDER`]), whose
+/// config follows BuildKit's; every other image's is written as it always was.
 pub fn image_config(
     platform: &Platform,
     base_env: &BTreeMap<String, String>,
     base_labels: &BTreeMap<String, String>,
     image: &Image,
+    dockerfile: bool,
     diff_ids: Vec<Digest>,
 ) -> ImageConfig {
     let process = default_process(&image.processes);
@@ -351,16 +354,14 @@ pub fn image_config(
     } else {
         (process.map(|p| p.command.clone()), None)
     };
-    // Its labels sit on top of the base's; an image with processes keeps the base's alone.
+    // A Dockerfile image's labels sit on top of the base's; any other keeps the base's alone.
     let mut labels = base_labels.clone();
-    if image.processes.is_empty() {
+    if dockerfile {
         labels.extend(image.config.labels.clone());
     }
-    // An image without processes (a Dockerfile's) leaves an empty user and empty labels out, as
-    // BuildKit does; one with processes keeps writing both, so its config does not change.
-    let docker = image.processes.is_empty();
-    let user = Some(image.config.user.clone()).filter(|u| !docker || !u.is_empty());
-    let labels = Some(labels).filter(|l| !docker || !l.is_empty());
+    // A Dockerfile image leaves an empty user and empty labels out, as BuildKit does.
+    let user = Some(image.config.user.clone()).filter(|u| !dockerfile || !u.is_empty());
+    let labels = Some(labels).filter(|l| !dockerfile || !l.is_empty());
     ImageConfig {
         architecture: platform.architecture.clone(),
         os: platform.os.clone(),
@@ -652,6 +653,7 @@ pub fn build_target(
         &base_env,
         &run_base.labels(),
         image,
+        target.provider == potter_plan::DOCKERFILE_PROVIDER,
         layers.iter().map(|l| l.diff_id.clone()).collect(),
     );
     steps.extend(chain.records.iter().cloned());
@@ -786,6 +788,7 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .into(),
             &image(&[("worker", &["w"]), ("web", &["/app/run", "--port", "8080"])]),
+            false,
             ids.clone(),
         );
         assert_eq!((c.os.as_str(), c.architecture.as_str()), ("linux", "arm64"));
@@ -810,13 +813,13 @@ mod tests {
     fn a_lone_process_is_the_default_and_none_means_no_entrypoint() {
         let env = BTreeMap::new();
         let p = Platform::host();
-        let lone = image_config(&p, &env, &env, &image(&[("worker", &["w"])]), vec![])
+        let lone = image_config(&p, &env, &env, &image(&[("worker", &["w"])]), false, vec![])
             .config
             .unwrap();
         assert_eq!(lone.entrypoint.unwrap(), ["w"]);
-        let none = image_config(&p, &env, &env, &image(&[]), vec![]).config.unwrap();
+        let none = image_config(&p, &env, &env, &image(&[]), false, vec![]).config.unwrap();
         assert_eq!(none.entrypoint, None);
-        let two = image_config(&p, &env, &env, &image(&[("a", &["a"]), ("b", &["b"])]), vec![])
+        let two = image_config(&p, &env, &env, &image(&[("a", &["a"]), ("b", &["b"])]), false, vec![])
             .config
             .unwrap();
         assert_eq!(
@@ -844,9 +847,16 @@ mod tests {
     fn a_process_workdir_wins() {
         let mut img = image(&[("web", &["x"])]);
         img.processes.get_mut("web").unwrap().workdir = Some("/srv".into());
-        let c = image_config(&Platform::host(), &BTreeMap::new(), &BTreeMap::new(), &img, vec![])
-            .config
-            .unwrap();
+        let c = image_config(
+            &Platform::host(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &img,
+            false,
+            vec![],
+        )
+        .config
+        .unwrap();
         assert_eq!(c.working_dir.as_deref(), Some("/srv"));
     }
 
@@ -858,7 +868,7 @@ mod tests {
         img.config.exposed_ports.push("80/tcp".into());
         img.config.labels.insert("a".into(), "b".into());
         let base_labels: BTreeMap<String, String> = [("base".to_string(), "x".to_string())].into();
-        let c = image_config(&Platform::host(), &BTreeMap::new(), &base_labels, &img, vec![])
+        let c = image_config(&Platform::host(), &BTreeMap::new(), &base_labels, &img, true, vec![])
             .config
             .unwrap();
         assert_eq!(c.entrypoint.unwrap(), ["/app"]);
@@ -869,23 +879,33 @@ mod tests {
     }
 
     #[test]
-    fn without_processes_an_empty_user_and_empty_labels_are_left_out() {
+    fn a_dockerfile_image_leaves_an_empty_user_and_empty_labels_out() {
         let mut img = image(&[]);
         img.config.user = String::new();
         let none = BTreeMap::new();
-        let c = image_config(&Platform::host(), &none, &none, &img, vec![])
+        let c = image_config(&Platform::host(), &none, &none, &img, true, vec![])
             .config
             .unwrap();
         assert_eq!((c.user, c.labels), (None, None), "as BuildKit writes them");
-        let mut with_web = image(&[("web", &["w"])]);
-        with_web.config.user = String::new();
-        let c = image_config(&Platform::host(), &none, &none, &with_web, vec![])
-            .config
-            .unwrap();
+    }
+
+    #[test]
+    fn a_potter_toml_image_without_processes_keeps_its_config() {
+        // Written before the Dockerfile frontend: base labels only, and the user even when empty.
+        let mut img = image(&[]);
+        img.config.user = String::new();
+        img.config.labels.insert("team".into(), "a".into());
+        let c = image_config(
+            &Platform::parse("linux/arm64").unwrap(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &img,
+            false,
+            vec![Digest::of(b"a")],
+        );
         assert_eq!(
-            (c.user.as_deref(), c.labels),
-            (Some(""), Some(BTreeMap::new())),
-            "an image with processes keeps both"
+            serde_json::to_string(&c).unwrap(),
+            r#"{"architecture":"arm64","os":"linux","config":{"User":"","Env":["B=image","PATH=/usr/local/bin:/bin"],"WorkingDir":"/app","StopSignal":"SIGQUIT","Labels":{}},"rootfs":{"type":"layers","diff_ids":["sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"]}}"#
         );
     }
 
@@ -893,9 +913,16 @@ mod tests {
     fn cmd_only_keeps_base_entrypoint_rule() {
         let mut img = image(&[("web", &["/app/run"])]);
         img.config.cmd = Some(vec!["x".into()]);
-        let c = image_config(&Platform::host(), &BTreeMap::new(), &BTreeMap::new(), &img, vec![])
-            .config
-            .unwrap();
+        let c = image_config(
+            &Platform::host(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &img,
+            false,
+            vec![],
+        )
+        .config
+        .unwrap();
         assert_eq!(
             c.entrypoint, None,
             "a Dockerfile's config, not the default process, decides"
@@ -907,9 +934,16 @@ mod tests {
     fn process_images_keep_base_labels_only() {
         let mut img = image(&[("web", &["w"])]);
         img.config.labels.insert("team".into(), "a".into());
-        let c = image_config(&Platform::host(), &BTreeMap::new(), &BTreeMap::new(), &img, vec![])
-            .config
-            .unwrap();
+        let c = image_config(
+            &Platform::host(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &img,
+            false,
+            vec![],
+        )
+        .config
+        .unwrap();
         assert!(c.labels.unwrap().is_empty());
     }
 
@@ -922,6 +956,7 @@ mod tests {
             &BTreeMap::new(),
             &base_labels,
             &image(&[("worker", &["w"]), ("web", &["/app/run", "--port", "8080"])]),
+            false,
             vec![Digest::of(b"a")],
         );
         assert_eq!(

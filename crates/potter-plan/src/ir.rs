@@ -28,6 +28,9 @@ impl Plan {
     }
 }
 
+/// The `provider` of a target lowered from a Dockerfile.
+pub const DOCKERFILE_PROVIDER: &str = "dockerfile";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Target {

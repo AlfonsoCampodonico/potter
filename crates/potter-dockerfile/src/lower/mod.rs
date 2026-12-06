@@ -152,7 +152,7 @@ pub fn lower(df: &Dockerfile, opts: &LowerOptions, bases: &BaseConfigs) -> Resul
         name: opts.name.clone(),
         root: opts.root.clone(),
         platform: None,
-        provider: "dockerfile".into(),
+        provider: potter_plan::DOCKERFILE_PROVIDER.into(),
         stages,
         image: Image {
             base: build.base.clone(),

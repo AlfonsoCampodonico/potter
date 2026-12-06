@@ -503,6 +503,7 @@ fn pre_p3_stopgap_image_still_rebases() {
         &potter_exec::base::env_of(&rb.resolved.config),
         &rb.labels(),
         &plan_image,
+        false,
         layers.iter().map(|l| l.diff_id.clone()).collect(),
     );
     let run_chain = Chain {
