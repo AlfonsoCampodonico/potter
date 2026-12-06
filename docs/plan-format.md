@@ -30,7 +30,7 @@ checked in CI.
   - `run` `{name, command: {argv: […]} | {shell: "…"}, env, workdir, user, network, cache_mounts[], secrets[], binds[]?, timeout_secs?}`.
   - `copy_from` `{name, from: {stage: name} | {target: name} | {image: {reference, digest?}}, paths[], dest, owner, mode?}`.
   - `apt` `{name, packages[], snapshot}` and `meta`.
-  - `write` `{name, dirs[], files[{path, content, mode}], owner}`.
+  - `write` `{name, dirs[], files[{path, content, mode, name_in_dir?}], owner}`.
 - `image`:
   - `base`;
   - `runtime_steps[]` (apt only);
@@ -60,7 +60,7 @@ serialise and hash as before.
 | `inputs.mode` | none | `COPY --chmod`: applied to every copied entry, as `copy_from.mode` is. At most `0o7777`. |
 | `copy_from.from` `{image: {reference, digest?}}` | — | `COPY --from=<image>`, resolved like an `oci` base. |
 | `run.binds[]` `{from, source, target, exclude[]?}` | empty | Read-only mounts visible to that step only (`RUN --mount=type=bind`). `from` is `"context"` (`source` relative to the target root, without `..`; `exclude` holds the `.dockerignore` patterns, matched with its rules), `{stage: name}` or `{image: {reference, digest?}}` (`source` absolute in that filesystem). `target` is absolute. |
-| `write` step | — | A host-built layer of directories (`dirs`, absolute) and inline files (`files`, absolute paths, modes at most `0o7777`), for `COPY <<EOF /path` and the directory `WORKDIR` creates. |
+| `write` step | — | A host-built layer of directories (`dirs`, absolute) and inline files (`files`, absolute paths, modes at most `0o7777`), for `COPY <<EOF /path` and the directory `WORKDIR` creates. A file whose `path` is a directory below goes inside it as `name_in_dir` (`COPY <<EOF /etc` puts `/etc/EOF`); without `name_in_dir` that is a plan error, never a replaced directory. |
 | `config.entrypoint`, `config.cmd` | none | When either is set, the OCI config's `Entrypoint` and `Cmd` come from them instead of from a process. |
 | `config.exposed_ports[]` | empty | `"<port>/<tcp\|udp\|sctp>"`, port 1-65535. |
 | `config.healthcheck` `{test[], interval_ns?, timeout_ns?, start_period_ns?, start_interval_ns?, retries?}` | none | The OCI healthcheck. `test` starts with `NONE`, `CMD` or `CMD-SHELL`; durations are nanoseconds. |

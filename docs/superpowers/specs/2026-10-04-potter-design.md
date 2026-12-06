@@ -581,7 +581,7 @@ trait Executor {
   - include/exclude globs, plus the default excludes (`.git`, `node_modules`, `vendor`, `target`, `.venv`, `__pycache__`, `.potter`), plus `.potterignore` (or `.dockerignore` for Dockerfiles);
   - files are opened with `openat2(RESOLVE_BENEATH)`.
 - **Symlinks** are kept as symlinks. A symlink is refused if its target resolves outside the root. It is never followed when reading.
-- **Normalisation:** mtime is fixed (`SOURCE_DATE_EPOCH`, default 0), ownership comes from `owner`, permission bits become 0644/0755 by the exec bit (unless `--chmod` sets them), and xattrs are dropped.
+- **Normalisation:** mtime is fixed (`SOURCE_DATE_EPOCH`, default 0), ownership comes from `owner`, permission bits become 0644/0755 by the exec bit (unless `--chmod` sets them), and xattrs are dropped. The `docker` layout (a Dockerfile `COPY`/`ADD`) keeps the context's raw permission bits instead, as buildx does, so its layer digests depend on the checkout's modes (and so on the umask it was made under).
 - **Output:** a deterministic tar written straight through kiln-erofs, giving a byte-reproducible layer.
 - **Visibility:** each step sees the base, the layers of earlier steps (including their inputs layers) and its own inputs layer. Source files that no step in its ancestry declared are absent from its filesystem. That is the enforcement.
 - Inputs layers in `Run` steps that a VM executes in the middle of a chain are attached the same way as hit-prefix layers. NsExecutor stacks them as unpacked lower dirs.
@@ -664,7 +664,7 @@ Image assembly runs entirely on the host:
 3. **Image:** the run base (catalog composite or OCI layers), then the export layer, then the kiln init layer. The kiln config is built from `ImageConfig` and `processes`, and committed to `$KILN_HOME` through kiln-image's commit path.
 4. **Output:**
    - `--output kiln` (the default; tagged `potter/<target>:<git-short-sha>` and `:latest`)
-   - `--output oci-layout=<dir>`
+   - `--output oci-layout=<dir>` (not built yet)
    - `--output registry=<ref>` (push through kiln)
 
 ---
