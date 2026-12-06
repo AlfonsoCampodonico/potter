@@ -65,6 +65,7 @@ fn run(name: &str) -> Step {
         network: false,
         cache_mounts: vec![],
         secrets: vec![],
+        binds: vec![],
         timeout_secs: None,
     }
 }
@@ -76,6 +77,9 @@ fn inputs(name: &str, file: &str) -> Step {
         exclude: vec![],
         dest: "/src".into(),
         owner: "0:0".into(),
+        layout: Default::default(),
+        ignore: Default::default(),
+        mode: None,
     }
 }
 
@@ -89,6 +93,7 @@ fn target(w: &World, steps: Vec<Step>) -> Target {
         root: ".".into(),
         platform: None,
         provider: "none".into(),
+        stages: Default::default(),
         build: Chain {
             base: base.clone(),
             steps,
@@ -153,6 +158,7 @@ fn with_ctx<R>(
         cache_from: None,
         cache_to: None,
         deps: BTreeMap::new(),
+        stages: BTreeMap::new(),
         catalog: None,
         progress: &mut progress,
     };
@@ -332,6 +338,121 @@ fn secrets_travel_inline_and_are_redacted() {
 }
 
 #[test]
+fn a_vm_build_refuses_binds_before_any_lookup_or_boot() {
+    let w = world();
+    let mut bound = run("bound");
+    if let Step::Run { binds, .. } = &mut bound {
+        binds.push(potter_plan::Bind {
+            from: potter_plan::BindSource::Context,
+            source: "app".into(),
+            target: "/src".into(),
+            exclude: vec![],
+        });
+    }
+    let t = target(&w, vec![run("first"), bound]);
+    let fake = FakeBackend::new(31, vec![Script::files(&[("app/a", "1")])]);
+    let e = vm(&w, &t, &fake).unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    let text = e.to_string();
+    assert!(text.contains("step bound"), "{text}");
+    assert!(text.contains("read-only step disks in kiln's build mode"), "{text}");
+    let s = fake.state();
+    assert!(s.specs.is_empty() && s.steps.is_empty(), "no VM booted, no step ran");
+    drop(s);
+    assert_eq!(index_entries(&w), 0, "nothing was recorded");
+}
+
+#[test]
+fn a_bind_in_a_later_chain_is_refused_before_any_chain_boots() {
+    let w = world();
+    let mut bound = run("bound");
+    if let Step::Run { binds, .. } = &mut bound {
+        binds.push(potter_plan::Bind {
+            from: potter_plan::BindSource::Context,
+            source: "src".into(),
+            target: "/src".into(),
+            exclude: vec![],
+        });
+    }
+    // The stage, built first, has no bind; the build chain's second step has one.
+    let mut t = target(&w, vec![run("first"), bound]);
+    t.stages.insert(
+        "s".into(),
+        Chain {
+            base: t.build.base.clone(),
+            steps: vec![run("stage-step")],
+        },
+    );
+    t.build.base = Base::Stage { name: "s".into() };
+    let fake = FakeBackend::new(
+        31,
+        vec![Script::files(&[("app/s", "1")]), Script::files(&[("app/f", "1")])],
+    );
+    let e = vm(&w, &t, &fake).unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert!(e.to_string().contains("step bound of target app"), "{e}");
+    let s = fake.state();
+    assert!(s.specs.is_empty() && s.steps.is_empty(), "no VM booted, no step ran");
+    drop(s);
+    assert_eq!(index_entries(&w), 0, "nothing was recorded");
+    // In the runtime steps too.
+    let mut t = target(&w, vec![run("first")]);
+    t.image.runtime_steps = t.build.steps.clone();
+    if let Step::Run { binds, .. } = &mut t.image.runtime_steps[0] {
+        binds.push(potter_plan::Bind {
+            from: potter_plan::BindSource::Context,
+            source: "src".into(),
+            target: "/src".into(),
+            exclude: vec![],
+        });
+    }
+    let e = vm(&w, &t, &fake).unwrap_err();
+    assert!(e.to_string().contains("target app's image"), "{e}");
+    assert!(fake.state().specs.is_empty());
+}
+
+/// An earlier step's layer puts a symlink where a later step mounts its cache: refused on both
+/// executors before the step runs (vmkit would make the mount point on the host through it).
+#[test]
+fn a_cache_target_through_a_symlink_an_earlier_step_made_is_refused() {
+    let w = world();
+    std::fs::create_dir(w.dir.path().join("ctx")).unwrap();
+    std::os::unix::fs::symlink("/home/u/x", w.dir.path().join("ctx/src")).unwrap();
+    let link = Step::Inputs {
+        name: "link".into(),
+        include: vec!["ctx".into()],
+        exclude: vec![],
+        dest: "/".into(),
+        owner: "0:0".into(),
+        layout: InputsLayout::Docker,
+        ignore: IgnoreRules::Docker,
+        mode: None,
+    };
+    let mut cached = run("cached");
+    if let Step::Run { cache_mounts, .. } = &mut cached {
+        cache_mounts.push(CacheMount {
+            id: "c".into(),
+            target: "/src/cache".into(),
+            sharing: Default::default(),
+        });
+    }
+    let t = target(&w, vec![link, cached]);
+    let fake = FakeBackend::new(31, vec![Script::files(&[("app/x", "1")])]);
+    let e = vm(&w, &t, &fake).unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    let text = e.to_string();
+    assert!(
+        text.contains("step cached") && text.contains("/src/cache") && text.contains("symlink /src"),
+        "{text}"
+    );
+    assert!(fake.state().specs.is_empty(), "no VM booted");
+    let (r, _) = chain(&w, &t, ExecutorClass::Ns, None, &BTreeMap::new());
+    let e = r.unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert!(e.to_string().contains("symlink /src"), "{e}");
+}
+
+#[test]
 fn a_vm_build_without_a_backend_fails_with_4() {
     let w = world();
     let t = target(&w, vec![run("a")]);
@@ -479,6 +600,59 @@ fn inputs_ahead_are_attached_at_boot_and_stacked_before_their_step() {
 }
 
 #[test]
+fn target_copies_are_built_ahead_and_image_copies_wait() {
+    // A copy from another target is placed blind to the filesystem below, as before P5a: with a
+    // numeric owner it is built ahead and attached at boot. A copy from an image looks below.
+    let w = world();
+    let copy = |from: CopySource| Step::CopyFrom {
+        name: "copy".into(),
+        from,
+        paths: vec!["/etc/group".into()],
+        dest: "/app/group".into(),
+        owner: "0:0".into(),
+        mode: None,
+    };
+    let image = CopySource::Image {
+        reference: w.base.clone(),
+        digest: None,
+    };
+    // Each case's steps are its own: no cache hit from the one before.
+    for (i, (from, specs)) in [(CopySource::Target("web".into()), 1), (image, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let t = target(&w, vec![run(&format!("a{i}")), copy(from), run(&format!("b{i}"))]);
+        let fake = FakeBackend::new(
+            31,
+            vec![Script::files(&[("app/a", "1")]), Script::files(&[("app/b", "2")])],
+        );
+        let (r, _) = with_ctx(&w, ExecutorClass::Vm, Some(&fake), &BTreeMap::new(), |ctx| {
+            let base = crate::base::resolve_base(ctx.store, &w.base, None, &ctx.platform, ctx.auth.clone()).unwrap();
+            let layers = base
+                .layers()
+                .iter()
+                .zip(base.diff_ids())
+                .map(|(d, id)| crate::chain::LayerRef {
+                    descriptor: d.clone(),
+                    diff_id: id.clone(),
+                })
+                .collect();
+            ctx.deps.insert("web".into(), layers);
+            run_chain(ctx, &t, w.dir.path())
+        });
+        r.unwrap();
+        let f = fake.state();
+        assert_eq!(f.specs.len(), specs);
+        if specs == 1 {
+            assert_eq!(f.specs[0].layers.len(), 2, "the base, then the copy");
+            assert_eq!(f.steps[1].lowers_added, [1]);
+        } else {
+            assert_eq!(f.specs[0].layers.len(), 1, "nothing built ahead");
+        }
+    }
+}
+
+#[test]
 fn inputs_owned_by_a_name_wait_for_the_steps_before_them() {
     // An earlier step could add the user to /etc/passwd: the layer is built when reached,
     // and the chain continues in a new VM.
@@ -497,6 +671,128 @@ fn inputs_owned_by_a_name_wait_for_the_steps_before_them() {
     assert_eq!(f.specs.len(), 2);
     assert_eq!(f.specs[0].layers.len(), 1, "nothing built ahead");
     assert_eq!((f.specs[1].root, f.specs[1].layers.len()), (3, 3));
+}
+
+/// A `COPY src /app` owned by `owner`, and a write step owned by `owner` too.
+fn copy_and_write(owner: &str) -> Vec<Step> {
+    vec![
+        Step::Inputs {
+            name: "copy".into(),
+            include: vec!["src".into()],
+            exclude: vec![],
+            dest: "/app".into(),
+            owner: owner.into(),
+            layout: InputsLayout::Docker,
+            ignore: IgnoreRules::Docker,
+            mode: None,
+        },
+        Step::Write {
+            name: "conf".into(),
+            dirs: vec![],
+            files: vec![GeneratedFile {
+                path: "/etc/a.conf".into(),
+                content: "x".into(),
+                mode: 0o644,
+                name_in_dir: None,
+            }],
+            owner: owner.into(),
+        },
+    ]
+}
+
+/// (path, uid, gid) of every entry of `layer`.
+fn owners(w: &World, layer: &crate::chain::LayerRef) -> Vec<(String, u64, u64)> {
+    let r = crate::base::layer_reader(&w.store, &layer.descriptor).unwrap();
+    let mut a = ::tar::Archive::new(r);
+    a.entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let h = e.header();
+            (
+                e.path().unwrap().display().to_string(),
+                h.uid().unwrap(),
+                h.gid().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn name_owner_resolves_from_stage_passwd() {
+    let w = world();
+    let t = target(&w, copy_and_write("app:app"));
+    let (s, _) = chain(&w, &t, ExecutorClass::Ns, None, &BTreeMap::new());
+    let s = s.unwrap();
+    let n = s.layers.len();
+    assert_eq!(
+        owners(&w, &s.layers[n - 2]),
+        [
+            ("app".to_string(), 1000, 1000),
+            ("app/a.txt".to_string(), 1000, 1000),
+            ("app/b.txt".to_string(), 1000, 1000)
+        ]
+    );
+    // The base has /etc: the write layer leaves it alone.
+    assert_eq!(owners(&w, &s.layers[n - 1]), [("etc/a.conf".to_string(), 1000, 1000)]);
+    // A name the stage doesn't know is a plan error naming the step.
+    for (i, step) in ["copy", "conf"].into_iter().enumerate() {
+        let mut steps = copy_and_write("app");
+        match &mut steps[i] {
+            Step::Inputs { owner, .. } | Step::Write { owner, .. } => *owner = "ghost".into(),
+            _ => unreachable!(),
+        }
+        let t = target(&w, steps);
+        let err = chain(&w, &t, ExecutorClass::Ns, None, &BTreeMap::new()).0.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains(&format!("step {step}")), "{err}");
+        assert!(err.to_string().contains("ghost"), "{err}");
+    }
+}
+
+#[test]
+fn copied_entries_that_clash_with_the_filesystem_below_name_the_step() {
+    // A write step makes /app/a.txt a directory; copying the file src/a.txt onto it fails.
+    let w = world();
+    let [copy, _] = <[Step; 2]>::try_from(copy_and_write("1000:1000")).unwrap();
+    let dir = Step::Write {
+        name: "mkdir".into(),
+        dirs: vec!["/app/a.txt".into()],
+        files: vec![],
+        owner: "0:0".into(),
+    };
+    let t = target(&w, vec![dir, copy]);
+    let err = chain(&w, &t, ExecutorClass::Ns, None, &BTreeMap::new()).0.unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert!(
+        err.to_string()
+            .contains("step copy: cannot replace to directory /app/a.txt with file"),
+        "{err}"
+    );
+}
+
+#[test]
+fn layers_that_look_below_wait_for_the_steps_before_them() {
+    // Write steps and docker-layout inputs see the filesystem below them, which the steps
+    // before them change: whatever their owner, they are built when reached, and the chain
+    // continues in a new VM. A tree-layout inputs step with a numeric owner is built ahead.
+    let w = world();
+    let fake = || {
+        FakeBackend::new(
+            31,
+            vec![Script::files(&[("app/a", "1")]), Script::files(&[("app/b", "2")])],
+        )
+    };
+    let [copy, write] = <[Step; 2]>::try_from(copy_and_write("1000:1000")).unwrap();
+    for (i, step) in [copy, write, copy_and_write("app").remove(1)].into_iter().enumerate() {
+        let f = fake();
+        let t = target(&w, vec![run(&format!("a{i}")), step, run(&format!("b{i}"))]);
+        vm(&w, &t, &f).unwrap();
+        let f = f.state();
+        assert_eq!(f.specs.len(), 2, "step {i}");
+        assert_eq!(f.specs[0].layers.len(), 1, "nothing built ahead");
+        assert_eq!((f.specs[1].root, f.specs[1].layers.len()), (3, 3));
+    }
 }
 
 fn net(name: &str, on: bool) -> Step {

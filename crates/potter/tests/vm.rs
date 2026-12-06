@@ -70,6 +70,7 @@ fn run(name: &str, script: &str) -> potter_plan::Step {
         network: false,
         cache_mounts: vec![],
         secrets: vec![],
+        binds: vec![],
         timeout_secs: None,
     }
 }

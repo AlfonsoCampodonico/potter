@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 use kiln_oci::media::{self, Compression};
-use kiln_oci::{ContainerConfig, Descriptor, ImageConfig, ImageManifest, OciError, Platform, ResolvedImage};
+use kiln_oci::{
+    ContainerConfig, Descriptor, ImageConfig, ImageManifest, OciError, Platform, ResolvedImage, RootFs, canonical_json,
+};
 use kiln_registry::{Client, DockerConfig, Reference, RegistryError};
 use kiln_store::{Digest, Store};
 
@@ -93,8 +95,49 @@ pub fn env_of(config: &kiln_oci::ImageConfig) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The reserved reference of the empty base (`FROM scratch`).
+pub const SCRATCH: &str = "scratch";
+
+/// The empty base for `platform`: no layers and a config with nothing in it, stored so that it
+/// can be read back like any image. No registry is asked.
+fn scratch(store: &Store, platform: &Platform) -> Result<BaseImage, BuildError> {
+    let infra = |e: &dyn std::fmt::Display| BuildError::Infra(format!("the scratch base: {e}"));
+    let config = ImageConfig {
+        architecture: platform.architecture.clone(),
+        os: platform.os.clone(),
+        variant: platform.variant.clone(),
+        config: None,
+        rootfs: RootFs {
+            fs_type: "layers".into(),
+            diff_ids: Vec::new(),
+        },
+    };
+    let config_bytes = canonical_json(&config);
+    let config_digest = store.put_bytes(&config_bytes).map_err(|e| infra(&e))?;
+    let manifest = ImageManifest {
+        schema_version: 2,
+        media_type: Some(media::OCI_MANIFEST.into()),
+        artifact_type: None,
+        config: Descriptor::new(media::OCI_CONFIG, config_digest.clone(), config_bytes.len() as u64),
+        layers: Vec::new(),
+        annotations: None,
+    };
+    let manifest_digest = store.put_bytes(&canonical_json(&manifest)).map_err(|e| infra(&e))?;
+    Ok(BaseImage {
+        resolved: ResolvedImage {
+            platform: platform.clone(),
+            manifest_digest,
+            manifest,
+            config_digest,
+            config,
+            ref_name: None,
+        },
+        repository: SCRATCH.into(),
+    })
+}
+
 /// Resolves `reference` (pinned to `digest` when given) for `platform` and fetches its layers
-/// into `store`. Plan mistakes (a bad reference, a pinned digest the registry does not have,
+/// into `store`; [`SCRATCH`] is the empty base, with no registry asked. Plan mistakes (a bad reference, a pinned digest the registry does not have,
 /// no image for the platform) exit 2; everything else about the registry exits 4.
 pub fn resolve_base(
     store: &Store,
@@ -105,6 +148,12 @@ pub fn resolve_base(
 ) -> Result<BaseImage, BuildError> {
     let plan = |e: &dyn std::fmt::Display| BuildError::Plan(format!("the base {reference}: {e}"));
     let infra = |e: &dyn std::fmt::Display| BuildError::Infra(format!("the base {reference}: {e}"));
+    if reference == SCRATCH {
+        return match digest {
+            None => scratch(store, platform),
+            Some(_) => Err(plan(&"the empty base has no digest")),
+        };
+    }
     let mut r = Reference::parse(reference).map_err(|e| plan(&e))?;
     if let Some(d) = digest {
         Digest::parse(d).map_err(|e| plan(&e))?;
@@ -132,6 +181,46 @@ pub fn resolve_base(
             .map_err(|e| infra(&e))?;
     }
     Ok(BaseImage { resolved, repository })
+}
+
+/// The manifest digest of `reference` for `platform` and its config, with both in `store` and no
+/// layer fetched: what a Dockerfile plan needs of a base. [`SCRATCH`] is the empty base, with no
+/// registry asked. Errors exit as [`resolve_base`]'s do.
+pub fn resolve_config(
+    store: &Store,
+    reference: &str,
+    platform: &Platform,
+    auth: DockerConfig,
+) -> Result<(String, ImageConfig), BuildError> {
+    let plan = |e: &dyn std::fmt::Display| BuildError::Plan(format!("the base {reference}: {e}"));
+    let infra = |e: &dyn std::fmt::Display| BuildError::Infra(format!("the base {reference}: {e}"));
+    if reference == SCRATCH {
+        let base = scratch(store, platform)?;
+        return Ok((base.key_digest(), base.resolved.config));
+    }
+    let r = Reference::parse(reference).map_err(|e| plan(&e))?;
+    let client = Client::new(r.registry(), auth).map_err(|e| infra(&e))?;
+    let images =
+        kiln_oci::resolve_registry(store, &client, &r, std::slice::from_ref(platform)).map_err(|e| match &e {
+            OciError::MissingPlatform { .. } => plan(&e),
+            _ => infra(&e),
+        })?;
+    let resolved = images
+        .into_iter()
+        .next()
+        .ok_or_else(|| plan(&format!("no image for {platform}")))?;
+    Ok((resolved.manifest_digest.to_string(), resolved.config))
+}
+
+/// The config JSON of the image `manifest` (`sha256:...`), as stored: for the Docker fields
+/// kiln-oci's [`ImageConfig`] does not carry (`ExposedPorts`, `Healthcheck`, `Volumes`, `OnBuild`).
+pub fn stored_config(store: &Store, manifest: &str) -> Result<serde_json::Value, BuildError> {
+    let infra = |e: &dyn std::fmt::Display| BuildError::Infra(format!("the image {manifest}: {e}"));
+    let digest = Digest::parse(manifest).map_err(|e| infra(&e))?;
+    let m: ImageManifest =
+        serde_json::from_slice(&store.read_metadata(&digest).map_err(|e| infra(&e))?).map_err(|e| infra(&e))?;
+    let bytes = store.read_metadata(&m.config.digest).map_err(|e| infra(&e))?;
+    serde_json::from_slice(&bytes).map_err(|e| infra(&e))
 }
 
 /// The uncompressed tar stream of `layer`, a blob in `store`.
@@ -202,6 +291,61 @@ mod tests {
         assert_eq!(pinned.key_digest(), base.key_digest());
         let wrong = format!("sha256:{}", "0".repeat(64));
         let err = resolve_base(&store, &r, Some(&wrong), &Platform::host(), DockerConfig::anonymous()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+    }
+
+    #[test]
+    fn a_config_resolves_without_fetching_layers() {
+        let (reg, _dir) = registry_with_image("1", &[("bin/busybox", b"elf")], &["PATH=/bin", "A=1"], "/srv");
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(store_dir.path()).unwrap();
+        let r = format!("{}/lib/busybox:1", reg.host());
+        let (digest, config) = resolve_config(&store, &r, &Platform::host(), DockerConfig::anonymous()).unwrap();
+        assert_eq!(env_of(&config).get("A").map(String::as_str), Some("1"));
+        let raw = stored_config(&store, &digest).unwrap();
+        assert_eq!(raw["config"]["WorkingDir"], "/srv");
+        let m: ImageManifest =
+            serde_json::from_slice(&store.read_metadata(&Digest::parse(&digest).unwrap()).unwrap()).unwrap();
+        assert!(
+            m.layers.iter().all(|l| !store.has_blob(&l.digest)),
+            "no layer is fetched"
+        );
+        // The same digest a build resolves.
+        let base = resolve_base(&store, &r, None, &Platform::host(), DockerConfig::anonymous()).unwrap();
+        assert_eq!(base.key_digest(), digest);
+        let other = Platform::parse("linux/s390x").unwrap();
+        let err = resolve_config(&store, &r, &other, DockerConfig::anonymous()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let err = resolve_config(&store, "UPPER/Case::x", &Platform::host(), DockerConfig::anonymous()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+    }
+
+    #[test]
+    fn a_scratch_config_asks_no_registry() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(store_dir.path()).unwrap();
+        let (digest, config) = resolve_config(&store, SCRATCH, &Platform::host(), DockerConfig::anonymous()).unwrap();
+        assert!(config.config.is_none());
+        assert!(stored_config(&store, &digest).is_ok());
+    }
+
+    #[test]
+    fn scratch_is_empty_and_asks_no_registry() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(store_dir.path()).unwrap();
+        let arm = Platform::parse("linux/arm64").unwrap();
+        let base = resolve_base(&store, SCRATCH, None, &arm, DockerConfig::anonymous()).unwrap();
+        assert!(base.layers().is_empty() && base.diff_ids().is_empty());
+        assert!(base.env().is_empty());
+        assert_eq!((base.workdir(), base.user()), (None, None));
+        assert_eq!(base.resolved.config.architecture, "arm64");
+        // Stored, so it reads back as a local image; the same for every build on the platform.
+        let local = BaseImage::local(&store, &base.resolved.manifest_digest, SCRATCH).unwrap();
+        assert_eq!(local.key_digest(), base.key_digest());
+        let again = resolve_base(&store, SCRATCH, None, &arm, DockerConfig::anonymous()).unwrap();
+        assert_eq!(again.key_digest(), base.key_digest());
+        let pinned = format!("sha256:{}", "0".repeat(64));
+        let err = resolve_base(&store, SCRATCH, Some(&pinned), &arm, DockerConfig::anonymous()).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
     }
 

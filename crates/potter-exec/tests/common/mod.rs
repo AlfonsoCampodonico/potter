@@ -157,6 +157,7 @@ pub fn image_with(
         &potter_exec::base::env_of(&run_base.resolved.config),
         &run_base.labels(),
         &plan_image(),
+        false,
         layers.iter().map(|l| l.diff_id.clone()).collect(),
     );
     let app_digests: Vec<String> = sources(app);

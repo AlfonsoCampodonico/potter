@@ -42,6 +42,15 @@ export VMKIT_SANDBOX=$helper
 export POTTER_TEST_KERNEL=$kernel
 export POTTER_TEST_KILN_INIT=$target/kiln/$musl/release/kiln-init
 export POTTER_REQUIRE_VM_TESTS=1 POTTER_REQUIRE_SANDBOX_TESTS=1
-# Two runs: `--test vm` would select potter-exec's (absent) `vm` test target too, and skip its tests.
-cargo test --locked -p potter --test vm "$@"
-cargo test --locked -p potter-exec "$@"
+# Separate runs: `--test vm` would select potter-exec's (absent) `vm` test target too, and skip its tests.
+# Every suite runs even when an earlier one fails; the script fails if any did.
+failed=()
+cargo test --locked -p potter --test vm "$@" || failed+=("potter --test vm")
+cargo test --locked -p potter-exec "$@" || failed+=("potter-exec")
+# The Dockerfile fixtures on the VM executor: they skip without POTTER_TEST_NETWORK=1 (Docker Hub)
+# unless POTTER_REQUIRE_DOCKERFILE_TESTS=1.
+POTTER_TEST_EXECUTOR=vm cargo test --locked -p potter --test dockerfile "$@" || failed+=("potter --test dockerfile (vm)")
+if [ ${#failed[@]} -gt 0 ]; then
+    printf 'vm-tests: failed: %s\n' "${failed[@]}" >&2
+    exit 1
+fi

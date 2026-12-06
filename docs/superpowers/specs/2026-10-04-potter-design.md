@@ -1,7 +1,7 @@
 # potter — Design Spec
 
 **Date:** 2026-10-04
-**Status:** Approved rev 1.7 (2026-11-02); rev 1.8 (2026-11-22) records the VM executor as built
+**Status:** Approved rev 1.7 (2026-11-02); rev 1.8 (2026-11-22) records the VM executor as built; rev 1.9 (2026-12-06) records the Dockerfile frontend (P5a) as built
 **Scope:** `potter`, a source-to-image builder that turns a repository (zero-config, `potter.toml` or Dockerfile) into a `kiln` microVM image.
 **Related:** the kiln spec (`kiln/docs/superpowers/specs/2026-09-30-kiln-design.md`, rev 2.7 on `docs/m3a-plan-spec-2.6`), and `ROADMAP.md` in the playground root.
 
@@ -39,6 +39,16 @@
   - **Layers (§7):** ordinary OCI layer blobs (deterministic tar, zstd), as every potter chain layer is, which kiln converts to erofs with the image. Each entry carries `env`, applied bottom first (`PATH` entries prepended, others override), because a composite replaces the image config.
   - **Publishing (§7):** each architecture builds on the published index; the two layouts merge into one index one serial up, signed once.
 - **rev 1.8 (2026-11-22):** P4b, the VM executor on kiln's build mode (kiln 72c8257, potter plan `docs/superpowers/plans/2026-11-21-potter-p4b-kiln-backend.md`). §9.3 now follows kiln-proto version 3: `Hello` (version 3), `Stage` 3–6, `Running`, then `StepExited` and `StepSealed` per step, and `Finish` (not `Shutdown`) to end. A VM has a NIC only when a step in its segment needs the network, and egress opens and closes per step. Cache-mount disks are ext4, one per id, persistent per tenant. potter restarts the VM before kiln's 230-lower cap. Sealing clamps mtimes to `source_date_epoch` and keeps kiln's xattr allowlist. Firecracker is the default VMM; Cloud Hypervisor stays available.
+- **rev 1.9 (2026-12-06):** P5a, the Dockerfile frontend, as settled by [2026-12-05-potter-p5a-dockerfile-design.md](2026-12-05-potter-p5a-dockerfile-design.md) and built per `docs/superpowers/plans/2026-12-05-potter-p5a-dockerfile.md`. Where the two differ, this section and §5.1, §6.3, §11, §14 and §15 describe what shipped.
+  - **P5 is split (§15):** P5a is the parser, lowering, the IR and executor changes lowering needs, the CLI and six fixtures checked against committed buildx snapshots. P5b is the live buildx oracle in CI, the BuildKit parser corpus, fuzzing, `ADD <local archive>` and the `kiln build --builder potter` contract.
+  - **IR (§5.1):** `Target.stages`, `Base::Stage`, `CopySource::Stage` and `CopySource::Image`; `Inputs` gains `layout`, `ignore` and `mode`; `Run` gains `binds`; a new `Write` step; `ImageConfig` gains `entrypoint`, `cmd`, `exposed_ports`, `healthcheck` and `volumes`. Every addition is omitted at its default, so existing plans serialise and hash as before. User and owner names accept `name:group` and uppercase letters; secret ids accept `[A-Za-z0-9._-]{1,64}`.
+  - **Bases resolve at plan time (§6.3):** `potter plan -f` and `potter build -f` resolve every image a Dockerfile names to a manifest digest and fetch its config, so planning one needs the registry. Detected and `potter.toml` targets stay offline. Lowering itself is pure (P9): the CLI passes in the Dockerfile text, the `.dockerignore` text, build args and the resolved configs.
+  - **BuildKit parity is the bar (§6.3):** where the design doc's wording and buildx differ, buildx wins. The differences are listed in §6.3 (default `PATH` and workdir on scratch, optional secrets, `RUN` heredocs with an interpreter, `MAINTAINER`, v0.34 variable modifiers, empty wildcards, literal bind sources).
+  - **Refusals (§6.3, P10):** `ADD <url>`, `ADD <git>`, `RUN --mount=type=ssh`, `--mount=type=tmpfs`, `--security=…`, `ONBUILD`, a base image whose config has `OnBuild` triggers, `# syntax=` other than `docker/dockerfile`, `--platform` other than the build platform, and `ADD <local archive>` (needs P5b) are exit 2 and name the Dockerfile line (the base-image case names the `FROM` line).
+  - **CLI (§11):** `--stage` and `--build-arg` without `-f` are exit 2, and so is `--affected` with `-f`.
+  - **Executors (§9):** a symlink anywhere on the path of a cache, secret or bind target (and of `/etc/resolv.conf` for a networked `ns` step) is exit 2, because vmkit resolves mount targets from the host root before it pivots. Steps run with umask 0022 on every target. The `vm` executor refuses `RUN --mount=type=bind` (exit 2), because kiln's build mode has no read-only step disks.
+  - **Image config (§6.3):** `ExposedPorts`, `Healthcheck`, `Volumes` and `ArgsEscaped` are not written yet, because kiln-oci's `ContainerConfig` lacks them. The CLI warns for `EXPOSE`, `HEALTHCHECK` and `VOLUME`.
+  - **Testing (§14):** six Dockerfile fixtures with `linux/amd64` and `linux/arm64` snapshots, a mode tolerance for context files, and CI jobs with `POTTER_REQUIRE_DOCKERFILE_TESTS=1`.
 - **rev 1.5 (2026-10-06):** P1b refinements (implementation level).
   - **Catalog lines refreshed to current releases (§7):**
     - python 3.12/3.13/3.14 (default 3.13);
@@ -253,29 +263,41 @@ The default tenant for local CLI use is `local`.
 
 ```
 Plan       { schema: "potter.plan/v1", targets: [Target] }
-Target     { name, root: path, platform, provider, build: Chain, image: Image }
+Target     { name, root: path, platform, provider, build: Chain, image: Image,
+             stages?: {name: Chain} }                  # Dockerfile stages (§6.3)
 Chain      { base: Base, steps: [Step] }
 Base       = Catalog { layers: [CatalogRef] }        # resolved to digests before execution
            | Oci { reference, digest }               # pinned; tags resolve once at plan time
-           | Stage { name }                          # Dockerfile stage reference (§6.3)
-Step       = Inputs   { name, include: [glob], exclude: [glob], dest: path, owner: uid:gid }  # host-built, no executor
+           | Stage { name }                          # a name in Target.stages (§6.3)
+Step       = Inputs   { name, include: [glob], exclude: [glob], dest: path, owner,
+                        layout?: tree | docker, ignore?: potter | docker, mode? }              # host-built, no executor
            | Run      { name, cmd: [string] | shell: string, env: {k: v}, workdir, user, network: bool,
-                        cache_mounts: [CacheMount], secrets: [SecretRef], timeout }
-           | CopyFrom { name, stage | target, paths: [path], dest, owner, mode? }             # host-built
+                        cache_mounts: [CacheMount], secrets: [SecretRef], binds?: [Bind], timeout }
+           | CopyFrom { name, stage | target | image, paths: [glob], dest, owner, mode? }      # host-built
+           | Write    { name, dirs: [path], files: [GeneratedFile], owner }                    # host-built, inline files
            | Apt      { name, packages: [string], snapshot: date }                            # lowers to a Run with a pinned mirror
            | Meta     { env?, workdir?, user?, labels? }                                       # config only, no layer
 Image      { base: Base, runtime_steps: [Apt], export: [Export], files: [GeneratedFile], config: ImageConfig,
              processes: {name: Process}, services: {process name: [Service]} }   # services → kiln Config.services (§4)
 GeneratedFile { path, content, mode }               # host-built layer, e.g. the nginx/php-fpm configs (§6.1.1)
-ImageConfig   { env, workdir, user, labels, port?, stop_signal? }
+ImageConfig   { env, workdir, user, labels, port?, stop_signal?,
+               entrypoint?, cmd?, exposed_ports?, healthcheck?, volumes? }
 Export     { path, dest, exclude: [glob] }           # read from the final state of the target's build chain
 CacheMount { id, target: path, sharing: exclusive }
 SecretRef  { id, target: path }                      # mounted file, never in a layer
+Bind       { from: context | stage | image, source, target, exclude? }   # read-only, that step only
 ```
+
+Fields marked `?` are the P5a additions. Each is omitted at its default, so every existing plan serialises and hashes as before, and `potter.plan/v1` stays the schema id. The field-by-field reference is in `docs/plan-format.md`.
 
 - A target's `build` chain produces its build filesystem.
 - The target's `image` is assembled separately: the run base, then the exported paths, then the init layer. Build-only tooling (compilers, node for asset builds, dev dependencies) never ships unless it is exported explicitly.
 - `runtime_steps` holds runtime system packages (`[apt] runtime`). They run as their own short chain on top of the run base, so the libraries an app needs at runtime ship without its build toolchain. They're cached like any other step.
+- **Stages (P5a).** `Target.stages` holds the Dockerfile stages the chosen one needs, each a chain. `Base::Stage` and the stage sources of `CopyFrom` and `Bind` refer to them within the same target. Unnamed stages are named by index (`"0"`, `"1"`, …), named ones by their lowercased name. Validation requires every reference to resolve, no cycles, and no name that collides with an index name.
+- **`Inputs` modes.** `layout: tree` (default) keeps each file's path relative to the target root. `layout: docker` places sources as `COPY` does: a file goes to `dest` (inside it when `dest` ends in `/` or there are several sources), a directory's contents go to `dest`, a wildcard's matches are placed one by one, a wildcard that matches nothing copies nothing, and a symlink whose target leaves the root is copied as a link, never followed. `ignore: docker` drops the default excludes and `.potterignore`; `exclude` then carries the `.dockerignore` patterns followed by the instruction's `--exclude`, so a printed plan builds on its own and the patterns feed the plan hash. `mode` is `--chmod`. Owners may be names, resolved against the stage's `/etc/passwd` and `/etc/group` at build time.
+- **`Run.binds`** are read-only mounts visible to that step only, from the context, a stage or an image. `workdir` and `user` stay required: lowering fills them from the stage state it tracks.
+- **`Write`** is a host-built layer of directories and inline files, for `COPY <<EOF` and for the directory a `WORKDIR` creates.
+- **Image config for Dockerfiles.** Lowering fills the whole `ImageConfig` from the chosen stage's final state (base config, then the stage's instructions) and leaves `processes` empty. When `entrypoint` or `cmd` is set, they become the OCI `Entrypoint` and `Cmd` instead of a process. Config labels go to the config as well as to the manifest annotations. A Dockerfile image (provider `dockerfile`) omits an empty `User` and empty `Labels`, as buildx does; detected and `potter.toml` images are unchanged. kiln-oci's `ContainerConfig` has no `ExposedPorts`, `Healthcheck`, `Volumes` or `ArgsEscaped`, so those are accepted in the IR and not yet written.
 - `processes` is written into the kiln image config. The process named `web`, or the only process, becomes the entrypoint. The others are recorded as `dev.potter.process.<name>` annotations, for platforms that run the same image as web, worker or scheduler.
 
 ### 5.2 Canonical form and hashing
@@ -402,24 +424,42 @@ runtime = ["libvips42"]
 
 ### 6.3 Dockerfile frontend
 
+`potter build -f Dockerfile .` builds a Dockerfile into a kiln image on either executor (with the `vm` exception below). The bar is the filesystem and image config `docker buildx` produces; where potter can't do it the way Docker does, it refuses and names the line. A Dockerfile builds only through `-f`: detection keeps ignoring Dockerfiles, so existing repos build as before.
+
+- **Crate:** `potter-dockerfile` depends only on `potter-plan` (plus `serde_json` for JSON-form arguments). It reads no files and makes no requests (P9). The CLI passes in the Dockerfile text, the `.dockerignore` text, build args, the stage and the resolved base configs.
 - **Parser:** our own. It covers:
-  - the `# syntax=` directive (only the default syntax is accepted);
-  - the escape directive, line continuations and heredocs (`<<EOF`, `<<-EOF`);
+  - the `# syntax=` directive (only `docker/dockerfile`, with any `:1`, `:1.x` tag or none, is accepted);
+  - the escape directive, line continuations and heredocs (`<<EOF`, `<<-EOF`, quoted delimiters);
   - JSON and shell forms;
-  - ARG/ENV expansion with `${var:-x}` and `${var:+x}` semantics, global ARGs before the first FROM, and `--platform`;
+  - ARG/ENV expansion with BuildKit v0.34's modifiers (`:-`, `-`, `:+`, `+`, `?`, `:?`, `#`, `##`, `%`, `%%`, `/`), global ARGs before the first FROM, predefined platform and proxy ARGs, and `--platform`;
   - `.dockerignore`.
+- **Bases resolve at plan time.** `potter plan -f` and `potter build -f` resolve every `FROM <image>`, `COPY --from=<image>` and `RUN --mount=type=bind,from=<image>` to a manifest digest and fetch the image config (cached under `$POTTER_HOME`). The plan carries the digests, so its hash pins the exact bases. Planning a Dockerfile needs the registry, as `docker build` does; detected and `potter.toml` targets keep resolving at build time and planning offline.
 - **Lowering:**
-  - Each stage becomes a chain in the target. A stage's FROM becomes `Base::Oci` (resolved to a digest at plan time) or `Base::Stage`.
-  - `COPY <ctx>` becomes `Inputs`, with `--chown`/`--chmod`/`--link` honoured and `--exclude` supported.
-  - `COPY --from` becomes `CopyFrom`.
-  - `RUN` becomes `Run`. `--mount=type=cache` maps to cache mounts, `--mount=type=secret` to secrets, and `--mount=type=bind` (context or stage, read-only) to a step-scoped read-only input. `--network=none` maps to `network: false`.
-  - ENV, WORKDIR, USER, LABEL, SHELL, EXPOSE, VOLUME, ENTRYPOINT, CMD, STOPSIGNAL and HEALTHCHECK become `Meta` or image config.
-  - The final stage, or `--stage`, becomes the `image`, with export = the whole stage filesystem and run base = the stage's base. Dockerfiles ship what their final stage contains.
-- **Cache semantics:** Dockerfile semantics. A `RUN` sees all prior state of its stage, so its key chains through every earlier step, as in BuildKit. Input precision comes only from how the Dockerfile orders its COPYs.
-- **Refused (P10):**
-  - `ADD <url>`, `ADD <git>`, `RUN --mount=type=ssh` and `ONBUILD` triggers in a base image's config. Each gets an error naming the line.
-  - `ADD <local archive>` is supported and extracted on the host through the same bounded tar ingest.
-- **Relationship to kiln:** potter is the only Dockerfile implementation. kiln spec rev 2.7's native RUN-free backend is cancelled, and `kiln build --builder potter` (the first choice for `auto`) delegates whole Dockerfiles to potter (§4).
+  - Because the base config is known, lowering tracks the whole stage state: every `Run` gets its explicit `workdir`, `user` and full `env` (base env, then ENV, then the step's ARGs), and a relative `WORKDIR` or `COPY` destination resolves against the real working directory.
+  - Each stage becomes a chain in `Target.stages`. A stage's FROM becomes `Base::Oci` (digest from plan time), `Base::Stage`, or the reserved `scratch` base (no layers, empty config). Only the stages the chosen one reaches (through `FROM`, `COPY --from` and bind mounts) are built, as in BuildKit.
+  - `COPY <ctx>` becomes `Inputs` with `layout: docker` and `ignore: docker`, `--chown`, `--chmod` and `--exclude` honoured; `--link` is accepted and has no effect. A `COPY` without `--chown` is owned `0:0`, as in Docker. `ADD` of a local non-archive path is a `COPY`. `COPY <<EOF` becomes `Write`.
+  - `COPY --from=<stage|image>` becomes `CopyFrom`.
+  - `RUN` becomes `Run`; shell form uses the stage's `SHELL`. A `RUN` heredoc is the script, passed to the interpreter when one is named. `--network=none` maps to `network: false`.
+  - `--mount=type=cache` maps to a cache mount (`id` defaults to the target path; `sharing=shared|private|locked` all run as `exclusive`). `type=secret` maps to a secret, optional unless `required=true`. `type=bind` (context, stage or image, read-only) maps to a `Run` bind.
+  - ENV, WORKDIR (which also creates the directory, as a `Write`), USER, LABEL, SHELL, EXPOSE, VOLUME, ENTRYPOINT, CMD, STOPSIGNAL and HEALTHCHECK become `Meta` or image config. `MAINTAINER` is ignored with a warning.
+  - The final stage, or `--stage`, is the target's `build` chain and its whole filesystem is the image (no `export`, `image.base == build.base`), with a Docker-compatible config: the base's config, then the stage's instructions. The target is named by `--target`, else `app`; its provider is `dockerfile`.
+- **BuildKit parity over the design text.** These follow buildx, not the first design doc:
+  - a stage on `scratch` or an image with no `PATH` or workdir gets BuildKit's default `PATH` and `/`;
+  - an optional secret that no `--secret` supplies is dropped from the plan at plan time, so `potter plan -f`, which takes no `--secret`, always drops them and its plan hash can differ from `potter build -f --secret`; only `required=true` without a supply is exit 2;
+  - a wildcard `COPY` or `COPY --from` source that matches nothing copies nothing, while a literal missing source is exit 2;
+  - a context bind `source` is literal, not a pattern;
+  - a `COPY` into an existing directory places inside it, existing parent directories keep their own metadata, missing ones take the `--chown` owner (and the `--chmod` mode), and a destination below a symlinked directory writes through the link.
+- **`.dockerignore`:** `<Dockerfile>.dockerignore` beside the Dockerfile wins over `<context>/.dockerignore`. Both must be regular files. A symlink must stay inside the context (or the Dockerfile's own directory), and a Dockerfile inside the context, decided lexically, must resolve inside it. A `-f` outside the context is allowed, as in Docker.
+- **Cache semantics:** Dockerfile semantics. A `RUN` sees all prior state of its stage, so its key chains through every earlier step, as in BuildKit. Input precision comes only from how the Dockerfile orders its COPYs. Steps run with umask 0022 on every target.
+- **Refused (P8, P10), exit 2 as `Dockerfile:<line>: <message>`:**
+  - `ADD <url>`, `ADD <git>`, `RUN --mount=type=ssh`, `RUN --mount=type=tmpfs`, `RUN --security=…`, `ONBUILD`, `# syntax=` other than `docker/dockerfile`, and `--platform` different from the build platform;
+  - `ADD <local archive>`, with a message naming P5b, which will extract it with the same bounded tar ingest;
+  - a base image whose config has `OnBuild` triggers, naming its `FROM` line;
+  - a cache, secret or bind target (and `/etc/resolv.conf` for a networked `ns` step) whose path passes through a symlink in the filesystem below, naming the step. This is potter-side until vmkit resolves mount targets inside the root (HANDOFF);
+  - on the `vm` executor, `RUN --mount=type=bind`, because kiln's build mode has no read-only step disks.
+- **Errors:** a plan-rule failure in a lowered Dockerfile surfaces as exit 2 prefixed `Dockerfile: ` and has no line number yet.
+- **Image config gaps:** ENTRYPOINT, CMD and LABEL are written. `ExposedPorts`, `Healthcheck`, `Volumes` and `ArgsEscaped` aren't (kiln-oci's `ContainerConfig` lacks them), and the CLI warns for EXPOSE, HEALTHCHECK and VOLUME. A `potter.toml` `copy_from` (`CopySource::Target`) keeps its old placement, without preserving parent-directory metadata.
+- **Relationship to kiln:** potter is the only Dockerfile implementation. kiln spec rev 2.7's native RUN-free backend is cancelled, and `kiln build --builder potter` (the first choice for `auto`) delegates whole Dockerfiles to potter (§4). P5b hands kiln's session the CLI contract.
 
 ---
 
@@ -541,7 +581,7 @@ trait Executor {
   - include/exclude globs, plus the default excludes (`.git`, `node_modules`, `vendor`, `target`, `.venv`, `__pycache__`, `.potter`), plus `.potterignore` (or `.dockerignore` for Dockerfiles);
   - files are opened with `openat2(RESOLVE_BENEATH)`.
 - **Symlinks** are kept as symlinks. A symlink is refused if its target resolves outside the root. It is never followed when reading.
-- **Normalisation:** mtime is fixed (`SOURCE_DATE_EPOCH`, default 0), ownership comes from `owner`, permission bits become 0644/0755 by the exec bit (unless `--chmod` sets them), and xattrs are dropped.
+- **Normalisation:** mtime is fixed (`SOURCE_DATE_EPOCH`, default 0), ownership comes from `owner`, permission bits become 0644/0755 by the exec bit (unless `--chmod` sets them), and xattrs are dropped. The `docker` layout (a Dockerfile `COPY`/`ADD`) keeps the context's raw permission bits instead, as buildx does, so its layer digests depend on the checkout's modes (and so on the umask it was made under).
 - **Output:** a deterministic tar written straight through kiln-erofs, giving a byte-reproducible layer.
 - **Visibility:** each step sees the base, the layers of earlier steps (including their inputs layers) and its own inputs layer. Source files that no step in its ancestry declared are absent from its filesystem. That is the enforcement.
 - Inputs layers in `Run` steps that a VM executes in the middle of a chain are attached the same way as hit-prefix layers. NsExecutor stacks them as unpacked lower dirs.
@@ -624,7 +664,7 @@ Image assembly runs entirely on the host:
 3. **Image:** the run base (catalog composite or OCI layers), then the export layer, then the kiln init layer. The kiln config is built from `ImageConfig` and `processes`, and committed to `$KILN_HOME` through kiln-image's commit path.
 4. **Output:**
    - `--output kiln` (the default; tagged `potter/<target>:<git-short-sha>` and `:latest`)
-   - `--output oci-layout=<dir>`
+   - `--output oci-layout=<dir>` (not built yet)
    - `--output registry=<ref>` (push through kiln)
 
 ---
@@ -661,6 +701,7 @@ potter verify  <image-ref> [--key …]             # signature + provenance + SB
 potter bench   [PATH]
 ```
 
+- **Dockerfile builds:** `-f <Dockerfile>` makes that file the only target, and `PATH` is the build context; `potter.toml` and detection aren't consulted. `--stage` picks the stage to build (default the last), and `--build-arg K=V` (or `K`, taken from the environment) sets a build arg; a name no `ARG` declares is a warning. `potter plan -f`, `--stage` and `--build-arg` work the same way. `--stage` or `--build-arg` without `-f` is exit 2, and so is `--affected` with `-f` (the Dockerfile's inputs are not tracked yet). `--secret` supplies `RUN --mount=type=secret`.
 - **Progress:** a TTY view per target and step. `--progress json` emits newline-delimited events (step start, log, cache hit, sealed, pushed, failed, hostile), which a daemon or a CI integration can consume.
 - **Exit codes:** 0 on success; 1 when a build step failed; 2 for a usage, plan or detection error; 3 for a sandbox or protocol violation (the hostile-guest class); 4 for an infrastructure error (registry, KVM, missing subuid).
 - **Strings:** every string from the repo, the guest or a registry that potter prints in diagnostics is sanitised, as in kiln T8. Step logs pass through unmodified, as `docker build` does.
@@ -717,7 +758,7 @@ Fixtures are vendored into `fixtures/`, kept small, and seeded from the existing
 | Rust | axum (`axum-hello-world`), a Cargo workspace with two bins |
 | Monorepo | `nextjs-go-monorepo` |
 | Ambiguous | a repo with competing root providers. Detection must refuse |
-| Dockerfile | a multi-stage Go build, a Laravel Dockerfile with `--mount=type=cache`, a heredoc-heavy file, one with secrets, and the Dockerfiles already present in the fixtures above |
+| Dockerfile | `fixtures/dockerfile/`: `go-multistage` (a multi-stage Go build on scratch), `laravel-cache` (composer in its own stage with `--mount=type=cache`), `heredocs`, `secrets`, `node-bind` (`RUN --mount=type=bind`), `scratch-static` (config-only instructions and `--chmod`). Bases are pinned by digest. The detector fixtures hold no Dockerfiles, so the last two replace the "Dockerfiles already present" this table once listed |
 
 ### 14.2 Unit and property tests
 
@@ -727,13 +768,19 @@ Fixtures are vendored into `fixtures/`, kept small, and seeded from the existing
   - Mutating any file outside a step's declared inputs never changes its key.
   - Mutating a declared input always does.
   - Reordering keys or whitespace in `potter.toml` never does.
-- **Dockerfile parser:** the upstream BuildKit dockerfile-parser test corpus (Apache-2.0), plus `cargo-fuzz` on the lexer and parser.
+- **Dockerfile parser:** P5a has unit tests for each lowering rule and each refusal. The upstream BuildKit dockerfile-parser test corpus (Apache-2.0) and `cargo-fuzz` on the lexer and parser are P5b.
 - **Inputs layers:** byte-identical output across runs and hosts, symlink-escape refusal, `.potterignore` semantics.
 
 ### 14.3 Integration and E2E (KVM CI, both arches)
 
 - **Per fixture:** `potter build` with both executors, then `kiln run` on both VMMs and the fixture's check.
-- **Dockerfile oracle:** for each Dockerfile fixture, build with `docker buildx --output type=oci` and with potter, then compare the exported filesystems with kiln's compare tooling. Tolerated differences: mtimes, plus the ownership normalisation documented in §9.2 for COPY layers only.
+- **Dockerfile snapshots (P5a):** `scripts/dockerfile-snapshot.sh <fixture>` builds a fixture with `docker buildx --output type=oci` for `linux/amd64` and `linux/arm64` and writes `expected.<os>-<arch>.fs` (one sorted line per path: type, mode, uid:gid, size, SHA-256, link target) and `expected.<os>-<arch>.config.json` (the normalised config). Both are committed. `crates/potter/tests/dockerfile.rs` builds each fixture with `potter build -f` (`ns`, and `vm` in the KVM job) and compares line for line. Tolerated differences:
+  - mtimes;
+  - the permission bits of an entry a `COPY` placed from the context without `--chmod`: only the exec bits are compared, because a checkout's modes follow the umask and git tracks only the exec bit;
+  - in the config, `created`, `history`, `rootfs`, `Env` order (compared as a set), and the fields kiln-oci can't write yet (`ExposedPorts`, `Healthcheck`, `Volumes`, `ArgsEscaped`).
+
+  Ownership is compared exactly, so `--chown`, name owners and the `0:0` default are checked. `node-bind` is refused on `vm` (exit 2) and the test expects that. CI sets `POTTER_REQUIRE_DOCKERFILE_TESTS=1`, so a missing prerequisite fails instead of skipping.
+- **Dockerfile oracle (P5b):** a live `docker buildx` job in CI that builds each fixture with both builders and compares, replacing the committed snapshots as the source of truth.
 - **Cache behaviour:** the scenarios in success criterion 3, asserted on executed-step counts from `--progress json`.
 - **Remote cache:** a build on builder A, then a fresh `$POTTER_HOME` on builder B, sharing a registry (`zot` in CI), gives all hits.
 
@@ -778,7 +825,8 @@ Each milestone gets its own implementation plan.
 | P2 | First images | `potter-exec` with `NsExecutor`, inputs layers, `Base::Oci` bases (no catalog yet), host-side export, cache mounts, local cache, `potter build` → kiln image | Linux, no KVM | P1a, kiln M1b (convert/store), kiln `services` PR, vmkit generalised `sandbox`/`net` |
 | P3 | Catalog | Catalog format, signing, resolver, composite bases, `Apt` steps and `runtime_steps`, catalog recipes and CI for every runtime in §7, patch cadence and `catalog affected`, rebase (§16); detectors switch to catalog bases | Linux + KVM CI | P2 |
 | P4 | VM executor | kiln PRs (proto build mode, kiln-init build mode), `VmExecutor`, output-disk ingest, device budgeting, trust ordering | Linux + KVM | P2, kiln M3 run |
-| P5 | Dockerfile frontend | `potter-dockerfile`, lowering, the buildx oracle, `kiln build --builder potter` | Linux | P2 (P4 for VM runs) |
+| P5a | Dockerfile frontend | `potter-dockerfile` (parser, lowering), the IR and executor changes it needs (stages, `docker`-layout inputs, binds, `Write`, image config), `potter plan\|build -f`, six fixtures against committed buildx snapshots | Linux (parser and lowering also macOS) | P2 (P4 for VM runs) |
+| P5b | Dockerfile proof | A live buildx oracle in CI, the BuildKit parser corpus, `cargo-fuzz`, `ADD <local archive>`, and the CLI contract for `kiln build --builder potter` | Linux | P5a |
 | P6 | Remote cache, graph and supply chain | Remote cache, tenant keys, monorepo discovery, dedup, `--affected`, `--progress json`, SBOM/provenance/signing and `potter verify` (§17), build Jobs (§18) | Linux | P2 |
 | P7 | Daemon | gRPC API, build queue, warm VM pool, concurrency and tenant quotas, wrapping the library | Linux + KVM | P4, P6 |
 

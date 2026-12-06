@@ -28,6 +28,9 @@ impl Plan {
     }
 }
 
+/// The `provider` of a target lowered from a Dockerfile.
+pub const DOCKERFILE_PROVIDER: &str = "dockerfile";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
@@ -38,6 +41,10 @@ pub struct Target {
     pub platform: Option<String>,
     /// The provider that produced this target, or "none" for an explicit plan.
     pub provider: String,
+    /// Named chains that `Base::Stage`, `CopySource::Stage` and `BindSource::Stage` refer to,
+    /// within this target (a Dockerfile's stages: `"0"`, `"1"`, … or their lowercased names).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stages: BTreeMap<String, Chain>,
     pub build: Chain,
     pub image: Image,
 }
@@ -96,6 +103,42 @@ fn yes() -> bool {
     true
 }
 
+/// How an `inputs` step places its sources under `dest`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InputsLayout {
+    /// Every matched file keeps its path relative to the target root.
+    #[default]
+    Tree,
+    /// As `COPY` places them: a file goes to `dest` (or inside it when `dest` ends in `/` or
+    /// there are several sources), a directory's contents go to `dest`, and each match of a
+    /// wildcard is placed as its own source.
+    Docker,
+}
+
+impl InputsLayout {
+    fn is_tree(&self) -> bool {
+        *self == InputsLayout::Tree
+    }
+}
+
+/// Which ignore rules an `inputs` step (and a context bind) applies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IgnoreRules {
+    /// potter's default excludes plus `.potterignore`, then `exclude`.
+    #[default]
+    Potter,
+    /// Only `exclude`, matched with `.dockerignore` rules (`!` re-includes).
+    Docker,
+}
+
+impl IgnoreRules {
+    fn is_potter(&self) -> bool {
+        *self == IgnoreRules::Potter
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
@@ -107,6 +150,13 @@ pub enum Step {
         exclude: Vec<String>,
         dest: String,
         owner: String,
+        #[serde(default, skip_serializing_if = "InputsLayout::is_tree")]
+        layout: InputsLayout,
+        #[serde(default, skip_serializing_if = "IgnoreRules::is_potter")]
+        ignore: IgnoreRules,
+        /// Applied to every copied entry (`COPY --chmod`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
     },
     Run {
         name: String,
@@ -121,6 +171,9 @@ pub enum Step {
         cache_mounts: Vec<CacheMount>,
         #[serde(default)]
         secrets: Vec<SecretRef>,
+        /// Read-only mounts visible to this step only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        binds: Vec<Bind>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
     },
@@ -149,6 +202,15 @@ pub enum Step {
         #[serde(default)]
         labels: BTreeMap<String, String>,
     },
+    /// A host-built layer of directories and inline files (`COPY <<EOF`, `WORKDIR`).
+    Write {
+        name: String,
+        #[serde(default)]
+        dirs: Vec<String>,
+        #[serde(default)]
+        files: Vec<GeneratedFile>,
+        owner: String,
+    },
 }
 
 impl Step {
@@ -158,7 +220,8 @@ impl Step {
             | Step::Run { name, .. }
             | Step::CopyFrom { name, .. }
             | Step::Apt { name, .. }
-            | Step::Meta { name, .. } => name,
+            | Step::Meta { name, .. }
+            | Step::Write { name, .. } => name,
         }
     }
 
@@ -169,6 +232,7 @@ impl Step {
             Step::CopyFrom { .. } => "copy_from",
             Step::Apt { .. } => "apt",
             Step::Meta { .. } => "meta",
+            Step::Write { .. } => "write",
         }
     }
 }
@@ -200,10 +264,41 @@ impl fmt::Display for Command {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CopySource {
     Stage(String),
     Target(String),
+    /// `COPY --from=<image>`, resolved like `Base::Oci`.
+    Image {
+        reference: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
+    },
+}
+
+/// A read-only mount for one `run` step (`RUN --mount=type=bind`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Bind {
+    pub from: BindSource,
+    /// Relative to the target root for `context`; absolute in the source filesystem otherwise.
+    pub source: String,
+    pub target: String,
+    /// For `context`, the `.dockerignore` patterns left out of the mount (its matching rules).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BindSource {
+    Context,
+    Stage(String),
+    Image {
+        reference: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -273,6 +368,10 @@ pub struct GeneratedFile {
     pub path: String,
     pub content: String,
     pub mode: u32,
+    /// In a write step, the name the file takes inside `path` when `path` is a directory below
+    /// (`COPY <<EOF /etc` puts `/etc/EOF`, as `COPY` puts a file into a directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_in_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -288,6 +387,36 @@ pub struct ImageConfig {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_signal: Option<String>,
+    /// When set (with `cmd`), the OCI config's `Entrypoint` comes from here, not from a process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<Vec<String>>,
+    /// Each `"<port>/<tcp|udp|sctp>"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_ports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<Healthcheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
+}
+
+/// The OCI/Docker `Healthcheck` config; durations in nanoseconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Healthcheck {
+    /// `["NONE"]`, `["CMD", arg…]` or `["CMD-SHELL", command]`.
+    pub test: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_period_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_interval_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
 }
 
 impl ImageConfig {
@@ -299,6 +428,11 @@ impl ImageConfig {
             labels: BTreeMap::new(),
             port: None,
             stop_signal: None,
+            entrypoint: None,
+            cmd: None,
+            exposed_ports: Vec::new(),
+            healthcheck: None,
+            volumes: Vec::new(),
         }
     }
 }

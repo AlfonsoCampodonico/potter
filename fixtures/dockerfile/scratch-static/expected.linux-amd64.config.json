@@ -1,0 +1,31 @@
+{
+  "architecture": "amd64",
+  "config": {
+    "Entrypoint": [
+      "/bin/hello"
+    ],
+    "Env": [
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    ],
+    "Healthcheck": {
+      "Interval": 30000000000,
+      "Retries": 2,
+      "Test": [
+        "CMD",
+        "/bin/hello",
+        "--health"
+      ],
+      "Timeout": 3000000000
+    },
+    "Labels": {
+      "dev.potter.fixture": "dockerfile",
+      "org.opencontainers.image.title": "scratch-static"
+    },
+    "StopSignal": "SIGTERM",
+    "Volumes": {
+      "/data": {}
+    },
+    "WorkingDir": "/"
+  },
+  "os": "linux"
+}

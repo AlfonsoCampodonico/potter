@@ -15,28 +15,57 @@ checked in CI.
 
 ## Shape
 
-- `targets[]`: `name`, `root` (relative to the repo), `provider`, `build` (a chain), and `image`.
+- `targets[]`: `name`, `root` (relative to the repo), `provider`, `stages?` (named chains),
+  `build` (a chain), and `image`.
 - `build.base`, one of:
   - `{kind: "catalog", layers: [{name, version?}]}`: layers of the signed catalog by name and line,
     resolved to digests at build time ([catalog.md](catalog.md)). A base that names a PHP-only layer
     is lowered through the stopgap instead;
   - `{kind: "oci", reference, digest?}`;
-  - `{kind: "stage", name}`.
+  - `{kind: "stage", name}`: the final state of `stages.<name>` of the same target.
 - `build.steps[]`, internally tagged by `kind`:
-  - `inputs` `{name, include[], exclude[], dest, owner}`: a host-built layer of exactly the
-    globbed source files. A step only ever sees the inputs declared by itself and its ancestors.
-  - `run` `{name, command: {argv: […]} | {shell: "…"}, env, workdir, user, network, cache_mounts[], secrets[], timeout_secs?}`.
-  - `copy_from`, `apt` `{name, packages[], snapshot}` and `meta`.
+  - `inputs` `{name, include[], exclude[], dest, owner, layout?, ignore?, mode?}`: a host-built
+    layer of exactly the globbed source files. A step only ever sees the inputs declared by
+    itself and its ancestors.
+  - `run` `{name, command: {argv: […]} | {shell: "…"}, env, workdir, user, network, cache_mounts[], secrets[], binds[]?, timeout_secs?}`.
+  - `copy_from` `{name, from: {stage: name} | {target: name} | {image: {reference, digest?}}, paths[], dest, owner, mode?}`.
+  - `apt` `{name, packages[], snapshot}` and `meta`.
+  - `write` `{name, dirs[], files[{path, content, mode, name_in_dir?}], owner}`.
 - `image`:
   - `base`;
   - `runtime_steps[]` (apt only);
   - `export[]` `{path, dest, exclude[]}`, read from the build chain's final state;
   - `files[]` `{path, content, mode}`;
-  - `config` `{env, workdir, user, labels, port?, stop_signal?}`;
+  - `config` `{env, workdir, user, labels, port?, stop_signal?, entrypoint?, cmd?, exposed_ports?, healthcheck?, volumes?}`;
   - `processes` `{name: {command[], workdir?, env}}`;
   - `services` `{process: [{name, command[], ready: {unix: path} | {tcp: port} | "none", stop_signal}]}`;
   - `max_layers?`: the layer budget, 3-128. When it's absent the budget is 10, and the key is left
     out of the canonical form, so the hash doesn't change. See [layer-budget.md](layer-budget.md).
+
+- An owner (`inputs`, `copy_from` and `write`) is `uid:gid`, `uid`, `name`, `name:group`,
+  `uid:group` or `name:gid`. Names follow the rules of a `run` step's `user`
+  (`[a-z_][a-z0-9_-]{0,31}`) and resolve against the chain's `/etc/passwd` and `/etc/group` at
+  build time; ids go up to 2^31-1.
+
+## Dockerfile additions
+
+Each of these is additive: at its default it is left out of the plan, so plans that don't use it
+serialise and hash as before.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `targets[].stages` `{name: chain}` | empty | Chains that `{kind: "stage", name}` bases, `copy_from` `{stage: name}` and `run` binds `{stage: name}` refer to, within the same target. Names match the step-name rule; unnamed Dockerfile stages are named by index (`"0"`, `"1"`, …), named ones by their lowercased name. Every reference must resolve, and the stages may not form a cycle. |
+| `inputs.layout` | `tree` | `tree` keeps each file's path relative to the target root. `docker` places sources the way `COPY` does: a file goes to `dest` (or inside it when `dest` ends in `/` or there are several sources), a directory's contents go to `dest`, and each match of a wildcard is placed as its own source. Sources are paths or globs relative to the context root. Under `docker`, a symlink whose target leaves the root is copied as a symlink, never followed; `tree` still refuses it. |
+| `inputs.ignore` | `potter` | `potter` applies the default excludes and `.potterignore`, then `exclude`. `docker` applies no default excludes and no `.potterignore`: `exclude` holds the `.dockerignore` patterns (with `!` and `.dockerignore` matching rules), then the instruction's `--exclude` patterns. The patterns live in the plan, so a printed plan builds on its own and they feed the plan hash and `--affected`. |
+| `inputs.mode` | none | `COPY --chmod`: applied to every copied entry, as `copy_from.mode` is. At most `0o7777`. |
+| `copy_from.from` `{image: {reference, digest?}}` | — | `COPY --from=<image>`, resolved like an `oci` base. |
+| `run.binds[]` `{from, source, target, exclude[]?}` | empty | Read-only mounts visible to that step only (`RUN --mount=type=bind`). `from` is `"context"` (`source` relative to the target root, without `..`; `exclude` holds the `.dockerignore` patterns, matched with its rules), `{stage: name}` or `{image: {reference, digest?}}` (`source` absolute in that filesystem). `target` is absolute. |
+| `write` step | — | A host-built layer of directories (`dirs`, absolute) and inline files (`files`, absolute paths, modes at most `0o7777`), for `COPY <<EOF /path` and the directory `WORKDIR` creates. A file whose `path` is a directory below goes inside it as `name_in_dir` (`COPY <<EOF /etc` puts `/etc/EOF`); without `name_in_dir` that is a plan error, never a replaced directory. |
+| `config.entrypoint`, `config.cmd` | none | When either is set, the OCI config's `Entrypoint` and `Cmd` come from them instead of from a process. |
+| `config.exposed_ports[]` | empty | `"<port>/<tcp\|udp\|sctp>"`, port 1-65535. |
+| `config.healthcheck` `{test[], interval_ns?, timeout_ns?, start_period_ns?, start_interval_ns?, retries?}` | none | The OCI healthcheck. `test` starts with `NONE`, `CMD` or `CMD-SHELL`; durations are nanoseconds. |
+| `config.volumes[]` | empty | Absolute paths. |
+| `config.workdir`, `config.user` | required | May be the empty string: a Dockerfile image with no `WORKDIR` or `USER` anywhere, which leaves them to the runtime's defaults. A non-empty `workdir` is still absolute. |
 
 ## potter.toml
 

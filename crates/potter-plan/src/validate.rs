@@ -23,6 +23,13 @@ pub fn validate(plan: &Plan) -> Result<(), PlanError> {
             v.issue(&format!("{at}.root"), "must be a relative path without `..`");
         }
         v.name(&format!("{at}.provider"), &t.provider);
+        v.stages = t.stages.keys().cloned().collect();
+        for (name, c) in &t.stages {
+            let sat = format!("{at}.stages.{name}");
+            v.name(&sat, name);
+            v.chain(&sat, c);
+        }
+        v.stage_cycles(&at, &t.stages);
         v.chain(&format!("{at}.build"), &t.build);
         v.image(&format!("{at}.image"), &t.image);
     }
@@ -57,25 +64,62 @@ fn is_numeric_id(s: &str) -> bool {
         && s.parse::<u64>().is_ok_and(|n| n <= MAX_ID)
 }
 
+/// A user or group name: `[A-Za-z0-9._-]{1,32}`, not starting with `-`, and not all digits
+/// (those are ids).
 fn is_user_name(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    match bytes.next() {
-        Some(b) if b.is_ascii_lowercase() || b == b'_' => {}
-        _ => return false,
-    }
-    s.len() <= 32 && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.starts_with('-')
+        && !s.bytes().all(|b| b.is_ascii_digit())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// `uid`, `name`, or either of them, `:`, a gid or a group name (`Run.user` and owners alike).
 fn is_user(s: &str) -> bool {
+    let id = |p: &str| is_numeric_id(p) || is_user_name(p);
     match s.split_once(':') {
-        Some((u, g)) => is_numeric_id(u) && is_numeric_id(g),
-        None => is_numeric_id(s) || is_user_name(s),
+        Some((u, g)) => id(u) && id(g),
+        None => id(s),
     }
 }
 
-fn is_owner(s: &str) -> bool {
-    s.split_once(':')
-        .is_some_and(|(u, g)| is_numeric_id(u) && is_numeric_id(g))
+/// A build secret's id: `[A-Za-z0-9._-]{1,64}`.
+pub fn is_secret_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// `"<port>/<tcp|udp|sctp>"`, port 1-65535.
+fn is_exposed_port(s: &str) -> bool {
+    s.split_once('/').is_some_and(|(port, proto)| {
+        port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p > 0)
+            && matches!(proto, "tcp" | "udp" | "sctp")
+    })
+}
+
+/// The stages a chain uses: its base, and the sources of its copies and binds.
+fn stage_refs(c: &Chain) -> Vec<&str> {
+    let mut out = Vec::new();
+    if let Base::Stage { name } = &c.base {
+        out.push(name.as_str());
+    }
+    for s in &c.steps {
+        match s {
+            Step::CopyFrom {
+                from: CopySource::Stage(n),
+                ..
+            } => out.push(n.as_str()),
+            Step::Run { binds, .. } => {
+                for b in binds {
+                    if let BindSource::Stage(n) = &b.from {
+                        out.push(n.as_str());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn is_env_key(s: &str) -> bool {
@@ -117,6 +161,8 @@ fn is_empty_argv(argv: &[String]) -> bool {
 #[derive(Default)]
 struct Validator {
     issues: Vec<Issue>,
+    /// The stage names of the target being validated.
+    stages: BTreeSet<String>,
 }
 
 impl Validator {
@@ -149,13 +195,104 @@ impl Validator {
 
     fn user(&mut self, at: &str, s: &str) {
         if !is_user(s) {
-            self.issue(at, "must be a user name, a numeric id up to 2^31-1, or uid:gid");
+            self.issue(
+                at,
+                "must be a user name or a numeric id up to 2^31-1, optionally with :group or :gid",
+            );
         }
     }
 
     fn owner(&mut self, at: &str, s: &str) {
-        if !is_owner(s) {
-            self.issue(at, "must be numeric uid:gid, each up to 2^31-1");
+        if !is_user(s) {
+            self.issue(
+                at,
+                "must be uid, name, uid:gid or name:group (names as for users, ids up to 2^31-1)",
+            );
+        }
+    }
+
+    fn mode(&mut self, at: &str, mode: Option<u32>) {
+        if mode.is_some_and(|m| m > 0o7777) {
+            self.issue(at, "mode must be at most 0o7777");
+        }
+    }
+
+    fn stage_ref(&mut self, at: &str, name: &str) {
+        if !self.stages.contains(name) {
+            self.issue(at, format!("no stage named `{name}` in this target"));
+        }
+    }
+
+    fn oci(&mut self, at: &str, reference: &str, digest: Option<&str>) {
+        if reference.is_empty() || reference.chars().any(char::is_whitespace) {
+            self.issue(&format!("{at}.reference"), "invalid image reference");
+        }
+        if let Some(d) = digest
+            && !is_digest(d)
+        {
+            self.issue(&format!("{at}.digest"), "digest must be sha256:<64 lowercase hex>");
+        }
+    }
+
+    fn files(&mut self, at: &str, files: &[GeneratedFile]) {
+        let mut paths = BTreeSet::new();
+        for (i, f) in files.iter().enumerate() {
+            self.abs(&format!("{at}[{i}].path"), &f.path);
+            self.mode(&format!("{at}[{i}].mode"), Some(f.mode));
+            if let Some(name) = &f.name_in_dir
+                && (name.is_empty() || name.contains('/') || name == "." || name == "..")
+            {
+                self.issue(&format!("{at}[{i}].name_in_dir"), "a file name, without `/`");
+            }
+            if !paths.insert(f.path.as_str()) {
+                self.issue(&format!("{at}[{i}].path"), "duplicate generated file");
+            }
+        }
+    }
+
+    /// Refuses cycles among a target's stages. The build chain can't be named, so a cycle
+    /// that reaches it always runs through a stage and is reported there.
+    fn stage_cycles(&mut self, at: &str, stages: &BTreeMap<String, Chain>) {
+        let edges: BTreeMap<&str, Vec<&str>> = stages
+            .iter()
+            .map(|(n, c)| {
+                let refs = stage_refs(c).into_iter().filter(|r| stages.contains_key(*r));
+                (n.as_str(), refs.collect())
+            })
+            .collect();
+        // Absent: unvisited; false: on the current path; true: done.
+        let mut done: BTreeMap<&str, bool> = BTreeMap::new();
+        for &start in edges.keys() {
+            if done.contains_key(start) {
+                continue;
+            }
+            done.insert(start, false);
+            let mut path: Vec<(&str, usize)> = vec![(start, 0)];
+            while let Some(&(node, next)) = path.last() {
+                let Some(&to) = edges.get(node).and_then(|e| e.get(next)) else {
+                    done.insert(node, true);
+                    path.pop();
+                    continue;
+                };
+                if let Some(top) = path.last_mut() {
+                    top.1 += 1;
+                }
+                match done.get(to) {
+                    None => {
+                        done.insert(to, false);
+                        path.push((to, 0));
+                    }
+                    Some(false) => {
+                        let from = path.iter().position(|(n, _)| *n == to).unwrap_or(0);
+                        let cycle: Vec<&str> = path[from..].iter().map(|(n, _)| *n).chain([to]).collect();
+                        self.issue(
+                            &format!("{at}.stages.{to}"),
+                            format!("stage cycle: {}", cycle.join(" -> ")),
+                        );
+                    }
+                    Some(true) => {}
+                }
+            }
         }
     }
 
@@ -195,17 +332,8 @@ impl Validator {
                     }
                 }
             }
-            Base::Oci { reference, digest } => {
-                if reference.is_empty() || reference.chars().any(char::is_whitespace) {
-                    self.issue(&format!("{at}.reference"), "invalid image reference");
-                }
-                if let Some(d) = digest
-                    && !is_digest(d)
-                {
-                    self.issue(&format!("{at}.digest"), "digest must be sha256:<64 lowercase hex>");
-                }
-            }
-            Base::Stage { name } => self.name(&format!("{at}.name"), name),
+            Base::Oci { reference, digest } => self.oci(at, reference, digest.as_deref()),
+            Base::Stage { name } => self.stage_ref(&format!("{at}.name"), name),
         }
     }
 
@@ -217,6 +345,7 @@ impl Validator {
                 exclude,
                 dest,
                 owner,
+                mode,
                 ..
             } => {
                 if include.is_empty() {
@@ -230,6 +359,7 @@ impl Validator {
                 }
                 self.abs(&format!("{at}.dest"), dest);
                 self.owner(&format!("{at}.owner"), owner);
+                self.mode(&format!("{at}.mode"), *mode);
             }
             Step::Run {
                 command,
@@ -238,6 +368,7 @@ impl Validator {
                 user,
                 cache_mounts,
                 secrets,
+                binds,
                 timeout_secs,
                 ..
             } => {
@@ -250,8 +381,16 @@ impl Validator {
                     self.abs(&format!("{at}.cache_mounts[{i}].target"), &m.target);
                 }
                 for (i, sec) in secrets.iter().enumerate() {
-                    self.name(&format!("{at}.secrets[{i}].id"), &sec.id);
+                    if !is_secret_id(&sec.id) {
+                        self.issue(
+                            &format!("{at}.secrets[{i}].id"),
+                            format!("`{}` must match [A-Za-z0-9._-]{{1,64}}", sec.id),
+                        );
+                    }
                     self.abs(&format!("{at}.secrets[{i}].target"), &sec.target);
+                }
+                for (i, b) in binds.iter().enumerate() {
+                    self.bind(&format!("{at}.binds[{i}]"), b);
                 }
                 if *timeout_secs == Some(0) {
                     self.issue(&format!("{at}.timeout_secs"), "timeout must be positive");
@@ -265,16 +404,19 @@ impl Validator {
                 mode,
                 ..
             } => {
-                let (CopySource::Stage(n) | CopySource::Target(n)) = from;
-                self.name(&format!("{at}.from"), n);
+                match from {
+                    CopySource::Stage(n) => self.stage_ref(&format!("{at}.from"), n),
+                    CopySource::Target(n) => self.name(&format!("{at}.from"), n),
+                    CopySource::Image { reference, digest } => {
+                        self.oci(&format!("{at}.from"), reference, digest.as_deref())
+                    }
+                }
                 for (i, p) in paths.iter().enumerate() {
                     self.abs(&format!("{at}.paths[{i}]"), p);
                 }
                 self.abs(&format!("{at}.dest"), dest);
                 self.owner(&format!("{at}.owner"), owner);
-                if mode.is_some_and(|m| m > 0o7777) {
-                    self.issue(&format!("{at}.mode"), "mode must be at most 0o7777");
-                }
+                self.mode(&format!("{at}.mode"), *mode);
             }
             Step::Apt { packages, snapshot, .. } => {
                 if packages.is_empty() {
@@ -301,6 +443,39 @@ impl Validator {
                     self.user(&format!("{at}.user"), u);
                 }
             }
+            Step::Write { dirs, files, owner, .. } => {
+                for (i, d) in dirs.iter().enumerate() {
+                    self.abs(&format!("{at}.dirs[{i}]"), d);
+                }
+                self.files(&format!("{at}.files"), files);
+                self.owner(&format!("{at}.owner"), owner);
+            }
+        }
+    }
+
+    fn bind(&mut self, at: &str, b: &Bind) {
+        let from = format!("{at}.from");
+        match &b.from {
+            BindSource::Context => {
+                if !is_relative_path(&b.source) {
+                    self.issue(
+                        &format!("{at}.source"),
+                        "a context source is a relative path without `..`",
+                    );
+                }
+            }
+            BindSource::Stage(n) => {
+                self.stage_ref(&from, n);
+                self.abs(&format!("{at}.source"), &b.source);
+            }
+            BindSource::Image { reference, digest } => {
+                self.oci(&from, reference, digest.as_deref());
+                self.abs(&format!("{at}.source"), &b.source);
+            }
+        }
+        self.abs(&format!("{at}.target"), &b.target);
+        for (i, g) in b.exclude.iter().enumerate() {
+            self.glob(&format!("{at}.exclude[{i}]"), g);
         }
     }
 
@@ -313,6 +488,47 @@ impl Validator {
             if !names.insert(s.name()) {
                 self.issue(&format!("{sat}.name"), format!("duplicate step name `{}`", s.name()));
             }
+        }
+    }
+
+    fn config(&mut self, at: &str, c: &ImageConfig) {
+        self.env(&format!("{at}.env"), &c.env);
+        // Empty: a Dockerfile image with no WORKDIR or USER anywhere (the runtime's defaults).
+        if !c.workdir.is_empty() {
+            self.abs(&format!("{at}.workdir"), &c.workdir);
+        }
+        if !c.user.is_empty() {
+            self.user(&format!("{at}.user"), &c.user);
+        }
+        if c.port == Some(0) {
+            self.issue(&format!("{at}.port"), "port must be 1-65535");
+        }
+        if let Some(sig) = &c.stop_signal
+            && !is_signal(sig)
+        {
+            self.issue(
+                &format!("{at}.stop_signal"),
+                "signals are upper-case names like SIGQUIT",
+            );
+        }
+        for (i, p) in c.exposed_ports.iter().enumerate() {
+            if !is_exposed_port(p) {
+                self.issue(
+                    &format!("{at}.exposed_ports[{i}]"),
+                    "ports look like 80/tcp: 1-65535, then tcp, udp or sctp",
+                );
+            }
+        }
+        for (i, v) in c.volumes.iter().enumerate() {
+            self.abs(&format!("{at}.volumes[{i}]"), v);
+        }
+        if let Some(h) = &c.healthcheck
+            && !matches!(h.test.first().map(String::as_str), Some("NONE" | "CMD" | "CMD-SHELL"))
+        {
+            self.issue(
+                &format!("{at}.healthcheck.test"),
+                "a healthcheck test starts with NONE, CMD or CMD-SHELL",
+            );
         }
     }
 
@@ -333,33 +549,11 @@ impl Validator {
                 self.glob(&format!("{at}.export[{i}].exclude[{j}]"), g);
             }
         }
-        let mut paths = BTreeSet::new();
-        for (i, f) in img.files.iter().enumerate() {
-            self.abs(&format!("{at}.files[{i}].path"), &f.path);
-            if f.mode > 0o7777 {
-                self.issue(&format!("{at}.files[{i}].mode"), "mode must be at most 0o7777");
-            }
-            if !paths.insert(f.path.as_str()) {
-                self.issue(&format!("{at}.files[{i}].path"), "duplicate generated file");
-            }
-        }
+        self.files(&format!("{at}.files"), &img.files);
         if let Some(why) = img.max_layers.and_then(crate::budget::check_max_layers) {
             self.issue(&format!("{at}.max_layers"), why);
         }
-        self.env(&format!("{at}.config.env"), &img.config.env);
-        self.abs(&format!("{at}.config.workdir"), &img.config.workdir);
-        self.user(&format!("{at}.config.user"), &img.config.user);
-        if img.config.port == Some(0) {
-            self.issue(&format!("{at}.config.port"), "port must be 1-65535");
-        }
-        if let Some(sig) = &img.config.stop_signal
-            && !is_signal(sig)
-        {
-            self.issue(
-                &format!("{at}.config.stop_signal"),
-                "signals are upper-case names like SIGQUIT",
-            );
-        }
+        self.config(&format!("{at}.config"), &img.config);
         for (name, p) in &img.processes {
             self.name(&format!("{at}.processes.{name}"), name);
             if is_empty_argv(&p.command) {
@@ -404,7 +598,7 @@ impl Validator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::sample_plan;
+    use crate::testing::{bind, copy_from_step, run_with_binds, sample_plan, stage_base, stage_chain, write_step};
 
     fn issues(plan: &Plan) -> Vec<Issue> {
         match validate(plan) {
@@ -416,6 +610,41 @@ mod tests {
 
     fn has(issues: &[Issue], at: &str) -> bool {
         issues.iter().any(|i| i.at == at)
+    }
+
+    /// The plan JSON of a `potter-config` fixture snapshot (insta header and decisions stripped).
+    fn snapshot_plan_json(fixture: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../potter-config/tests/snapshots")
+            .join(format!("fixtures__{fixture}.snap"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let body = text.splitn(3, "---\n").nth(2).unwrap();
+        body.split("\n\n# decisions").next().unwrap().to_string()
+    }
+
+    #[test]
+    fn existing_plans_hash_unchanged() {
+        // Hashes computed at 904be4a, before stages, binds, write steps and the new config fields.
+        for (fixture, expected) in [
+            (
+                "laravel",
+                "sha256:80bd285521d96a128a4978edaca37624328540d5e6cfc4e8c2a5c5b1e307df4f",
+            ),
+            (
+                "explicit_go",
+                "sha256:31a4b6ad17c2db248481ee8a968e270005e0214e485ca5e7618d4dd66c8533b9",
+            ),
+        ] {
+            let json = snapshot_plan_json(fixture);
+            let old: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let plan: Plan = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                crate::canonical_json(&plan).unwrap(),
+                crate::canonical_json(&old).unwrap(),
+                "{fixture}"
+            );
+            assert_eq!(crate::plan_hash(&plan).unwrap().to_string(), expected, "{fixture}");
+        }
     }
 
     #[test]
@@ -480,7 +709,17 @@ mod tests {
             ("1000", true),
             ("1000:1000", true),
             ("2147483648", false),
-            ("Root", false),
+            ("Root", true),
+            ("app:app", true),
+            ("node:staff", true),
+            ("1000:Staff", true),
+            ("node:1000", true),
+            ("1000:2147483648", false),
+            ("-x", false),
+            ("x:-y", false),
+            ("a b", false),
+            ("a:", false),
+            (":a", false),
             ("", false),
         ] {
             let mut p = sample_plan();
@@ -491,9 +730,32 @@ mod tests {
         }
         let mut p = sample_plan();
         if let Step::Inputs { owner, .. } = &mut p.targets[0].build.steps[0] {
-            *owner = "root".into();
+            *owner = "-root".into();
         }
         assert!(has(&issues(&p), "targets[0].build.steps[0].owner"));
+    }
+
+    #[test]
+    fn secret_ids() {
+        for (id, ok) in [
+            ("npm", true),
+            ("GITHUB_TOKEN", true),
+            ("a.b-c_d", true),
+            (&"x".repeat(64), true),
+            (&"x".repeat(65), false),
+            ("", false),
+            ("a b", false),
+            ("a/b", false),
+        ] {
+            let mut p = sample_plan();
+            if let Step::Run { secrets, .. } = &mut p.targets[0].build.steps[1] {
+                secrets.push(SecretRef {
+                    id: id.to_string(),
+                    target: "/run/secrets/x".into(),
+                });
+            }
+            assert_eq!(issues(&p).is_empty(), ok, "secret id {id:?}");
+        }
     }
 
     #[test]
@@ -567,6 +829,364 @@ mod tests {
             let mut p = sample_plan();
             p.targets[0].image.max_layers = Some(n);
             assert_eq!(!has(&issues(&p), "targets[0].image.max_layers"), ok, "max_layers {n}");
+        }
+    }
+
+    fn errors(plan: &Plan) -> String {
+        issues(plan)
+            .iter()
+            .map(|i| format!("{}: {}", i.at, i.reason))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn stage_references_must_resolve() {
+        let mut p = sample_plan();
+        p.targets[0].build.base = stage_base("nope");
+        let found = errors(&p);
+        assert!(
+            found.contains("targets[0].build.base") && found.contains("nope"),
+            "{found}"
+        );
+
+        let mut p = sample_plan();
+        p.targets[0]
+            .build
+            .steps
+            .push(copy_from_step("pick", CopySource::Stage("nope".into())));
+        let found = errors(&p);
+        assert!(
+            found.contains("targets[0].build.steps[2].from") && found.contains("nope"),
+            "{found}"
+        );
+
+        let mut p = sample_plan();
+        p.targets[0].build.steps.push(run_with_binds(
+            "bound",
+            vec![bind(BindSource::Stage("nope".into()), "/", "/mnt")],
+        ));
+        let found = errors(&p);
+        assert!(
+            found.contains("targets[0].build.steps[2].binds[0].from") && found.contains("nope"),
+            "{found}"
+        );
+
+        let mut p = sample_plan();
+        p.targets[0].stages.insert("builder".into(), stage_chain(None));
+        p.targets[0].build.base = stage_base("builder");
+        p.targets[0]
+            .build
+            .steps
+            .push(copy_from_step("pick", CopySource::Stage("builder".into())));
+        p.targets[0].build.steps.push(run_with_binds(
+            "bound",
+            vec![bind(BindSource::Stage("builder".into()), "/", "/mnt")],
+        ));
+        assert_eq!(issues(&p), vec![]);
+    }
+
+    #[test]
+    fn stage_cycles_are_refused() {
+        let mut p = sample_plan();
+        p.targets[0].stages.insert("a".into(), stage_chain(Some("b")));
+        p.targets[0].stages.insert("b".into(), stage_chain(Some("a")));
+        let found = errors(&p);
+        assert!(found.contains("cycle"), "{found}");
+
+        let mut p = sample_plan();
+        let mut own = stage_chain(None);
+        own.steps.push(copy_from_step("pick", CopySource::Stage("own".into())));
+        p.targets[0].stages.insert("own".into(), own);
+        p.targets[0]
+            .build
+            .steps
+            .push(copy_from_step("pick", CopySource::Stage("own".into())));
+        let found = errors(&p);
+        assert!(found.contains("cycle"), "{found}");
+
+        let mut p = sample_plan();
+        p.targets[0].stages.insert("a".into(), stage_chain(None));
+        p.targets[0].stages.insert("b".into(), stage_chain(Some("a")));
+        p.targets[0].build.base = stage_base("b");
+        p.targets[0]
+            .build
+            .steps
+            .push(copy_from_step("pick", CopySource::Stage("a".into())));
+        assert_eq!(issues(&p), vec![]);
+    }
+
+    #[test]
+    fn stage_names_follow_step_name_rule() {
+        let mut p = sample_plan();
+        p.targets[0].stages.insert("Builder".into(), stage_chain(None));
+        assert!(has(&issues(&p), "targets[0].stages.Builder"));
+        let mut p = sample_plan();
+        p.targets[0].stages.insert("builder".into(), stage_chain(None));
+        p.targets[0].stages.insert("0".into(), stage_chain(None));
+        assert_eq!(issues(&p), vec![]);
+    }
+
+    #[test]
+    fn stage_chains_are_validated() {
+        let mut p = sample_plan();
+        let mut c = stage_chain(None);
+        c.steps.push(write_step(&["relative"], vec![], "0:0"));
+        p.targets[0].stages.insert("builder".into(), c);
+        assert!(has(&issues(&p), "targets[0].stages.builder.steps[0].dirs[0]"));
+    }
+
+    #[test]
+    fn write_step_paths_are_absolute() {
+        let mut p = sample_plan();
+        p.targets[0].build.steps.push(write_step(&["app"], vec![], "0:0"));
+        assert!(has(&issues(&p), "targets[0].build.steps[2].dirs[0]"));
+
+        let mut p = sample_plan();
+        let file = GeneratedFile {
+            path: "/etc/../x".into(),
+            content: "x".into(),
+            mode: 0o644,
+            name_in_dir: None,
+        };
+        p.targets[0].build.steps.push(write_step(&[], vec![file], "0:0"));
+        assert!(has(&issues(&p), "targets[0].build.steps[2].files[0].path"));
+
+        let mut p = sample_plan();
+        let file = GeneratedFile {
+            path: "/x".into(),
+            content: "x".into(),
+            mode: 0o10000,
+            name_in_dir: None,
+        };
+        p.targets[0].build.steps.push(write_step(&[], vec![file], "0:0"));
+        assert!(has(&issues(&p), "targets[0].build.steps[2].files[0].mode"));
+
+        for bad in ["", "a/b", ".."] {
+            let mut p = sample_plan();
+            let file = GeneratedFile {
+                path: "/x".into(),
+                content: "x".into(),
+                mode: 0o644,
+                name_in_dir: Some(bad.into()),
+            };
+            p.targets[0].build.steps.push(write_step(&[], vec![file], "0:0"));
+            assert!(
+                has(&issues(&p), "targets[0].build.steps[2].files[0].name_in_dir"),
+                "{bad:?}"
+            );
+        }
+
+        let mut p = sample_plan();
+        p.targets[0].build.steps.push(write_step(&["/app"], vec![], "0:0"));
+        assert_eq!(issues(&p), vec![]);
+        assert_eq!(p.targets[0].build.steps[2].kind(), "write");
+        assert_eq!(p.targets[0].build.steps[2].name(), "write");
+    }
+
+    #[test]
+    fn name_owners_are_accepted() {
+        for (owner, ok) in [
+            ("node", true),
+            ("node:node", true),
+            ("1000:staff", true),
+            ("node:1000", true),
+            ("1000", true),
+            ("0:0", true),
+            ("a b", false),
+            ("x:y:z", false),
+            ("", false),
+            ("node:", false),
+            ("2147483648:0", false),
+        ] {
+            let mut p = sample_plan();
+            if let Step::Inputs { owner: o, .. } = &mut p.targets[0].build.steps[0] {
+                *o = owner.into();
+            }
+            assert_eq!(issues(&p).is_empty(), ok, "owner {owner:?}");
+        }
+        let mut p = sample_plan();
+        p.targets[0]
+            .build
+            .steps
+            .push(copy_from_step("pick", CopySource::Target("web".into())));
+        if let Step::CopyFrom { owner, .. } = &mut p.targets[0].build.steps[2] {
+            *owner = "www-data:www-data".into();
+        }
+        p.targets[0].build.steps.push(write_step(&["/app"], vec![], "node"));
+        assert_eq!(issues(&p), vec![]);
+    }
+
+    #[test]
+    fn inputs_mode_is_bounded() {
+        for (mode, ok) in [(0o7777, true), (0o10000, false)] {
+            let mut p = sample_plan();
+            if let Step::Inputs { mode: m, .. } = &mut p.targets[0].build.steps[0] {
+                *m = Some(mode);
+            }
+            assert_eq!(!has(&issues(&p), "targets[0].build.steps[0].mode"), ok, "mode {mode:o}");
+        }
+    }
+
+    #[test]
+    fn exposed_ports_shape() {
+        for (port, ok) in [
+            ("80/tcp", true),
+            ("53/udp", true),
+            ("9000/sctp", true),
+            ("80", false),
+            ("http/tcp", false),
+            ("70000/tcp", false),
+            ("0/tcp", false),
+            ("80/TCP", false),
+        ] {
+            let mut p = sample_plan();
+            p.targets[0].image.config.exposed_ports = vec![port.into()];
+            assert_eq!(issues(&p).is_empty(), ok, "port {port:?}");
+        }
+    }
+
+    #[test]
+    fn image_config_workdir_and_user_may_be_empty() {
+        let mut p = sample_plan();
+        p.targets[0].image.config.workdir = String::new();
+        p.targets[0].image.config.user = String::new();
+        assert_eq!(issues(&p), vec![]);
+        let mut p = sample_plan();
+        p.targets[0].image.config.workdir = "rel".into();
+        assert!(has(&issues(&p), "targets[0].image.config.workdir"));
+    }
+
+    #[test]
+    fn image_config_docker_fields() {
+        let mut p = sample_plan();
+        let c = &mut p.targets[0].image.config;
+        c.entrypoint = Some(vec!["/docker-entrypoint.sh".into()]);
+        c.cmd = Some(vec![]);
+        c.volumes = vec!["/data".into()];
+        c.healthcheck = Some(Healthcheck {
+            test: vec!["CMD-SHELL".into(), "curl -f localhost".into()],
+            interval_ns: Some(30_000_000_000),
+            timeout_ns: None,
+            start_period_ns: None,
+            start_interval_ns: None,
+            retries: Some(3),
+        });
+        assert_eq!(issues(&p), vec![]);
+
+        let mut p = sample_plan();
+        p.targets[0].image.config.volumes = vec!["data".into()];
+        assert!(has(&issues(&p), "targets[0].image.config.volumes[0]"));
+
+        let mut p = sample_plan();
+        p.targets[0].image.config.healthcheck = Some(Healthcheck {
+            test: vec![],
+            interval_ns: None,
+            timeout_ns: None,
+            start_period_ns: None,
+            start_interval_ns: None,
+            retries: None,
+        });
+        assert!(has(&issues(&p), "targets[0].image.config.healthcheck.test"));
+    }
+
+    #[test]
+    fn bind_targets_and_sources() {
+        let mut p = sample_plan();
+        p.targets[0]
+            .build
+            .steps
+            .push(run_with_binds("bound", vec![bind(BindSource::Context, ".", "mnt")]));
+        assert!(has(&issues(&p), "targets[0].build.steps[2].binds[0].target"));
+
+        let mut p = sample_plan();
+        p.targets[0]
+            .build
+            .steps
+            .push(run_with_binds("bound", vec![bind(BindSource::Context, "../x", "/mnt")]));
+        assert!(has(&issues(&p), "targets[0].build.steps[2].binds[0].source"));
+
+        let mut p = sample_plan();
+        let mut b = bind(BindSource::Context, "src", "/mnt");
+        b.exclude = vec!["/abs".into()];
+        p.targets[0].build.steps.push(run_with_binds("bound", vec![b]));
+        assert!(has(&issues(&p), "targets[0].build.steps[2].binds[0].exclude[0]"));
+
+        let mut p = sample_plan();
+        p.targets[0].build.steps.push(run_with_binds(
+            "bound",
+            vec![
+                bind(BindSource::Context, ".", "/mnt/ctx"),
+                bind(
+                    BindSource::Image {
+                        reference: "golang:1.25".into(),
+                        digest: None,
+                    },
+                    "/usr/local/go",
+                    "/mnt/go",
+                ),
+            ],
+        ));
+        assert_eq!(issues(&p), vec![]);
+    }
+
+    #[test]
+    fn copy_from_image_digest_shape() {
+        let mut p = sample_plan();
+        p.targets[0].build.steps.push(copy_from_step(
+            "pick",
+            CopySource::Image {
+                reference: "nginx:1.27".into(),
+                digest: Some("sha256:abc".into()),
+            },
+        ));
+        assert!(has(&issues(&p), "targets[0].build.steps[2].from.digest"));
+        let mut p = sample_plan();
+        p.targets[0].build.steps.push(copy_from_step(
+            "pick",
+            CopySource::Image {
+                reference: "nginx:1.27".into(),
+                digest: Some(format!("sha256:{}", "a".repeat(64))),
+            },
+        ));
+        assert_eq!(issues(&p), vec![]);
+    }
+
+    #[test]
+    fn new_fields_round_trip_and_hide_their_defaults() {
+        let mut p = sample_plan();
+        p.targets[0].stages.insert("builder".into(), stage_chain(None));
+        p.targets[0].build.steps.push(write_step(&["/app"], vec![], "0:0"));
+        p.targets[0]
+            .build
+            .steps
+            .push(run_with_binds("bound", vec![bind(BindSource::Context, ".", "/mnt")]));
+        if let Step::Inputs {
+            layout, ignore, mode, ..
+        } = &mut p.targets[0].build.steps[0]
+        {
+            *layout = InputsLayout::Docker;
+            *ignore = IgnoreRules::Docker;
+            *mode = Some(0o755);
+        }
+        p.targets[0].image.config.exposed_ports = vec!["80/tcp".into()];
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Plan>(&json).unwrap(), p);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["targets"][0]["build"]["steps"][0]["layout"], "docker");
+        assert_eq!(v["targets"][0]["build"]["steps"][0]["ignore"], "docker");
+        assert_eq!(v["targets"][0]["build"]["steps"][2]["kind"], "write");
+        assert_eq!(v["targets"][0]["build"]["steps"][3]["binds"][0]["from"], "context");
+
+        let v = serde_json::to_value(sample_plan()).unwrap();
+        let t = &v["targets"][0];
+        assert!(t.get("stages").is_none());
+        for key in ["layout", "ignore", "mode"] {
+            assert!(t["build"]["steps"][0].get(key).is_none(), "{key}");
+        }
+        assert!(t["build"]["steps"][1].get("binds").is_none());
+        for key in ["entrypoint", "cmd", "exposed_ports", "healthcheck", "volumes"] {
+            assert!(t["image"]["config"].get(key).is_none(), "{key}");
         }
     }
 

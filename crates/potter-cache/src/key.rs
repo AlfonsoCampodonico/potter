@@ -136,6 +136,7 @@ mod tests {
             network: true,
             cache_mounts: vec![],
             secrets: vec![],
+            binds: vec![],
             timeout_secs: None,
         }
     }
