@@ -447,6 +447,31 @@ mod tests {
     }
 
     #[test]
+    fn an_inherited_args_escaped_gives_no_warning() {
+        let raw = serde_json::json!({
+            "architecture": "amd64", "os": "linux",
+            "rootfs": {"type": "layers", "diff_ids": []},
+            "config": {"Cmd": ["cmd", "/S", "/C", "x"], "ArgsEscaped": true}
+        });
+        let df = potter_dockerfile::parse("FROM base\nRUN true\n").unwrap();
+        let opts = LowerOptions {
+            name: DEFAULT_TARGET.into(),
+            root: ".".into(),
+            build_args: BTreeMap::new(),
+            stage: None,
+            platform: "linux/amd64".into(),
+            dockerignore: None,
+        };
+        let mut configs = BaseConfigs::new();
+        for (_, reference) in potter_dockerfile::bases(&df, &opts).unwrap() {
+            configs.insert(reference, base_config("sha256:x".into(), &kiln_config(&raw), &raw));
+        }
+        let lowered = potter_dockerfile::lower(&df, &opts, &configs).unwrap();
+        assert_eq!(unsupported_config_warnings(&lowered.target), Vec::<String>::new());
+        assert!(lowered.warnings.is_empty(), "{:?}", lowered.warnings);
+    }
+
+    #[test]
     fn malformed_onbuild_still_counts_as_a_trigger() {
         let raw = serde_json::json!({
             "architecture": "amd64", "os": "linux",

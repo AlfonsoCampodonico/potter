@@ -1973,6 +1973,46 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_stage_changes_the_keys_of_the_chains_that_use_it() {
+        // A build chain that copies from stage `s`, or stacks on it; neither names anything the
+        // edit touches.
+        let plan = |content: &str, stacked: bool| {
+            let mut t = if stacked {
+                target(Base::Stage { name: "s".into() }, vec![write("x", "/x")])
+            } else {
+                target(
+                    scratch(),
+                    vec![copy_from("c", CopySource::Stage("s".into()), &["/out"], "/app")],
+                )
+            };
+            let mut stage = write("w", "/out/f");
+            if let Step::Write { files, .. } = &mut stage {
+                files[0].content = content.into();
+            }
+            t.stages.insert(
+                "s".into(),
+                Chain {
+                    base: scratch(),
+                    steps: vec![stage],
+                },
+            );
+            t
+        };
+        let key = |t: &Target| {
+            let dir = tempfile::tempdir().unwrap();
+            with_ctx(dir.path(), &host(), None, |ctx| {
+                run_chain(ctx, t, dir.path()).unwrap().key
+            })
+        };
+        for stacked in [false, true] {
+            let a = key(&plan("a\n", stacked));
+            assert_ne!(a, key(&plan("b\n", stacked)), "stacked: {stacked}");
+            // The same plan keys the same way.
+            assert_eq!(a, key(&plan("a\n", stacked)), "stacked: {stacked}");
+        }
+    }
+
+    #[test]
     fn copy_from_stage_reads_merged_view() {
         use kiln_erofs::testtar::{Opts, TarBuilder};
         let o = Opts::default();
