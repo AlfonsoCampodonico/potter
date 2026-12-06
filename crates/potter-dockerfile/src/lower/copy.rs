@@ -39,6 +39,11 @@ fn ignore_pattern(pattern: &str) -> Option<String> {
     if p.len() > 1 && p.starts_with('/') {
         p.remove(0);
     }
+    // `/` and patterns above the context stay as they are in Docker, where no path in the
+    // context (always relative, never with `..`) can match them: they are dropped here.
+    if p == "/" || p == ".." || p.starts_with("../") {
+        return None;
+    }
     Some(if invert { format!("!{p}") } else { p })
 }
 
@@ -269,7 +274,12 @@ mod tests {
     fn dockerignore_like_ignorefile() {
         assert_eq!(
             dockerignore_patterns(Some("# c\n  node_modules/  \n\n !keep\n/a/../b\n /\n**/*.log\n")),
-            vec!["node_modules", "!keep", "b", "/", "**/*.log"]
+            vec!["node_modules", "!keep", "b", "**/*.log"]
+        );
+        // Patterns no context path can match, as Docker keeps them: dropped.
+        assert_eq!(
+            dockerignore_patterns(Some("/\n../x\n!../y\n..\n/../z\na/../../w\nkeep\n")),
+            vec!["z", "keep"]
         );
         assert!(dockerignore_patterns(None).is_empty());
     }

@@ -419,6 +419,17 @@ fn secret_defaults_and_required() {
 }
 
 #[test]
+fn dockerignore_lines_no_context_path_matches_still_validate() {
+    let mut o = opts();
+    o.dockerignore = Some("/\n../x\n!../y\nnode_modules\n".into());
+    let l = ok_with("FROM alpine\nCOPY . /src\n", &o);
+    match &l.target.build.steps[0] {
+        Step::Inputs { exclude, .. } => assert_eq!(exclude, &s(&["node_modules"])),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn secret_ids_take_upper_case_and_dots() {
     let l = ok("FROM alpine\nRUN --mount=type=secret,id=GITHUB_TOKEN a\nRUN --mount=type=secret,id=npm.rc b");
     let r = runs(&l.target.build.steps);
