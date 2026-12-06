@@ -1,0 +1,9 @@
+{
+    "name": "potter/laravel-cache",
+    "type": "project",
+    "license": "MIT",
+    "require": {},
+    "config": {
+        "autoloader-suffix": "Potter"
+    }
+}

@@ -1,0 +1,35 @@
+{
+  "golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59": {
+    "cmd": [
+      "/bin/sh"
+    ],
+    "digest": "sha256:78c9e40f10516d7070156948a1747347cc5093022f06deeff3c9decd5faa3af7",
+    "entrypoint": null,
+    "env": [
+      [
+        "PATH",
+        "/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      ],
+      [
+        "GOLANG_VERSION",
+        "1.25.14"
+      ],
+      [
+        "GOTOOLCHAIN",
+        "local"
+      ],
+      [
+        "GOPATH",
+        "/go"
+      ]
+    ],
+    "exposed_ports": [],
+    "healthcheck": null,
+    "labels": {},
+    "onbuild": [],
+    "stop_signal": null,
+    "user": null,
+    "volumes": [],
+    "workdir": "/go"
+  }
+}

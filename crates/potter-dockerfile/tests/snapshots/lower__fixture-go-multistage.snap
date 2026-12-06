@@ -1,0 +1,118 @@
+---
+source: crates/potter-dockerfile/tests/lower.rs
+expression: l.target
+---
+{
+  "name": "app",
+  "root": ".",
+  "provider": "dockerfile",
+  "stages": {
+    "build": {
+      "base": {
+        "kind": "oci",
+        "reference": "golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59",
+        "digest": "sha256:78c9e40f10516d7070156948a1747347cc5093022f06deeff3c9decd5faa3af7"
+      },
+      "steps": [
+        {
+          "kind": "meta",
+          "name": "env-3",
+          "env": {
+            "CGO_ENABLED": "0",
+            "GOTOOLCHAIN": "local"
+          },
+          "labels": {}
+        },
+        {
+          "kind": "write",
+          "name": "workdir-4",
+          "dirs": [
+            "/src"
+          ],
+          "files": [],
+          "owner": "0:0"
+        },
+        {
+          "kind": "inputs",
+          "name": "copy-5",
+          "include": [
+            "go.mod",
+            "main.go"
+          ],
+          "exclude": [],
+          "dest": "/src/",
+          "owner": "0:0",
+          "layout": "docker",
+          "ignore": "docker"
+        },
+        {
+          "kind": "run",
+          "name": "run-6",
+          "command": {
+            "shell": "go build -trimpath -ldflags=-buildid= -o /out/hello ."
+          },
+          "env": {
+            "CGO_ENABLED": "0",
+            "GOLANG_VERSION": "1.25.14",
+            "GOPATH": "/go",
+            "GOTOOLCHAIN": "local",
+            "PATH": "/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          },
+          "workdir": "/src",
+          "user": "0",
+          "network": true,
+          "cache_mounts": [
+            {
+              "id": "root-.cache-go-build",
+              "target": "/root/.cache/go-build",
+              "sharing": "exclusive"
+            }
+          ],
+          "secrets": []
+        }
+      ]
+    }
+  },
+  "build": {
+    "base": {
+      "kind": "oci",
+      "reference": "scratch"
+    },
+    "steps": [
+      {
+        "kind": "copy_from",
+        "name": "copy-9",
+        "from": {
+          "stage": "build"
+        },
+        "paths": [
+          "/out/hello"
+        ],
+        "dest": "/hello",
+        "owner": "0:0"
+      }
+    ]
+  },
+  "image": {
+    "base": {
+      "kind": "oci",
+      "reference": "scratch"
+    },
+    "runtime_steps": [],
+    "export": [],
+    "files": [],
+    "config": {
+      "env": {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      },
+      "workdir": "/",
+      "user": "",
+      "labels": {},
+      "entrypoint": [
+        "/hello"
+      ]
+    },
+    "processes": {},
+    "services": {}
+  }
+}

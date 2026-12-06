@@ -772,3 +772,76 @@ fn lowered_plans_validate() {
     );
     assert!(l.warnings.is_empty(), "{:?}", l.warnings);
 }
+
+/// A fixture's `bases.json` (written by `cargo run -p potter --example dump_bases`) as lowering's input.
+fn fixture_bases(json: &serde_json::Value) -> BaseConfigs {
+    let strings = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| a.iter().map(|s| s.as_str().unwrap().to_string()).collect())
+            .unwrap_or_default()
+    };
+    let opt = |v: &serde_json::Value| v.as_str().map(str::to_string);
+    let list = |v: &serde_json::Value| (!v.is_null()).then(|| strings(v));
+    json.as_object()
+        .unwrap()
+        .iter()
+        .map(|(reference, b)| {
+            let config = BaseConfig {
+                digest: b["digest"].as_str().unwrap().to_string(),
+                env: b["env"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|kv| (kv[0].as_str().unwrap().to_string(), kv[1].as_str().unwrap().to_string()))
+                    .collect(),
+                workdir: opt(&b["workdir"]),
+                user: opt(&b["user"]),
+                entrypoint: list(&b["entrypoint"]),
+                cmd: list(&b["cmd"]),
+                exposed_ports: strings(&b["exposed_ports"]),
+                labels: serde_json::from_value(b["labels"].clone()).unwrap(),
+                stop_signal: opt(&b["stop_signal"]),
+                healthcheck: serde_json::from_value(b["healthcheck"].clone()).unwrap(),
+                volumes: strings(&b["volumes"]),
+                onbuild: strings(&b["onbuild"]),
+            };
+            (reference.clone(), config)
+        })
+        .collect()
+}
+
+/// Every `fixtures/dockerfile/*` fixture lowers offline from its `bases.json` (linux/amd64) to the target
+/// in its snapshot; `tests/dockerfile.rs` in the potter crate builds the same fixtures against buildx.
+#[test]
+fn dockerfile_fixtures_lower_to_their_snapshots() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/dockerfile");
+    let mut names: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "go-multistage",
+            "heredocs",
+            "laravel-cache",
+            "node-bind",
+            "scratch-static",
+            "secrets"
+        ]
+    );
+    for name in names {
+        let dir = root.join(&name);
+        let text = std::fs::read_to_string(dir.join("Dockerfile")).unwrap();
+        let bases: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("bases.json")).unwrap()).unwrap();
+        let mut o = opts();
+        o.dockerignore = std::fs::read_to_string(dir.join(".dockerignore")).ok();
+        let l = lower(&parse(&text).unwrap(), &o, &fixture_bases(&bases)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if let Err(e) = validate(&Plan::new(vec![l.target.clone()])) {
+            panic!("{name}: the plan does not validate: {e}");
+        }
+        insta::assert_json_snapshot!(format!("fixture-{name}"), l.target);
+    }
+}

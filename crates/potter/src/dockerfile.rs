@@ -77,15 +77,7 @@ pub fn plan_dockerfile(
     };
     let dockerfile_error = |e: &dyn std::fmt::Display| CliError::new(one_line(&e.to_string()), 2);
     let df = potter_dockerfile::parse(&text).map_err(|e| dockerfile_error(&e))?;
-    let mut configs = BaseConfigs::new();
-    for (line, reference) in potter_dockerfile::bases(&df, &opts).map_err(|e| dockerfile_error(&e))? {
-        let failed =
-            |e: potter_exec::BuildError| CliError::new(one_line(&format!("Dockerfile:{line}: {e}")), e.exit_code());
-        let (digest, config) =
-            potter_exec::base::resolve_config(store, &reference, platform, auth.clone()).map_err(failed)?;
-        let raw = potter_exec::base::stored_config(store, &digest).map_err(failed)?;
-        configs.insert(reference, base_config(digest, &config, &raw));
-    }
+    let configs = resolve_bases(&df, &opts, store, platform, auth)?;
     let lowered = potter_dockerfile::lower(&df, &opts, &configs).map_err(|e| dockerfile_error(&e))?;
     let mut target = lowered.target;
     let supplied = secret_ids(&args.secrets);
@@ -95,6 +87,28 @@ pub fn plan_dockerfile(
     let plan = Plan::new(vec![target]);
     potter_plan::validate(&plan).map_err(|e| CliError::new(format!("Dockerfile: {}", one_line(&e.to_string())), 2))?;
     Ok((plan, warnings))
+}
+
+/// The config of every base the Dockerfile's chosen stage needs, resolved for `platform` and kept in
+/// `store`.
+pub fn resolve_bases(
+    df: &potter_dockerfile::Dockerfile,
+    opts: &LowerOptions,
+    store: &Store,
+    platform: &Platform,
+    auth: DockerConfig,
+) -> Result<BaseConfigs, CliError> {
+    let refs = potter_dockerfile::bases(df, opts).map_err(|e| CliError::new(one_line(&e.to_string()), 2))?;
+    let mut configs = BaseConfigs::new();
+    for (line, reference) in refs {
+        let failed =
+            |e: potter_exec::BuildError| CliError::new(one_line(&format!("Dockerfile:{line}: {e}")), e.exit_code());
+        let (digest, config) =
+            potter_exec::base::resolve_config(store, &reference, platform, auth.clone()).map_err(failed)?;
+        let raw = potter_exec::base::stored_config(store, &digest).map_err(failed)?;
+        configs.insert(reference, base_config(digest, &config, &raw));
+    }
+    Ok(configs)
 }
 
 /// The first `RUN` of `plan` that mounts a secret no `--secret` supplies, as the error to exit with.

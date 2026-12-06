@@ -32,6 +32,7 @@ vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "924ae248ee
 assert_cmd = "2.2.2"
 zstd = "0.14.0"
 base64 = "0.22"
+flate2 = "1.1.10"
 ed25519-dalek = { version = "2.2.0", features = ["pkcs8", "pem"] }
 predicates = "3.1.4"
 sha2 = "0.10.9"
