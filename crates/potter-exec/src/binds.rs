@@ -166,7 +166,15 @@ fn unpack(tar: impl Read, at: &Path, limits: UnpackLimits) -> Result<Materialise
         let what = if kind.is_dir() {
             match std::fs::create_dir(&dest) {
                 Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && dest.is_dir() => {}
+                // Not following a link: a directory entry over a symlink would chmod its target.
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                        && std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(BuildError::Hostile(format!(
+                        "a bind's directory {rel} is over another entry"
+                    )));
+                }
                 Err(err) => return Err(io(format!("creating {}", dest.display()))(err)),
             }
             dirs.push((dest.clone(), mode));
@@ -799,6 +807,24 @@ mod tests {
         };
         let e = unpack(&big.finish()[..], dir.path(), tight).unwrap_err();
         assert!(e.to_string().contains("more than 4 bytes"), "{e}");
+    }
+
+    #[test]
+    fn a_directory_entry_over_a_symlink_is_refused() {
+        use kiln_erofs::testtar::{Opts, TarBuilder};
+        use std::os::unix::fs::PermissionsExt;
+        let o = Opts::default();
+        let host = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(host.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut t = TarBuilder::new();
+        t.dir("tree", &o.clone().mode(0o755))
+            .symlink("tree/l", host.path().to_str().unwrap(), &o)
+            .dir("tree/l", &o.clone().mode(0o777));
+        let dir = tempfile::tempdir().unwrap();
+        let e = unpack(&t.finish()[..], dir.path(), UnpackLimits::default()).unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{e}");
+        let mode = std::fs::metadata(host.path()).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]
