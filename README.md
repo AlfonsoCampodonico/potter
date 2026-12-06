@@ -23,7 +23,7 @@ image was made. Detection only parses files; it never runs your code.
 | `--executor vm` (one microVM per target chain) | Works on Linux with KVM: `--kernel`, `--kiln-init`, Firecracker or Cloud Hypervisor |
 | PHP web images (nginx + php-fpm as kiln-init `services`) | Planned and refused at build time (exit 2) until kiln-init starts services. Laravel with Octane on Swoole has no services and is not affected |
 | PHP layers the stopgap cannot map (for example Octane's RoadRunner and FrankenPHP servers) | Refused, naming the catalog milestone (P3) |
-| Stage bases and the Dockerfile frontend | Not implemented (P5) |
+| Dockerfile frontend (`potter plan -f`, `potter build -f`) | Works on `ns` and `vm`, with refusals named by line (exit 2). `ADD` of a local archive is not supported yet (P5b), and `RUN --mount=type=bind` is refused on `vm` |
 | `potter catalog ls`, `resolve`, `verify`, `affected` | Works. The catalog is built and published by CI (`.github/workflows/catalog.yml`) |
 | PHP in the catalog, build daemon (P7) | Not started |
 
@@ -309,6 +309,7 @@ flowchart LR
 | `potter detect [PATH]` | Lists each provider's claim on `PATH` with its evidence, and the chosen one |
 | `potter plan [PATH] [--target T] [--json \| --explain] [--max-layers N]` | Prints the plan; `--json` prints canonical `potter.plan/v1`; `--explain` shows where every decision came from |
 | `potter build [PATH] --executor ns\|vm [options]` | Builds images into `$KILN_HOME` (see below) |
+| `potter build -f Dockerfile [--stage S] [--build-arg K=V]... PATH --executor ns\|vm` | Builds a Dockerfile with `PATH` as the context, instead of detecting; `potter plan -f` prints its plan. Resolves the base images through the registry |
 | `potter rebase IMAGE --executor ns\|vm [--base REF] [--tag NAME] [--json]` | Swaps a built image's run base for a patched one without rebuilding it, or refuses with the reason ([docs/rebase.md](docs/rebase.md)) |
 | `potter verify IMAGE --key PUB [--expect-tenant T] [--expect-builder B]` | Checks a pushed image's SBOM, provenance and signature |
 | `potter key generate DIR` | Writes `DIR/potter.key` (0600, PKCS#8 P-256) and `DIR/potter.pub` |

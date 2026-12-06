@@ -212,8 +212,6 @@ Deferred minors:
   - A typed guest-violation error from `BuildVm::run_step` (D4). Until then a guest can pick exit 3 or 4 through `InitFailed` text that contains a matched phrase, and through console output that kiln appends as the console tail to an error potter classifies by text (`GUEST_VIOLATIONS` matches anywhere in the message).
   - Pin a kernel and publish a kiln-init, by digest, so potter can fetch both and make `vm` the default executor (D11, D12).
   - A `max_devices` that reports the VMM's raw available devices; potter reads `capabilities().available_devices()` and caps it itself (D14), because kiln's `max_devices(vmm, net)` already subtracts the fixed devices.
-- ns steps now always run with umask 0022 (BuildKit's), whatever potter's own; cache entries built earlier under a caller umask other than 022 are reused as they are.
-- kiln-oci's `ContainerConfig` lacks `ExposedPorts`, `Healthcheck` and `Volumes`, and `ArgsEscaped` (inherited from bases such as php and node); potter drops them from Dockerfile images (`assemble::UNSUPPORTED_CONFIG_FIELDS`).
 - **Follow-ups for potter:**
   - `services`: kiln 72c8257 includes M3d, so the refusal in `check_supported` can go; a milestone of its own.
   - Cache disks: size flags, and gc of `vm-mounts/`.
@@ -227,3 +225,38 @@ Deferred minors:
     - `KilnVm::run_step` runs `Mirror::check` before kiln sees that a timed-out VM is dead (unreachable today: the chain stops at a timeout); `KilnBackend::new`'s "is not a file" message is misleading for an unreadable or missing path.
     - Tests: `Mirror::record`'s carry-over across steps isn't exercised through the fake; rename the kiln_backend test "… before any vmm lookup", which claims what it can't prove; the rebase `--executor vm` dry-run test only covers a missing image; D4 needs a hostile-guest e2e that pins the guest-violation strings, which today are hand-written, not produced by kiln.
   - Accepted, not follow-ups: CI's egress test depends on an external host (`POTTER_TEST_EGRESS_HOST=captive.apple.com`).
+
+**P5a (2026-12-06):** the Dockerfile frontend, `potter plan|build -f`. Design: `docs/superpowers/specs/2026-12-05-potter-p5a-dockerfile-design.md`; plan: `docs/superpowers/plans/2026-12-05-potter-p5a-dockerfile.md`. Spec rev 1.9 (§5.1, §6.3, §11, §14, §15) says what shipped; where it and the design doc differ, rev 1.9 and the list below win.
+- **Code:** new crate `potter-dockerfile` (lexer, parser, `bases`, `lower`; pure, depends only on `potter-plan`). `crates/potter/src/dockerfile.rs` resolves the bases, reads the Dockerfile and `.dockerignore` and runs lowering; `potter-exec` gained stage chains, `docker`-layout inputs, `Write`, bind mounts and the new image config fields. `docs/plan-format.md` documents the IR additions.
+- **Tests:** unit tests per lowering rule and refusal; `crates/potter/tests/dockerfile.rs` builds the six fixtures in `fixtures/dockerfile/` and compares them with their buildx snapshots; `scripts/vm-tests.sh` runs the same on `vm`. CI sets `POTTER_REQUIRE_DOCKERFILE_TESTS=1`.
+- **Decisions:**
+  - Bases resolve at plan time (the user's decision), so planning a Dockerfile needs the registry.
+  - BuildKit parity wins over the design doc: scratch and base default `PATH` and workdir; secrets optional unless `required=true`; `RUN` heredocs with an interpreter; `MAINTAINER` ignored with a warning; BuildKit v0.34 variable modifiers; a wildcard `COPY` or `COPY --from` that matches nothing copies nothing; context bind sources are literal; `COPY` into an existing directory places inside it and keeps existing parents' metadata.
+  - An unsupplied optional secret is dropped at plan time. `potter plan -f` takes no `--secret`, so it always drops them, and its plan hash can differ from `potter build -f --secret`.
+  - `--affected` with `-f` is exit 2.
+  - A plan-validation error from a Dockerfile plan is exit 2 prefixed `Dockerfile: `, with no line number yet.
+  - `.dockerignore`: `<Dockerfile>.dockerignore` beside the Dockerfile wins over `<context>/.dockerignore`. Both must be regular files, and a symlink must stay inside the context (or the Dockerfile's directory). A Dockerfile inside the context (decided lexically) must resolve inside it. A `-f` outside the context is allowed, as in Docker.
+  - Image config: ENTRYPOINT, CMD and LABEL are written. `ExposedPorts`, `Healthcheck`, `Volumes` and `ArgsEscaped` are not, because kiln-oci's `ContainerConfig` lacks them (`assemble::UNSUPPORTED_CONFIG_FIELDS`); the CLI warns for EXPOSE, HEALTHCHECK and VOLUME. Dockerfile images (provider `dockerfile`) omit an empty `User` and empty `Labels`, as buildx does; detected and `potter.toml` images are unchanged.
+  - Steps run with umask 0022 on every target (BuildKit's). Cache entries built earlier under a caller umask other than 022 are reused as they are, so a user with another umask can get a stale-mode hit until their cache turns over.
+  - Security: a cache, secret or bind target (and `/etc/resolv.conf` for a networked `ns` step) whose path passes through a symlink in the filesystem below is exit 2, because vmkit resolves mount targets with `root.join` before `pivot_root`. Bind sources never mount a link, nested mounts attach parent first, and mount points are made and removed relative to a directory fd.
+  - `vm`: a build with `RUN --mount=type=bind` is exit 2 (kiln's build mode has no read-only step disks), so `node-bind` is built on `ns` only. Docker inputs, `Write` steps and stage or image copies aren't built ahead inside a VM segment, so each after a `RUN` costs an extra boot.
+  - `CopySource::Target` (a `potter.toml` `copy_from`) keeps its old placement, with no parent-metadata preservation.
+  - The end-to-end test reads the image from the kiln store; there is no `--output oci-layout=`.
+- **Follow-ups for kiln** (its own session):
+  - Read-only step disks in build mode. That unblocks `RUN --mount=type=bind` on `vm` and node-bind sources.
+  - Host-built layers in the middle of a segment (Docker inputs, `Write` and stage copies ahead of a VM's later steps).
+  - `ContainerConfig` fields `ExposedPorts`, `Healthcheck`, `Volumes` and `ArgsEscaped` in kiln-oci, then drop `UNSUPPORTED_CONFIG_FIELDS`.
+- **Follow-ups for vmkit:**
+  - Resolve mount targets inside the root (`openat2` with `RESOLVE_IN_ROOT`), so potter's symlink refusals can be lifted. Today an image whose `/etc/resolv.conf` is a systemd stub symlink can't run networked `ns` steps.
+  - A child-only umask hook in `spawn`; potter now saves and restores the process umask around the spawn under a mutex.
+- **Follow-ups for potter:**
+  - `CopySource::Target` parent metadata.
+  - Git and URL `ADD` sources (P10 still forbids them).
+  - Keep the proxy build args out of cache keys.
+  - Per-instruction Dockerfile line numbers for plan-validation errors.
+  - `--output oci-layout=DIR`.
+  - uid and gid of stage and image bind sources on `ns`.
+  - Minor findings from the task reviews are in `.superpowers/sdd/2026-12-05-potter-p5a-dockerfile/task-*-review.md`.
+- **P5b scope** (from the design doc): a live buildx oracle job in CI, the BuildKit parser corpus, `cargo-fuzz` on the lexer and parser, `ADD <local archive>` (refused with exit 2 naming P5b until then), and the CLI contract handed to the kiln session for `kiln build --builder potter`.
+- **Regenerating snapshots:** `scripts/dockerfile-snapshot.sh fixtures/dockerfile/<name>` writes `expected.linux-{amd64,arm64}.fs` and `.config.json`. It needs Docker with buildx, an OCI-exporting builder (the docker-container driver, or Docker Desktop's containerd store) and binfmt emulation for the platform that isn't the host's. `cargo run -p potter --example dump_bases -- fixtures/dockerfile/<name>/Dockerfile [os/arch]` rewrites `bases.json`, the offline lowering input, from the registry. Bases are pinned by digest in the Dockerfiles; re-pin them and regenerate both together. Anonymous Docker Hub pulls are rate limited, which can fail the network-dependent tests in CI.
+- **Next:** P5b, then P7 (the daemon).
