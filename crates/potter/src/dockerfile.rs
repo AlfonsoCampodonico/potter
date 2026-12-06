@@ -303,6 +303,8 @@ fn unsupported_config_warnings(target: &Target) -> Vec<String> {
                 "ExposedPorts" => (!c.exposed_ports.is_empty(), "EXPOSE"),
                 "Healthcheck" => (c.healthcheck.is_some(), "HEALTHCHECK"),
                 "Volumes" => (!c.volumes.is_empty(), "VOLUME"),
+                // Only ever inherited from a base (and only Windows reads it): nothing to warn about.
+                "ArgsEscaped" => (false, field),
                 _ => (true, field),
             };
             set.then(|| {

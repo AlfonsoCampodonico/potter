@@ -326,7 +326,7 @@ pub fn default_process(processes: &BTreeMap<String, Process>) -> Option<&Process
 
 /// The Docker config fields kiln-oci's `ContainerConfig` cannot carry yet; `image_config` drops
 /// them, and a comparison against buildx's config must leave them out.
-pub const UNSUPPORTED_CONFIG_FIELDS: &[&str] = &["ExposedPorts", "Healthcheck", "Volumes"];
+pub const UNSUPPORTED_CONFIG_FIELDS: &[&str] = &["ArgsEscaped", "ExposedPorts", "Healthcheck", "Volumes"];
 
 /// The OCI config of `image` on `platform`, over a base with `base_env` and `base_labels`. The
 /// labels are inherited, as an image's are, so that a rebase can tell them from the image's own.
@@ -356,12 +356,17 @@ pub fn image_config(
     if image.processes.is_empty() {
         labels.extend(image.config.labels.clone());
     }
+    // An image without processes (a Dockerfile's) leaves an empty user and empty labels out, as
+    // BuildKit does; one with processes keeps writing both, so its config does not change.
+    let docker = image.processes.is_empty();
+    let user = Some(image.config.user.clone()).filter(|u| !docker || !u.is_empty());
+    let labels = Some(labels).filter(|l| !docker || !l.is_empty());
     ImageConfig {
         architecture: platform.architecture.clone(),
         os: platform.os.clone(),
         variant: platform.variant.clone(),
         config: Some(ContainerConfig {
-            user: Some(image.config.user.clone()),
+            user,
             env: Some(env.into_iter().map(|(k, v)| format!("{k}={v}")).collect()),
             entrypoint,
             cmd,
@@ -371,7 +376,7 @@ pub fn image_config(
                     .unwrap_or_else(|| image.config.workdir.clone()),
             ),
             stop_signal: image.config.stop_signal.clone(),
-            labels: Some(labels),
+            labels,
         }),
         rootfs: RootFs {
             fs_type: "layers".into(),
@@ -861,6 +866,27 @@ mod tests {
         let labels = c.labels.unwrap();
         assert_eq!((labels["a"].as_str(), labels["base"].as_str()), ("b", "x"));
         assert!(UNSUPPORTED_CONFIG_FIELDS.contains(&"ExposedPorts"));
+    }
+
+    #[test]
+    fn without_processes_an_empty_user_and_empty_labels_are_left_out() {
+        let mut img = image(&[]);
+        img.config.user = String::new();
+        let none = BTreeMap::new();
+        let c = image_config(&Platform::host(), &none, &none, &img, vec![])
+            .config
+            .unwrap();
+        assert_eq!((c.user, c.labels), (None, None), "as BuildKit writes them");
+        let mut with_web = image(&[("web", &["w"])]);
+        with_web.config.user = String::new();
+        let c = image_config(&Platform::host(), &none, &none, &with_web, vec![])
+            .config
+            .unwrap();
+        assert_eq!(
+            (c.user.as_deref(), c.labels),
+            (Some(""), Some(BTreeMap::new())),
+            "an image with processes keeps both"
+        );
     }
 
     #[test]
