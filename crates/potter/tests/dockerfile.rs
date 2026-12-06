@@ -76,22 +76,14 @@ fn manifest_lines(text: &str) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-/// Whether `path` lies at or under one of `dests` (each an absolute `COPY` destination).
-fn under(path: &str, dests: &[String]) -> bool {
-    dests.iter().any(|d| {
-        let d = d.trim_end_matches('/');
-        d.is_empty() || path == d || path.strip_prefix(d).is_some_and(|rest| rest.starts_with('/'))
-    })
-}
-
 /// `mode` (four octal digits) reduced to its exec bits.
 fn exec_bits(mode: &str) -> String {
     u32::from_str_radix(mode, 8).map_or_else(|_| mode.to_string(), |m| format!("{:03o}", m & 0o111))
 }
 
-/// The differences between two filesystem manifests, entries under `context_dests` compared on their exec
-/// bits only; empty when they agree.
-fn compare_fs(expected: &str, actual: &str, context_dests: &[String]) -> Vec<String> {
+/// The differences between two filesystem manifests, the paths in `relaxed` compared on their exec bits
+/// only; empty when they agree.
+fn compare_fs(expected: &str, actual: &str, relaxed: &BTreeSet<String>) -> Vec<String> {
     let (e, a) = (manifest_lines(expected), manifest_lines(actual));
     let mut out = Vec::new();
     for path in e.keys().chain(a.keys()).collect::<BTreeSet<_>>() {
@@ -101,7 +93,7 @@ fn compare_fs(expected: &str, actual: &str, context_dests: &[String]) -> Vec<Str
             (Some(x), Some(y)) => {
                 let relax = |f: &[String]| -> Vec<String> {
                     let mut f = f.to_vec();
-                    if under(path, context_dests) && f.len() > 1 {
+                    if relaxed.contains(path.as_str()) && f.len() > 1 {
                         f[1] = exec_bits(&f[1]);
                     }
                     f
@@ -152,30 +144,105 @@ fn compare_config(expected: &Value, actual: &Value) -> Vec<String> {
     out
 }
 
-/// Every absolute destination a `COPY` from the context without `--chmod` writes in the image's own chain
-/// (the plan's `inputs` steps without a mode).
-fn context_dests(plan: &Value) -> Vec<String> {
-    plan["targets"]
+/// Every path a `COPY` from the context without `--chmod` places in the image's own chain (the plan's
+/// `inputs` steps without a mode): each source's files under its destination, as Docker copies them (a
+/// directory's contents into the destination, which takes the directory's mode; a file into a
+/// destination ending in `/`, or as the destination). `context` is the build context.
+fn context_paths(plan: &Value, context: &Path) -> BTreeSet<String> {
+    fn walk(dir: &Path, at: &str, out: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = format!("{at}/{}", entry.file_name().to_str().unwrap());
+            if entry.file_type().unwrap().is_dir() {
+                walk(&entry.path(), &path, out);
+            }
+            out.insert(path);
+        }
+    }
+    let mut out = BTreeSet::new();
+    let inputs = plan["targets"]
         .as_array()
         .into_iter()
         .flatten()
         .flat_map(|t| t["build"]["steps"].as_array().into_iter().flatten())
-        .filter(|s| s["kind"] == "inputs" && s["mode"].is_null())
-        .filter_map(|s| s["dest"].as_str().map(str::to_string))
-        .collect()
+        .filter(|s| s["kind"] == "inputs" && s["mode"].is_null());
+    for step in inputs {
+        let dest = step["dest"].as_str().unwrap();
+        let dir = dest.trim_end_matches('/');
+        for source in step["include"].as_array().unwrap() {
+            let source = source.as_str().unwrap();
+            assert!(
+                !source.contains(['*', '?', '[']),
+                "{source}: wildcard sources are not mapped; name the files"
+            );
+            let src = context.join(source);
+            if src.is_dir() {
+                if !dir.is_empty() {
+                    out.insert(dir.to_string());
+                }
+                walk(&src, dir, &mut out);
+            } else if dest.ends_with('/') {
+                let name = src.file_name().unwrap().to_str().unwrap();
+                out.insert(format!("{dir}/{name}"));
+            } else {
+                out.insert(dir.to_string());
+            }
+        }
+    }
+    out
 }
 
 #[test]
 fn comparison_relaxes_context_modes_to_exec_bits_only() {
     let expected = "/app\td\t0755\t0:0\t-\t-\t-\n/app/a\tf\t0644\t0:0\t1\tx\t-\n/etc/x\tf\t0644\t0:0\t1\ty\t-\n";
     let umask = "/app\td\t0775\t0:0\t-\t-\t-\n/app/a\tf\t0664\t0:0\t1\tx\t-\n/etc/x\tf\t0644\t0:0\t1\ty\t-\n";
-    assert!(compare_fs(expected, umask, &["/app/".into()]).is_empty());
+    let relaxed: BTreeSet<String> = ["/app".to_string(), "/app/a".to_string()].into();
+    assert!(compare_fs(expected, umask, &relaxed).is_empty());
     let exec = umask.replace("0664", "0775");
-    assert_eq!(compare_fs(expected, &exec, &["/app/".into()]).len(), 2);
+    assert_eq!(compare_fs(expected, &exec, &relaxed).len(), 2);
     let elsewhere = expected.replace("/etc/x\tf\t0644", "/etc/x\tf\t0664");
-    assert_eq!(compare_fs(expected, &elsewhere, &["/app/".into()]).len(), 2);
-    assert_eq!(compare_fs(expected, umask, &[]).len(), 4);
-    assert_eq!(compare_fs(expected, "", &[]).len(), 3);
+    assert_eq!(compare_fs(expected, &elsewhere, &relaxed).len(), 2);
+    let only_a: BTreeSet<String> = ["/app/a".to_string()].into();
+    assert_eq!(compare_fs(expected, umask, &only_a).len(), 2, "/app is not relaxed");
+    assert_eq!(compare_fs(expected, umask, &BTreeSet::new()).len(), 4);
+    assert_eq!(compare_fs(expected, "", &BTreeSet::new()).len(), 3);
+}
+
+#[test]
+fn context_paths_are_the_copied_files_under_their_destination() {
+    let ctx = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ctx.path().join("public/css")).unwrap();
+    std::fs::write(ctx.path().join("public/index.php"), "").unwrap();
+    std::fs::write(ctx.path().join("public/css/a.css"), "").unwrap();
+    std::fs::write(ctx.path().join("a.txt"), "").unwrap();
+    let inputs = |include: &[&str], dest: &str| serde_json::json!({"kind": "inputs", "include": include, "dest": dest});
+    let plan = |steps: Vec<Value>| serde_json::json!({"targets": [{"build": {"steps": steps}}]});
+    let paths = |steps| context_paths(&plan(steps), ctx.path()).into_iter().collect::<Vec<_>>();
+    assert_eq!(
+        paths(vec![inputs(&["public"], "/var/www/public")]),
+        [
+            "/var/www/public",
+            "/var/www/public/css",
+            "/var/www/public/css/a.css",
+            "/var/www/public/index.php"
+        ]
+    );
+    assert_eq!(paths(vec![inputs(&["a.txt"], "/app/")]), ["/app/a.txt"]);
+    assert_eq!(paths(vec![inputs(&["a.txt"], "/etc/b.txt")]), ["/etc/b.txt"]);
+    assert_eq!(
+        paths(vec![inputs(&["."], "/")]),
+        [
+            "/a.txt",
+            "/public",
+            "/public/css",
+            "/public/css/a.css",
+            "/public/index.php"
+        ],
+        "COPY . / maps the context's files, not the whole tree"
+    );
+    let mut chmod = inputs(&["a.txt"], "/app/");
+    chmod["mode"] = serde_json::json!(0o755);
+    assert!(paths(vec![chmod]).is_empty(), "a --chmod copy is compared exactly");
 }
 
 #[test]
@@ -236,6 +303,15 @@ fn layers_apply_in_order_with_whiteouts_and_opaque_directories() {
         ),
         "{text}"
     );
+}
+
+#[test]
+fn an_unknown_tar_entry_type_is_an_error() {
+    use kiln_erofs::testtar::{Opts, TarBuilder};
+    let mut t = TarBuilder::new();
+    t.entry(b"odd", b'Z', b"", b"", (0, 0), &Opts::default());
+    let err = oci_fs::apply_layer(&mut oci_fs::Tree::new(), t.finish().as_slice()).unwrap_err();
+    assert!(err.to_string().contains("/odd: unsupported tar entry type"), "{err}");
 }
 
 #[cfg(target_os = "linux")]
@@ -371,7 +447,7 @@ mod build {
 
     /// Build fixture `name` and compare it with buildx's snapshot for this platform.
     fn check(name: &str) {
-        let Some((ctx, _dir, manifest, plan)) = build(name) else {
+        let Some((ctx, dir, manifest, plan)) = build(name) else {
             return;
         };
         let tree = oci_fs::filesystem(&manifest, |d| blob(&ctx, d)).unwrap();
@@ -385,7 +461,7 @@ mod build {
             &std::fs::read_to_string(fixture.join(format!("expected.{}.config.json", platform()))).unwrap(),
         )
         .unwrap();
-        let mut diff = compare_fs(&expected_fs, &fs, &context_dests(&plan));
+        let mut diff = compare_fs(&expected_fs, &fs, &context_paths(&plan, dir.path()));
         diff.extend(compare_config(&expected_config, &config));
         assert!(
             diff.is_empty(),

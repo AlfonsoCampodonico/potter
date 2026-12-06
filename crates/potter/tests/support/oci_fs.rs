@@ -138,8 +138,13 @@ pub fn apply_layer(tree: &mut Tree, layer: impl Read) -> std::io::Result<()> {
                 let size = std::io::copy(&mut entry, &mut hasher)?;
                 new.content = Some((size, format!("{:x}", hasher.finalize())));
             }
-            // pax and GNU long-name headers are folded into the entries by the tar crate.
-            _ => continue,
+            // pax and GNU long-name headers are folded into the entries by the tar crate; any other
+            // type would leave the two sides' manifests silently short of the same path.
+            other => {
+                return Err(std::io::Error::other(format!(
+                    "{path}: unsupported tar entry type {other:?}"
+                )));
+            }
         }
         match tree.get(&path) {
             Some(old) if old.kind == 'd' && new.kind == 'd' => {}
