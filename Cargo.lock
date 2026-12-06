@@ -1391,6 +1391,7 @@ dependencies = [
  "kiln-registry",
  "kiln-run",
  "kiln-store",
+ "libc",
  "potter-cache",
  "potter-catalog",
  "potter-config",

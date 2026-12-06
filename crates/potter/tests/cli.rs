@@ -777,3 +777,136 @@ fn an_unknown_stage_is_a_usage_error() {
         .assert()
         .code(2);
 }
+
+impl DfCtx {
+    /// `potter plan -f <file> <ctx>`, for its exit code and stderr.
+    fn plan_with(&self, file: &Path) -> assert_cmd::assert::Assert {
+        self.cmd("plan").arg("-f").arg(file).arg(self.path()).assert()
+    }
+}
+
+fn mkfifo(path: &Path) {
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn non_regular_dockerfiles_and_dockerignores_are_refused() {
+    // A FIFO must neither hang the read nor be read.
+    let cx = DfCtx::new("FROM scratch\n");
+    mkfifo(&cx.path().join("Dockerfile.dockerignore"));
+    cx.plan_with(&cx.dockerfile())
+        .code(2)
+        .stderr(predicate::str::contains("not a regular file"));
+    let cx = DfCtx::new("FROM scratch\n");
+    mkfifo(&cx.path().join("Fifo"));
+    cx.plan_with(&cx.path().join("Fifo"))
+        .code(2)
+        .stderr(predicate::str::contains("not a regular file"));
+    // A directory, named by -f or as a .dockerignore.
+    let cx = DfCtx::new("FROM scratch\n");
+    cx.plan_with(cx.path()).code(2);
+    std::fs::create_dir(cx.path().join(".dockerignore")).unwrap();
+    cx.plan_with(&cx.dockerfile())
+        .code(2)
+        .stderr(predicate::str::contains(".dockerignore"));
+}
+
+#[test]
+fn a_dockerignore_beside_the_dockerfile_may_not_link_out() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret"), "token\n").unwrap();
+    let cx = DfCtx::new("FROM scratch\nCOPY . /src\n");
+    let beside = cx.path().join("Dockerfile.dockerignore");
+    std::os::unix::fs::symlink(outside.path().join("secret"), &beside).unwrap();
+    cx.plan_with(&cx.dockerfile())
+        .code(2)
+        .stderr(predicate::str::contains("a symlink out of the build context"))
+        .stdout(predicate::str::contains("token").not());
+    // One inside the context is followed.
+    std::fs::remove_file(&beside).unwrap();
+    std::fs::write(cx.path().join("ignores"), "inside\n").unwrap();
+    std::os::unix::fs::symlink("ignores", &beside).unwrap();
+    let ex = df_steps(&cx.plan(&[])).iter().find(|s| s["kind"] == "inputs").unwrap()["exclude"].clone();
+    assert!(ex.as_array().unwrap().contains(&"inside".into()), "{ex}");
+}
+
+#[test]
+fn a_dockerfile_in_the_context_may_not_link_out() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+    let cx = DfCtx::new("FROM scratch\n");
+    let link = cx.path().join("Linked");
+    std::os::unix::fs::symlink(outside.path().join("Dockerfile"), &link).unwrap();
+    cx.plan_with(&link)
+        .code(2)
+        .stderr(predicate::str::contains("a symlink out of the build context"));
+}
+
+#[test]
+fn a_dockerfile_named_outside_the_context_is_read() {
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("app.Dockerfile");
+    std::fs::write(&file, "FROM scratch\nCOPY . /src\n").unwrap();
+    std::fs::write(outside.path().join("app.Dockerfile.dockerignore"), "beside\n").unwrap();
+    let cx = DfCtx::new("FROM scratch\n");
+    let out = cx
+        .cmd("plan")
+        .args(["--json", "-f"])
+        .arg(&file)
+        .arg(cx.path())
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let steps = df_steps(&v);
+    let inputs = steps.iter().find(|s| s["kind"] == "inputs").unwrap();
+    assert!(inputs["exclude"].as_array().unwrap().contains(&"beside".into()));
+}
+
+#[test]
+fn path_mistakes_are_usage_errors() {
+    // A dangling context .dockerignore.
+    let cx = DfCtx::new("FROM scratch\n");
+    std::os::unix::fs::symlink("nowhere", cx.path().join(".dockerignore")).unwrap();
+    cx.plan_with(&cx.dockerfile()).code(2);
+    // An unreadable Dockerfile.
+    let cx = DfCtx::new("FROM scratch\n");
+    let mut perms = std::fs::metadata(cx.dockerfile()).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o000);
+    std::fs::set_permissions(cx.dockerfile(), perms).unwrap();
+    if std::fs::read(cx.dockerfile()).is_err() {
+        cx.plan_with(&cx.dockerfile()).code(2);
+    }
+    // A context that does not exist.
+    let cx = DfCtx::new("FROM scratch\n");
+    cx.cmd("plan")
+        .arg("-f")
+        .arg(cx.dockerfile())
+        .arg(cx.path().join("no-such-context"))
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("the build context"));
+}
+
+#[test]
+fn base_resolution_errors_stay_on_one_line() {
+    let cx = DfCtx::new("ARG IMG\nFROM $IMG\n");
+    let out = cx
+        .cmd("plan")
+        .args(["--build-arg", "IMG=bad\nforged: line", "-f"])
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .code(2)
+        .get_output()
+        .stderr
+        .clone();
+    let err = String::from_utf8(out).unwrap();
+    assert!(err.starts_with("error: Dockerfile:2:"), "{err:?}");
+    assert_eq!(err.trim_end().lines().count(), 1, "{err:?}");
+}

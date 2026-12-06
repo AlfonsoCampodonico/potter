@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use kiln_oci::{ImageConfig, Platform};
@@ -62,9 +63,9 @@ pub fn plan_dockerfile(
     platform: &Platform,
     auth: DockerConfig,
 ) -> Result<(Plan, Vec<String>), CliError> {
-    let text = read_bounded(&args.file)?
-        .ok_or_else(|| CliError::new(format!("{}: no such Dockerfile", args.file.display()), 2))?;
-    let dockerignore = dockerignore(&args.file, &args.context)?;
+    let context = canonical_context(&args.context)?;
+    let text = read_dockerfile(&args.file, &context)?;
+    let dockerignore = dockerignore(&args.file, &context)?;
     let opts = LowerOptions {
         name: args.target.clone().unwrap_or_else(|| DEFAULT_TARGET.into()),
         root: ".".into(),
@@ -77,7 +78,8 @@ pub fn plan_dockerfile(
     let df = potter_dockerfile::parse(&text).map_err(|e| dockerfile_error(&e))?;
     let mut configs = BaseConfigs::new();
     for (line, reference) in potter_dockerfile::bases(&df, &opts).map_err(|e| dockerfile_error(&e))? {
-        let failed = |e: potter_exec::BuildError| CliError::new(format!("Dockerfile:{line}: {e}"), e.exit_code());
+        let failed =
+            |e: potter_exec::BuildError| CliError::new(one_line(&format!("Dockerfile:{line}: {e}")), e.exit_code());
         let (digest, config) =
             potter_exec::base::resolve_config(store, &reference, platform, auth.clone()).map_err(failed)?;
         let raw = potter_exec::base::stored_config(store, &digest).map_err(failed)?;
@@ -115,59 +117,98 @@ fn steps(t: &Target) -> impl Iterator<Item = &Step> {
     t.stages.values().chain([&t.build]).flat_map(|c| c.steps.iter())
 }
 
-/// `path` read whole, at most [`MAX_FILE`]; `None` when it does not exist.
-fn read_bounded(path: &Path) -> Result<Option<String>, CliError> {
-    let shown = path.display();
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(CliError::new(format!("{shown}: {e}"), 4)),
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| CliError::new(format!("{shown}: {e}"), 4))?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(CliError::new(format!("{shown}: larger than 1 MiB"), 2));
+/// The build context, canonical: it must be a directory (exit 2 otherwise).
+fn canonical_context(context: &Path) -> Result<PathBuf, CliError> {
+    let shown = context.display();
+    let canonical = context
+        .canonicalize()
+        .map_err(|e| CliError::new(format!("{shown}: the build context: {e}"), 2))?;
+    if !canonical.is_dir() {
+        return Err(CliError::new(
+            format!("{shown}: the build context is not a directory"),
+            2,
+        ));
     }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| CliError::new(format!("{shown}: not UTF-8"), 2))
+    Ok(canonical)
+}
+
+/// The directory `file` sits in, canonical.
+fn canonical_dir(file: &Path) -> Result<PathBuf, CliError> {
+    let dir = match file.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    dir.canonicalize()
+        .map_err(|e| CliError::new(format!("{}: {e}", file.display()), 2))
+}
+
+/// The Dockerfile's text. One named outside the context is read wherever it is (as `docker build -f`
+/// does); one inside it may not link out of the context and its own directory (P8).
+fn read_dockerfile(file: &Path, context: &Path) -> Result<String, CliError> {
+    let dir = canonical_dir(file)?;
+    let roots = match dir.starts_with(context) {
+        true => vec![context.to_path_buf(), dir],
+        false => Vec::new(),
+    };
+    read_bounded(file, &roots)?.ok_or_else(|| CliError::new(format!("{}: no such Dockerfile", file.display()), 2))
 }
 
 /// The `.dockerignore` text: `<Dockerfile>.dockerignore` beside the Dockerfile wins over
-/// `<context>/.dockerignore`. The context's may not link out of the context (P8).
+/// `<context>/.dockerignore`. The first may not link out of the context and the Dockerfile's
+/// directory, the second out of the context (P8).
 fn dockerignore(file: &Path, context: &Path) -> Result<Option<String>, CliError> {
     if let Some(name) = file.file_name() {
         let mut beside = name.to_os_string();
         beside.push(".dockerignore");
-        if let Some(text) = read_bounded(&file.with_file_name(beside))? {
+        let roots = [context.to_path_buf(), canonical_dir(file)?];
+        if let Some(text) = read_bounded(&file.with_file_name(beside), &roots)? {
             return Ok(Some(text));
         }
     }
-    let path = context.join(".dockerignore");
-    match std::fs::symlink_metadata(&path) {
+    read_bounded(&context.join(".dockerignore"), &[context.to_path_buf()])
+}
+
+/// `path` read whole, at most [`MAX_FILE`]; `None` when it does not exist. It must be a regular
+/// file; a symlink must resolve under one of `roots` (any is allowed when `roots` is empty). A path
+/// mistake exits 2; a read that fails part way exits 4.
+fn read_bounded(path: &Path, roots: &[PathBuf]) -> Result<Option<String>, CliError> {
+    let shown = path.display();
+    let refuse = |why: String| CliError::new(format!("{shown}: {why}"), 2);
+    match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(CliError::new(format!("{}: {e}", path.display()), 4)),
+        Err(e) => return Err(refuse(e.to_string())),
         Ok(m) if m.file_type().is_symlink() => {
-            let io = |e: std::io::Error| CliError::new(format!("{}: {e}", path.display()), 4);
-            let inside = path
+            let target = path
                 .canonicalize()
-                .map_err(io)?
-                .starts_with(context.canonicalize().map_err(io)?);
-            if !inside {
-                return Err(CliError::new(
-                    format!(
-                        "{}: a symlink out of the build context, which potter never follows",
-                        path.display()
-                    ),
-                    2,
+                .map_err(|e| refuse(format!("a symlink that does not resolve ({e})")))?;
+            if !roots.is_empty() && !roots.iter().any(|r| target.starts_with(r)) {
+                return Err(refuse(
+                    "a symlink out of the build context, which potter never follows".into(),
                 ));
             }
         }
         Ok(_) => {}
     }
-    read_bounded(&path)
+    // Non-blocking, so that a FIFO swapped in cannot hang the open; regular files ignore it.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| refuse(e.to_string()))?;
+    let meta = file.metadata().map_err(|e| refuse(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(refuse("not a regular file".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| CliError::new(format!("{shown}: {e}"), 4))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(refuse("larger than 1 MiB".into()));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| refuse("not UTF-8".into()))
 }
 
 /// `--build-arg` flags: `KEY=VALUE`, or `KEY` for its value in the environment (left out when

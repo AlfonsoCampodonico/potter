@@ -6,6 +6,7 @@ license.workspace = true
 description = "Build kiln microVM images from source"
 
 [dependencies]
+libc = "0.2.190"
 kiln-run = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "72c82570e6306c9ec2d60ae0473065110a8889d2" }
 kiln-oci = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "72c82570e6306c9ec2d60ae0473065110a8889d2" }
 kiln-registry = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "72c82570e6306c9ec2d60ae0473065110a8889d2" }
