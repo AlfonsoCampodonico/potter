@@ -64,7 +64,7 @@ pub fn plan_dockerfile(
     auth: DockerConfig,
 ) -> Result<(Plan, Vec<String>), CliError> {
     let context = canonical_context(&args.context)?;
-    let inside = lexically_inside(&args.file, &args.context)?;
+    let inside = inside_context(&args.file, &args.context, &context)?;
     let text = read_dockerfile(&args.file, &context, inside)?;
     let dockerignore = dockerignore(&args.file, &context, inside)?;
     let opts = LowerOptions {
@@ -178,6 +178,18 @@ fn lexical(path: &Path) -> Result<PathBuf, CliError> {
 /// Whether the Dockerfile's path, as written, lies in the context (symlinks not followed).
 fn lexically_inside(file: &Path, context: &Path) -> Result<bool, CliError> {
     Ok(lexical(file)?.starts_with(lexical(context)?))
+}
+
+/// Whether the Dockerfile lies in the context however the two paths are spelled: its path as
+/// written under the context as written or under the canonical context (`canonical`), or its
+/// directory, canonical, under the canonical context. Outside only when outside by every measure,
+/// so that a symlinked spelling of either path cannot loosen the P8 roots.
+fn inside_context(file: &Path, context: &Path, canonical: &Path) -> Result<bool, CliError> {
+    if lexically_inside(file, context)? || lexical(file)?.starts_with(canonical) {
+        return Ok(true);
+    }
+    // A directory that does not resolve holds no Dockerfile to read.
+    Ok(canonical_dir(file).is_ok_and(|dir| dir.starts_with(canonical)))
 }
 
 /// Where the Dockerfile and the `.dockerignore` beside it may resolve: under the context when the
@@ -468,6 +480,19 @@ mod tests {
         assert!(lexically_inside(Path::new("/c/link/Dockerfile"), Path::new("/c")).unwrap());
         assert!(!lexically_inside(Path::new("/c/../d/Dockerfile"), Path::new("/c")).unwrap());
         assert!(!lexically_inside(Path::new("/cc/Dockerfile"), Path::new("/c")).unwrap());
+        // However the two paths are spelled: the context through a symlink and the Dockerfile by
+        // its real path, or the other way round.
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canonical = real.canonicalize().unwrap();
+        assert!(inside_context(&real.join("Dockerfile"), &link, &canonical).unwrap());
+        assert!(inside_context(&link.join("Dockerfile"), &real, &canonical).unwrap());
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        assert!(!inside_context(&other.join("Dockerfile"), &link, &canonical).unwrap());
     }
 
     #[test]

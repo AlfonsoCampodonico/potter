@@ -951,3 +951,34 @@ fn a_dockerfile_under_a_symlinked_directory_within_the_context_is_read() {
     let inputs = steps.iter().find(|s| s["kind"] == "inputs").unwrap();
     assert!(inputs["exclude"].as_array().unwrap().contains(&"beside".into()));
 }
+
+#[test]
+fn a_symlinked_context_spelling_does_not_loosen_the_dockerfile_roots() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret"), "token\n").unwrap();
+    let cx = DfCtx::new("FROM scratch\n");
+    std::fs::remove_file(cx.dockerfile()).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("secret"), cx.dockerfile()).unwrap();
+    // The context through a symlink, the Dockerfile by its real path.
+    let spelled = tempfile::tempdir().unwrap();
+    let link = spelled.path().join("ctx");
+    std::os::unix::fs::symlink(cx.path().canonicalize().unwrap(), &link).unwrap();
+    let real = cx.path().canonicalize().unwrap().join("Dockerfile");
+    cx.cmd("plan")
+        .arg("-f")
+        .arg(&real)
+        .arg(&link)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("a symlink out of the build context"))
+        .stderr(predicate::str::contains("token").not());
+    // And the other way round.
+    cx.cmd("plan")
+        .arg("-f")
+        .arg(link.join("Dockerfile"))
+        .arg(cx.path().canonicalize().unwrap())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("a symlink out of the build context"))
+        .stderr(predicate::str::contains("token").not());
+}
