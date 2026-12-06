@@ -106,6 +106,16 @@ fn the_workdir_is_created_and_the_user_applied() {
 }
 
 #[test]
+fn a_step_runs_with_buildkits_umask_whatever_the_callers() {
+    let Some(ctx) = Ctx::new() else { return };
+    let base = ctx.busybox_lower();
+    let before = rustix::process::umask(rustix::fs::Mode::WOTH);
+    let ran = ctx.run(&base, "umask", "/", (0, 0), MINUTE);
+    rustix::process::umask(before);
+    assert_eq!(ran.lines, ["0022"], "{:?}", ran.outcome.tail);
+}
+
+#[test]
 fn undeclared_host_files_are_not_visible() {
     let Some(ctx) = Ctx::new() else { return };
     let base = ctx.busybox_lower();

@@ -289,6 +289,9 @@ impl Drop for MadePoints {
     }
 }
 
+/// The umask a step runs with: BuildKit's (runc's) default, 0022.
+pub const STEP_UMASK: rustix::fs::Mode = rustix::fs::Mode::WGRP.union(rustix::fs::Mode::WOTH);
+
 /// Runs the step to completion (or its timeout).
 pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
     for (source, _) in &r.binds {
@@ -352,6 +355,8 @@ pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
         },
         run_dir: r.run_dir.join("sandbox"),
     };
+    // The step inherits potter's umask; BuildKit runs every step with 0022, whatever the caller's.
+    rustix::process::umask(STEP_UMASK);
     let mut child = sandbox::spawn(&spec, sandbox::Stdio::piped())
         .map_err(|e| BuildError::Infra(format!("starting the step's sandbox: {e}")))?;
     let (tx, rx) = mpsc::channel::<String>();

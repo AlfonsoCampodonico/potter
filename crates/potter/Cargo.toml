@@ -27,7 +27,7 @@ tempfile = "3.27.0"
 [dev-dependencies]
 kiln-erofs = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "72c82570e6306c9ec2d60ae0473065110a8889d2" }
 kiln-image = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "72c82570e6306c9ec2d60ae0473065110a8889d2" }
-rustix = { version = "1.1.5", features = ["fs"] }
+rustix = { version = "1.1.5", features = ["fs", "process"] }
 vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "924ae248ee09d7969bb865085d4b6a19e1736eee" }
 assert_cmd = "2.2.2"
 zstd = "0.14.0"
