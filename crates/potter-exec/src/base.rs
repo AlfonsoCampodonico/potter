@@ -183,6 +183,46 @@ pub fn resolve_base(
     Ok(BaseImage { resolved, repository })
 }
 
+/// The manifest digest of `reference` for `platform` and its config, with both in `store` and no
+/// layer fetched: what a Dockerfile plan needs of a base. [`SCRATCH`] is the empty base, with no
+/// registry asked. Errors exit as [`resolve_base`]'s do.
+pub fn resolve_config(
+    store: &Store,
+    reference: &str,
+    platform: &Platform,
+    auth: DockerConfig,
+) -> Result<(String, ImageConfig), BuildError> {
+    let plan = |e: &dyn std::fmt::Display| BuildError::Plan(format!("the base {reference}: {e}"));
+    let infra = |e: &dyn std::fmt::Display| BuildError::Infra(format!("the base {reference}: {e}"));
+    if reference == SCRATCH {
+        let base = scratch(store, platform)?;
+        return Ok((base.key_digest(), base.resolved.config));
+    }
+    let r = Reference::parse(reference).map_err(|e| plan(&e))?;
+    let client = Client::new(r.registry(), auth).map_err(|e| infra(&e))?;
+    let images =
+        kiln_oci::resolve_registry(store, &client, &r, std::slice::from_ref(platform)).map_err(|e| match &e {
+            OciError::MissingPlatform { .. } => plan(&e),
+            _ => infra(&e),
+        })?;
+    let resolved = images
+        .into_iter()
+        .next()
+        .ok_or_else(|| plan(&format!("no image for {platform}")))?;
+    Ok((resolved.manifest_digest.to_string(), resolved.config))
+}
+
+/// The config JSON of the image `manifest` (`sha256:...`), as stored: for the Docker fields
+/// kiln-oci's [`ImageConfig`] does not carry (`ExposedPorts`, `Healthcheck`, `Volumes`, `OnBuild`).
+pub fn stored_config(store: &Store, manifest: &str) -> Result<serde_json::Value, BuildError> {
+    let infra = |e: &dyn std::fmt::Display| BuildError::Infra(format!("the image {manifest}: {e}"));
+    let digest = Digest::parse(manifest).map_err(|e| infra(&e))?;
+    let m: ImageManifest =
+        serde_json::from_slice(&store.read_metadata(&digest).map_err(|e| infra(&e))?).map_err(|e| infra(&e))?;
+    let bytes = store.read_metadata(&m.config.digest).map_err(|e| infra(&e))?;
+    serde_json::from_slice(&bytes).map_err(|e| infra(&e))
+}
+
 /// The uncompressed tar stream of `layer`, a blob in `store`.
 pub fn layer_reader(store: &Store, layer: &Descriptor) -> Result<Box<dyn Read + Send>, BuildError> {
     let compression = media::layer_compression(&layer.media_type)
@@ -252,6 +292,41 @@ mod tests {
         let wrong = format!("sha256:{}", "0".repeat(64));
         let err = resolve_base(&store, &r, Some(&wrong), &Platform::host(), DockerConfig::anonymous()).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
+    }
+
+    #[test]
+    fn a_config_resolves_without_fetching_layers() {
+        let (reg, _dir) = registry_with_image("1", &[("bin/busybox", b"elf")], &["PATH=/bin", "A=1"], "/srv");
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(store_dir.path()).unwrap();
+        let r = format!("{}/lib/busybox:1", reg.host());
+        let (digest, config) = resolve_config(&store, &r, &Platform::host(), DockerConfig::anonymous()).unwrap();
+        assert_eq!(env_of(&config).get("A").map(String::as_str), Some("1"));
+        let raw = stored_config(&store, &digest).unwrap();
+        assert_eq!(raw["config"]["WorkingDir"], "/srv");
+        let m: ImageManifest =
+            serde_json::from_slice(&store.read_metadata(&Digest::parse(&digest).unwrap()).unwrap()).unwrap();
+        assert!(
+            m.layers.iter().all(|l| !store.has_blob(&l.digest)),
+            "no layer is fetched"
+        );
+        // The same digest a build resolves.
+        let base = resolve_base(&store, &r, None, &Platform::host(), DockerConfig::anonymous()).unwrap();
+        assert_eq!(base.key_digest(), digest);
+        let other = Platform::parse("linux/s390x").unwrap();
+        let err = resolve_config(&store, &r, &other, DockerConfig::anonymous()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let err = resolve_config(&store, "UPPER/Case::x", &Platform::host(), DockerConfig::anonymous()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+    }
+
+    #[test]
+    fn a_scratch_config_asks_no_registry() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Store::open(store_dir.path()).unwrap();
+        let (digest, config) = resolve_config(&store, SCRATCH, &Platform::host(), DockerConfig::anonymous()).unwrap();
+        assert!(config.config.is_none());
+        assert!(stored_config(&store, &digest).is_ok());
     }
 
     #[test]

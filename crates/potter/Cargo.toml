@@ -15,6 +15,7 @@ potter-catalog = { path = "../potter-catalog" }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 potter-config = { path = "../potter-config" }
 potter-detect = { path = "../potter-detect" }
+potter-dockerfile = { path = "../potter-dockerfile" }
 potter-exec = { path = "../potter-exec" }
 potter-supply = { path = "../potter-supply" }
 potter-plan = { path = "../potter-plan" }

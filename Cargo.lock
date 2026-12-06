@@ -1395,6 +1395,7 @@ dependencies = [
  "potter-catalog",
  "potter-config",
  "potter-detect",
+ "potter-dockerfile",
  "potter-exec",
  "potter-plan",
  "potter-supply",

@@ -484,3 +484,296 @@ fn a_rebase_dry_run_needs_no_vm_setup() {
     assert_eq!(with_vm.stderr, without.stderr);
     assert!(!String::from_utf8_lossy(&with_vm.stderr).contains("VM builds need"));
 }
+
+// --- Dockerfile builds (`-f`). No network: every Dockerfile here is `FROM scratch`.
+
+/// A context directory holding `Dockerfile` (with `text`) and a file `a`, plus homes of its own.
+struct DfCtx {
+    dir: tempfile::TempDir,
+}
+
+impl DfCtx {
+    fn new(text: &str) -> DfCtx {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Dockerfile"), text).unwrap();
+        std::fs::write(dir.path().join("a"), "a").unwrap();
+        std::fs::create_dir(dir.path().join(".homes")).unwrap();
+        DfCtx { dir }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn dockerfile(&self) -> PathBuf {
+        self.path().join("Dockerfile")
+    }
+
+    fn cmd(&self, sub: &str) -> Command {
+        let mut c = bare();
+        c.arg(sub)
+            .env("KILN_HOME", self.path().join(".homes/kiln"))
+            .env("POTTER_HOME", self.path().join(".homes/potter"));
+        c
+    }
+
+    /// `potter plan --json -f Dockerfile <ctx> <args>`, which must succeed.
+    fn plan(&self, args: &[&str]) -> serde_json::Value {
+        let out = self
+            .cmd("plan")
+            .args(["--json", "-f"])
+            .arg(self.dockerfile())
+            .args(args)
+            .arg(self.path())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    }
+}
+
+fn df_steps(v: &serde_json::Value) -> Vec<serde_json::Value> {
+    v["targets"][0]["build"]["steps"].as_array().unwrap().clone()
+}
+
+#[test]
+fn plan_dockerfile_scratch() {
+    let cx = DfCtx::new("FROM scratch\nCOPY a /a\nCMD [\"/a\"]\n");
+    let v = cx.plan(&[]);
+    let targets = v["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["name"], "app");
+    assert_eq!(targets[0]["provider"], "dockerfile");
+    let steps = df_steps(&v);
+    assert!(
+        steps.iter().any(|s| s["kind"] == "inputs" && s["layout"] == "docker"),
+        "{steps:?}"
+    );
+    // Human output works on a Dockerfile plan too.
+    cx.cmd("plan")
+        .arg("-f")
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("target app (dockerfile, root .)"));
+}
+
+#[test]
+fn target_name_flag() {
+    let cx = DfCtx::new("FROM scratch\nCOPY a /a\n");
+    assert_eq!(cx.plan(&["--target", "web"])["targets"][0]["name"], "web");
+}
+
+#[test]
+fn stage_without_file_is_usage_error() {
+    for (sub, flag, value) in [
+        ("plan", "--stage", "x"),
+        ("plan", "--build-arg", "A=1"),
+        ("build", "--stage", "x"),
+        ("build", "--build-arg", "A=1"),
+    ] {
+        let mut c = bare();
+        c.arg(sub);
+        if sub == "build" {
+            c.args(["--executor", "ns"]);
+        }
+        c.args([flag, value])
+            .arg(fixture("nestjs"))
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("-f"));
+    }
+}
+
+#[test]
+fn affected_with_file_is_usage_error() {
+    let cx = DfCtx::new("FROM scratch\n");
+    cx.cmd("build")
+        .args(["--executor", "ns", "--affected", "HEAD", "-f"])
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("a Dockerfile build has one target"));
+}
+
+#[test]
+fn build_arg_from_env() {
+    let cx = DfCtx::new("ARG V\nFROM scratch\nARG V\nLABEL v=$V\n");
+    let out = cx
+        .cmd("plan")
+        .env("V", "7")
+        .args(["--json", "--build-arg", "V", "-f"])
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["targets"][0]["image"]["config"]["labels"]["v"], "7");
+    let v = cx.plan(&["--build-arg", "V=8"]);
+    assert_eq!(v["targets"][0]["image"]["config"]["labels"]["v"], "8");
+}
+
+#[test]
+fn dockerignore_beside_dockerfile_wins() {
+    let cx = DfCtx::new("FROM scratch\nCOPY . /src\n");
+    std::fs::write(cx.path().join(".dockerignore"), "from-context\n").unwrap();
+    let excludes = |v: &serde_json::Value| -> Vec<String> {
+        let steps = df_steps(v);
+        let inputs = steps.iter().find(|s| s["kind"] == "inputs").unwrap();
+        serde_json::from_value(inputs["exclude"].clone()).unwrap()
+    };
+    assert!(excludes(&cx.plan(&[])).contains(&"from-context".to_string()));
+    std::fs::write(cx.path().join("Dockerfile.dockerignore"), "beside\n").unwrap();
+    let ex = excludes(&cx.plan(&[]));
+    assert!(ex.contains(&"beside".to_string()), "{ex:?}");
+    assert!(!ex.contains(&"from-context".to_string()), "{ex:?}");
+}
+
+#[test]
+fn a_context_dockerignore_linking_out_of_the_context_is_refused() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("ignore"), "x\n").unwrap();
+    let cx = DfCtx::new("FROM scratch\nCOPY . /src\n");
+    std::os::unix::fs::symlink(outside.path().join("ignore"), cx.path().join(".dockerignore")).unwrap();
+    cx.cmd("plan")
+        .arg("-f")
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(".dockerignore"));
+}
+
+#[test]
+fn dockerfile_errors_name_the_line() {
+    let cx = DfCtx::new("FROM scratch\nADD https://x/y /y\n");
+    cx.cmd("plan")
+        .arg("-f")
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("Dockerfile:2:"));
+}
+
+#[test]
+fn dockerfile_error_text_is_sanitised_onto_one_line() {
+    let cx = DfCtx::new("FROM scratch\nFROB\u{1b}[31m x\n");
+    let out = cx
+        .cmd("plan")
+        .arg("-f")
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .code(2)
+        .get_output()
+        .stderr
+        .clone();
+    let err = String::from_utf8(out).unwrap();
+    assert!(!err.contains('\u{1b}'), "{err:?}");
+    assert!(err.contains("Dockerfile:2:"), "{err:?}");
+    assert_eq!(err.trim_end().lines().count(), 1, "{err:?}");
+}
+
+#[test]
+fn oversized_dockerfile_refused() {
+    let cx = DfCtx::new(&format!("FROM scratch\n#{}\n", "x".repeat(2 << 20)));
+    cx.cmd("plan")
+        .arg("-f")
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("1 MiB"));
+}
+
+#[test]
+fn a_missing_dockerfile_is_a_usage_error() {
+    let cx = DfCtx::new("FROM scratch\n");
+    cx.cmd("plan")
+        .arg("-f")
+        .arg(cx.path().join("Nope"))
+        .arg(cx.path())
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn unsupplied_optional_secret_is_dropped() {
+    let secrets = |v: &serde_json::Value| -> Vec<serde_json::Value> {
+        let steps = df_steps(v);
+        let run = steps.iter().find(|s| s["kind"] == "run").unwrap();
+        run["secrets"].as_array().cloned().unwrap_or_default()
+    };
+    for optional in [
+        "FROM scratch\nRUN --mount=type=secret,id=s true\n",
+        "FROM scratch\nRUN --mount=type=secret,id=s,required=false true\n",
+    ] {
+        let cx = DfCtx::new(optional);
+        assert!(secrets(&cx.plan(&[])).is_empty(), "{optional}");
+    }
+    let cx = DfCtx::new("FROM scratch\nRUN --mount=type=secret,id=s,required=true true\n");
+    assert_eq!(secrets(&cx.plan(&[]))[0]["id"], "s");
+}
+
+/// A required secret no `--secret` supplies fails the build before anything runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unsupplied_required_secret_fails_the_build() {
+    let cx = DfCtx::new("FROM scratch\nRUN --mount=type=secret,id=s,required=true true\n");
+    cx.cmd("build")
+        .args(["--executor", "ns", "-f"])
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("needs the secret s"));
+}
+
+#[test]
+fn unsupported_image_config_fields_warn() {
+    let cx = DfCtx::new("FROM scratch\nEXPOSE 80\nVOLUME /data\n");
+    cx.cmd("plan")
+        .args(["--json", "-f"])
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "warning: EXPOSE is not written to the image config yet",
+        ))
+        .stderr(predicate::str::contains(
+            "warning: VOLUME is not written to the image config yet",
+        ))
+        .stderr(predicate::str::contains("HEALTHCHECK").not());
+}
+
+#[test]
+fn lowering_warnings_are_printed() {
+    let cx = DfCtx::new("FROM scratch\n");
+    cx.cmd("plan")
+        .args(["--json", "--build-arg", "NOPE=1", "-f"])
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning: build arg NOPE is not declared"));
+}
+
+#[test]
+fn an_unknown_stage_is_a_usage_error() {
+    let cx = DfCtx::new("FROM scratch AS one\n");
+    cx.cmd("plan")
+        .args(["--stage", "two", "-f"])
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .code(2);
+}

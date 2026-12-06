@@ -1,5 +1,6 @@
 //! potter: build kiln microVM images from source.
 
+mod dockerfile;
 mod render;
 
 use std::io::ErrorKind;
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use dockerfile::{CliError, DockerfileArgs};
 use potter_detect::{DetectOptions, RepoError, RepoView};
 use potter_plan::sanitize;
 
@@ -37,6 +39,8 @@ enum Cmd {
         /// The most layers each image may have (3-128), over potter.toml's `max_layers`
         #[arg(long, value_parser = max_layers_arg)]
         max_layers: Option<u32>,
+        #[command(flatten)]
+        df: DockerfileFlags,
     },
     /// Build images into the kiln store ($KILN_HOME)
     Build {
@@ -97,6 +101,8 @@ enum Cmd {
         /// Resolve catalog bases against this index (sha256:<hex>) instead of the catalog's current one
         #[arg(long)]
         catalog_index: Option<String>,
+        #[command(flatten)]
+        df: DockerfileFlags,
     },
     /// Swap a built image's run base for a patched one without rebuilding it (spec §16)
     Rebase {
@@ -257,6 +263,68 @@ enum KeyCmd {
     },
 }
 
+/// A Dockerfile build: PATH is its context, and its one target is named by --target (default `app`).
+#[derive(clap::Args, Clone)]
+struct DockerfileFlags {
+    /// Build this Dockerfile instead of planning the repository
+    #[arg(short = 'f', long = "file")]
+    file: Option<PathBuf>,
+    /// The Dockerfile stage to build (default: the last); needs -f
+    #[arg(long)]
+    stage: Option<String>,
+    /// A Dockerfile build arg, KEY=VALUE or KEY for its value in the environment; needs -f
+    #[arg(long = "build-arg")]
+    build_args: Vec<String>,
+}
+
+impl DockerfileFlags {
+    /// The Dockerfile build these flags ask for, if any: `--stage` and `--build-arg` need `-f`.
+    fn args(
+        self,
+        context: &Path,
+        target: Option<String>,
+        secrets: &[String],
+    ) -> Result<Option<DockerfileArgs>, (String, u8)> {
+        let Some(file) = self.file else {
+            let flag = match (&self.stage, self.build_args.is_empty()) {
+                (Some(_), _) => "--stage",
+                (None, false) => "--build-arg",
+                (None, true) => return Ok(None),
+            };
+            return Err((format!("{flag} needs -f <Dockerfile>"), 2));
+        };
+        Ok(Some(DockerfileArgs {
+            file,
+            context: context.to_path_buf(),
+            stage: self.stage,
+            build_args: self.build_args,
+            target,
+            secrets: secrets.to_vec(),
+        }))
+    }
+}
+
+/// The Dockerfile `args` names, planned against the kiln store; its warnings go to stderr.
+fn plan_dockerfile(
+    args: &DockerfileArgs,
+    store: &kiln_store::Store,
+) -> Result<potter_config::PlannedRepo, (String, u8)> {
+    let (plan, warnings) = dockerfile::plan_dockerfile(
+        args,
+        store,
+        &kiln_oci::Platform::host(),
+        kiln_registry::DockerConfig::from_env(),
+    )
+    .map_err(|CliError { message, code }| (message, code))?;
+    for w in warnings {
+        eprintln!("warning: {}", dockerfile::one_line(&w));
+    }
+    Ok(potter_config::PlannedRepo {
+        plan,
+        decisions: Vec::new(),
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ProgressMode {
     Auto,
@@ -327,7 +395,11 @@ fn main() -> ExitCode {
             json,
             explain,
             max_layers,
-        } => plan(&path, target.as_deref(), json, explain, max_layers),
+            df,
+        } => match df.args(&path, target.clone(), &[]) {
+            Ok(df) => plan(&path, target.as_deref(), json, explain, max_layers, df.as_ref()),
+            Err((e, code)) => fail(&e, code),
+        },
         Cmd::Detect { path } => detect(&path),
         Cmd::Catalog { command } => catalog(command),
         Cmd::Rebase {
@@ -380,7 +452,17 @@ fn main() -> ExitCode {
             tenant_key_file,
             max_layers,
             catalog_index,
+            df,
         } => {
+            let df = match build_dockerfile_args(df, &path, &target, &secrets, affected.as_deref()) {
+                Ok(df) => df,
+                Err((e, code)) => return fail(&e, code),
+            };
+            // A Dockerfile build has one target: selecting it is implied.
+            let target = match &df {
+                Some(d) => vec![d.target.clone().unwrap_or_else(|| dockerfile::DEFAULT_TARGET.into())],
+                None => target,
+            };
             let publish = match Publish::check(output.as_deref(), sign_key, builder_id, source_revision, &target) {
                 Ok(p) => p,
                 Err((e, code)) => return fail(&e, code),
@@ -407,11 +489,35 @@ fn main() -> ExitCode {
                 tenant_key,
                 max_layers,
                 catalog_index.as_deref(),
+                df.as_ref(),
             )
         }
         Cmd::Unpack { blob, media_type, dest } => helper(potter_exec::unpack::unpack_blob(&blob, &media_type, &dest)),
         Cmd::Seal { upper, out, skip } => helper(potter_exec::seal::seal_to_file(&upper, &out, &skip)),
     }
+}
+
+/// `-f` and its flags on `potter build`: at most one `--target`, and no `--affected`.
+fn build_dockerfile_args(
+    df: DockerfileFlags,
+    path: &Path,
+    targets: &[String],
+    secrets: &[String],
+    affected: Option<&str>,
+) -> Result<Option<DockerfileArgs>, (String, u8)> {
+    let Some(args) = df.args(path, targets.first().cloned(), secrets)? else {
+        return Ok(None);
+    };
+    if affected.is_some() {
+        return Err((
+            "--affected compares targets of a repository; a Dockerfile build has one target".into(),
+            2,
+        ));
+    }
+    if targets.len() > 1 {
+        return Err(("a Dockerfile build has one target: give at most one --target".into(), 2));
+    }
+    Ok(Some(args))
 }
 
 /// A sandboxed helper's exit: 0, 3 for a violation, 5 for output over its limits, 4 otherwise.
@@ -1067,6 +1173,7 @@ fn build(
     tenant_key_flag: Option<[u8; 32]>,
     max_layers: Option<u32>,
     catalog_index: Option<&str>,
+    dockerfile: Option<&DockerfileArgs>,
 ) -> ExitCode {
     use potter_exec::chain::{BuildCtx, Progress, StepState};
     use serde_json::json;
@@ -1087,9 +1194,15 @@ fn build(
         Ok(b) => b,
         Err(code) => return code,
     };
-    let mut planned = match potter_config::plan_repo(path, None) {
+    let planned = match dockerfile {
+        Some(df) => plan_dockerfile(df, &store),
+        None => {
+            potter_config::plan_repo(path, None).map_err(|e| (e.to_string(), if e.is_infrastructure() { 4 } else { 2 }))
+        }
+    };
+    let mut planned = match planned {
         Ok(p) => p,
-        Err(e) => return fail(&e.to_string(), if e.is_infrastructure() { 4 } else { 2 }),
+        Err((e, code)) => return fail(&e, code),
     };
     // With --affected, the selection shrinks to the targets that changed since the ref. Both
     // sides are compared without --max-layers, which applies to every target alike.
@@ -1133,6 +1246,12 @@ fn build(
         Ok(s) => s,
         Err((e, code)) => return fail(&e, code),
     };
+    // A Dockerfile's required secret is checked before anything runs.
+    if dockerfile.is_some()
+        && let Some(e) = dockerfile::missing_secret(&planned.plan, &secrets.keys().cloned().collect())
+    {
+        return fail(&e.message, e.code);
+    }
     let tenant_key = match tenant_key_flag
         .map(Ok)
         .unwrap_or_else(|| potter_cache::tenant_key(&home, &tenant))
@@ -1311,10 +1430,25 @@ fn build(
     ExitCode::SUCCESS
 }
 
-fn plan(path: &Path, target: Option<&str>, json: bool, explain: bool, max_layers: Option<u32>) -> ExitCode {
-    let mut planned = match potter_config::plan_repo(path, target) {
+fn plan(
+    path: &Path,
+    target: Option<&str>,
+    json: bool,
+    explain: bool,
+    max_layers: Option<u32>,
+    dockerfile: Option<&DockerfileArgs>,
+) -> ExitCode {
+    let planned = match dockerfile {
+        Some(df) => kiln_store::Store::default_root()
+            .and_then(kiln_store::Store::open)
+            .map_err(|e| (e.to_string(), 4))
+            .and_then(|store| plan_dockerfile(df, &store)),
+        None => potter_config::plan_repo(path, target)
+            .map_err(|e| (e.to_string(), if e.is_infrastructure() { 4 } else { 2 })),
+    };
+    let mut planned = match planned {
         Ok(p) => p,
-        Err(e) => return fail(&e.to_string(), if e.is_infrastructure() { 4 } else { 2 }),
+        Err((e, code)) => return fail(&e, code),
     };
     set_max_layers(&mut planned.plan, max_layers);
     if json {
