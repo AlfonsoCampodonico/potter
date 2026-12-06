@@ -910,3 +910,44 @@ fn base_resolution_errors_stay_on_one_line() {
     assert!(err.starts_with("error: Dockerfile:2:"), "{err:?}");
     assert_eq!(err.trim_end().lines().count(), 1, "{err:?}");
 }
+
+#[test]
+fn a_dockerfile_under_a_symlinked_directory_out_of_the_context_is_refused() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+    let cx = DfCtx::new("FROM scratch\n");
+    std::os::unix::fs::symlink(outside.path(), cx.path().join("sub")).unwrap();
+    cx.plan_with(&cx.path().join("sub/Dockerfile"))
+        .code(2)
+        .stderr(predicate::str::contains("a symlink out of the build context"));
+    // Its .dockerignore too, even with the Dockerfile itself inside the context.
+    std::fs::remove_file(cx.path().join("sub")).unwrap();
+    std::fs::create_dir(cx.path().join("sub")).unwrap();
+    std::fs::write(cx.path().join("sub/Dockerfile"), "FROM scratch\n").unwrap();
+    std::fs::write(outside.path().join("secret"), "token\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), cx.path().join("out")).unwrap();
+    std::os::unix::fs::symlink("../out/secret", cx.path().join("sub/Dockerfile.dockerignore")).unwrap();
+    cx.plan_with(&cx.path().join("sub/Dockerfile"))
+        .code(2)
+        .stderr(predicate::str::contains("a symlink out of the build context"));
+}
+
+#[test]
+fn a_dockerfile_under_a_symlinked_directory_within_the_context_is_read() {
+    let cx = DfCtx::new("FROM scratch\n");
+    std::fs::create_dir(cx.path().join("real")).unwrap();
+    std::fs::write(cx.path().join("real/Dockerfile"), "FROM scratch\nCOPY . /src\n").unwrap();
+    std::fs::write(cx.path().join("real/Dockerfile.dockerignore"), "beside\n").unwrap();
+    std::os::unix::fs::symlink("real", cx.path().join("sub")).unwrap();
+    let out = cx
+        .cmd("plan")
+        .args(["--json", "-f"])
+        .arg(cx.path().join("sub/Dockerfile"))
+        .arg(cx.path())
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let steps = df_steps(&v);
+    let inputs = steps.iter().find(|s| s["kind"] == "inputs").unwrap();
+    assert!(inputs["exclude"].as_array().unwrap().contains(&"beside".into()));
+}

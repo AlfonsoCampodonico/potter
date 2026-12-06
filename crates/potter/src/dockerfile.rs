@@ -64,8 +64,9 @@ pub fn plan_dockerfile(
     auth: DockerConfig,
 ) -> Result<(Plan, Vec<String>), CliError> {
     let context = canonical_context(&args.context)?;
-    let text = read_dockerfile(&args.file, &context)?;
-    let dockerignore = dockerignore(&args.file, &context)?;
+    let inside = lexically_inside(&args.file, &args.context)?;
+    let text = read_dockerfile(&args.file, &context, inside)?;
+    let dockerignore = dockerignore(&args.file, &context, inside)?;
     let opts = LowerOptions {
         name: args.target.clone().unwrap_or_else(|| DEFAULT_TARGET.into()),
         root: ".".into(),
@@ -142,25 +143,53 @@ fn canonical_dir(file: &Path) -> Result<PathBuf, CliError> {
         .map_err(|e| CliError::new(format!("{}: {e}", file.display()), 2))
 }
 
-/// The Dockerfile's text. One named outside the context is read wherever it is (as `docker build -f`
-/// does); one inside it may not link out of the context and its own directory (P8).
-fn read_dockerfile(file: &Path, context: &Path) -> Result<String, CliError> {
-    let dir = canonical_dir(file)?;
-    let roots = match dir.starts_with(context) {
-        true => vec![context.to_path_buf(), dir],
-        false => Vec::new(),
-    };
-    read_bounded(file, &roots)?.ok_or_else(|| CliError::new(format!("{}: no such Dockerfile", file.display()), 2))
+/// `path` made absolute against the working directory, with `.` and `..` removed and no symlink
+/// resolved.
+fn lexical(path: &Path) -> Result<PathBuf, CliError> {
+    use std::path::Component;
+    let abs = std::path::absolute(path).map_err(|e| CliError::new(format!("{}: {e}", path.display()), 2))?;
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the Dockerfile's path, as written, lies in the context (symlinks not followed).
+fn lexically_inside(file: &Path, context: &Path) -> Result<bool, CliError> {
+    Ok(lexical(file)?.starts_with(lexical(context)?))
+}
+
+/// Where the Dockerfile and the `.dockerignore` beside it may resolve: under the context when the
+/// Dockerfile is named inside it (any symlink on the way counts); else the Dockerfile anywhere (as
+/// `docker build -f` does) and the `.dockerignore` under the context or the Dockerfile's directory.
+fn roots(file: &Path, context: &Path, inside: bool, dockerignore: bool) -> Result<Vec<PathBuf>, CliError> {
+    Ok(match (inside, dockerignore) {
+        (true, _) => vec![context.to_path_buf()],
+        (false, false) => Vec::new(),
+        (false, true) => vec![context.to_path_buf(), canonical_dir(file)?],
+    })
+}
+
+/// The Dockerfile's text (P8: see [`roots`]).
+fn read_dockerfile(file: &Path, context: &Path, inside: bool) -> Result<String, CliError> {
+    read_bounded(file, &roots(file, context, inside, false)?)?
+        .ok_or_else(|| CliError::new(format!("{}: no such Dockerfile", file.display()), 2))
 }
 
 /// The `.dockerignore` text: `<Dockerfile>.dockerignore` beside the Dockerfile wins over
-/// `<context>/.dockerignore`. The first may not link out of the context and the Dockerfile's
-/// directory, the second out of the context (P8).
-fn dockerignore(file: &Path, context: &Path) -> Result<Option<String>, CliError> {
+/// `<context>/.dockerignore`, which may not resolve out of the context (P8).
+fn dockerignore(file: &Path, context: &Path, inside: bool) -> Result<Option<String>, CliError> {
     if let Some(name) = file.file_name() {
         let mut beside = name.to_os_string();
         beside.push(".dockerignore");
-        let roots = [context.to_path_buf(), canonical_dir(file)?];
+        let roots = roots(file, context, inside, true)?;
         if let Some(text) = read_bounded(&file.with_file_name(beside), &roots)? {
             return Ok(Some(text));
         }
@@ -169,7 +198,8 @@ fn dockerignore(file: &Path, context: &Path) -> Result<Option<String>, CliError>
 }
 
 /// `path` read whole, at most [`MAX_FILE`]; `None` when it does not exist. It must be a regular
-/// file; a symlink must resolve under one of `roots` (any is allowed when `roots` is empty). A path
+/// file that resolves (through any symlink on its path) under one of `roots`, or anywhere when
+/// `roots` is empty. A path
 /// mistake exits 2; a read that fails part way exits 4.
 fn read_bounded(path: &Path, roots: &[PathBuf]) -> Result<Option<String>, CliError> {
     let shown = path.display();
@@ -177,17 +207,17 @@ fn read_bounded(path: &Path, roots: &[PathBuf]) -> Result<Option<String>, CliErr
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(refuse(e.to_string())),
-        Ok(m) if m.file_type().is_symlink() => {
+        Ok(_) if roots.is_empty() => {}
+        Ok(_) => {
             let target = path
                 .canonicalize()
                 .map_err(|e| refuse(format!("a symlink that does not resolve ({e})")))?;
-            if !roots.is_empty() && !roots.iter().any(|r| target.starts_with(r)) {
+            if !roots.iter().any(|r| target.starts_with(r)) {
                 return Err(refuse(
                     "a symlink out of the build context, which potter never follows".into(),
                 ));
             }
         }
-        Ok(_) => {}
     }
     // Non-blocking, so that a FIFO swapped in cannot hang the open; regular files ignore it.
     let file = std::fs::OpenOptions::new()
@@ -414,6 +444,14 @@ mod tests {
         let s = one_line("Dockerfile:2: a\nb\t\u{1b}[31m");
         assert!(s.starts_with("Dockerfile:2: "));
         assert!(!s.contains(['\n', '\t', '\u{1b}']), "{s:?}");
+    }
+
+    #[test]
+    fn inside_the_context_is_decided_without_following_symlinks() {
+        assert!(lexically_inside(Path::new("/c/sub/../Dockerfile"), Path::new("/c/./")).unwrap());
+        assert!(lexically_inside(Path::new("/c/link/Dockerfile"), Path::new("/c")).unwrap());
+        assert!(!lexically_inside(Path::new("/c/../d/Dockerfile"), Path::new("/c")).unwrap());
+        assert!(!lexically_inside(Path::new("/cc/Dockerfile"), Path::new("/c")).unwrap());
     }
 
     #[test]
