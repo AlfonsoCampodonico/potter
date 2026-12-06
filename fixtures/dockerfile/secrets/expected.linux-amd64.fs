@@ -184,8 +184,6 @@
 /opt	d	0755	0:0	-	-	-
 /proc	d	0555	0:0	-	-	-
 /root	d	0700	0:0	-	-	-
-/root/.cache	d	0755	0:0	-	-	-
-/root/.cache/rosetta	d	0755	0:0	-	-	-
 /run	d	0755	0:0	-	-	-
 /run/lock	d	0755	0:0	-	-	-
 /sbin	d	0755	0:0	-	-	-

@@ -36,4 +36,11 @@ for platform in "${platforms[@]}"; do
     tar -xf "$tar" -C "$layout"
     echo "+ oci_snapshot $layout $platform $fixture/expected.$name" >&2
     "$snapshot" "$layout" "$platform" "$fixture/expected.$name"
+    # Docker Desktop's Rosetta emulation leaves /root/.cache/rosetta in every RUN layer of a foreign-arch
+    # build; a native buildx build has no such entry. Drop it, and /root/.cache when nothing else is in it.
+    fs=$fixture/expected.$name.fs
+    awk -F'\t' '$1 ~ /^\/root\/\.cache\/rosetta(\/|$)/ { next }
+        { lines[NR] = $0; path[NR] = $1; if ($1 ~ /^\/root\/\.cache\//) other = 1 }
+        END { for (i = 1; i <= NR; i++) if (i in lines && (path[i] != "/root/.cache" || other)) print lines[i] }' \
+        "$fs" >"$work/fs" && cp "$work/fs" "$fs"
 done

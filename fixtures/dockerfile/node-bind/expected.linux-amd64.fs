@@ -208,8 +208,6 @@
 /opt/yarn-v1.22.22/preinstall.js	f	0644	503:20	2342	4641ced6ee6ee791b97e2f80b0298f5194ab757e1c4a9abb5c359b37d67f922b	-
 /proc	d	0755	0:0	-	-	-
 /root	d	0700	0:0	-	-	-
-/root/.cache	d	0755	0:0	-	-	-
-/root/.cache/rosetta	d	0755	0:0	-	-	-
 /run	d	0755	0:0	-	-	-
 /run/lock	d	0755	0:0	-	-	-
 /sbin	d	0755	0:0	-	-	-
