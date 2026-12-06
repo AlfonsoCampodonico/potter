@@ -982,3 +982,25 @@ fn a_symlinked_context_spelling_does_not_loosen_the_dockerfile_roots() {
         .stderr(predicate::str::contains("a symlink out of the build context"))
         .stderr(predicate::str::contains("token").not());
 }
+
+#[test]
+fn plan_text_shows_stage_chains_and_their_bases() {
+    let cx = DfCtx::new(
+        "FROM scratch AS deps\nCOPY a /a\nFROM deps AS mid\nCOPY a /b\nFROM scratch\nCOPY --from=mid /b /c\n",
+    );
+    let out = cx
+        .cmd("plan")
+        .arg("-f")
+        .arg(cx.dockerfile())
+        .arg(cx.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("  stage deps:\n    base: scratch\n"), "{text}");
+    assert!(text.contains("  stage mid:\n    base: stage deps\n"), "{text}");
+    assert!(text.contains("copy-6"), "{text}");
+    assert!(text.contains("copy-2") && text.contains("copy-4"), "{text}");
+}
