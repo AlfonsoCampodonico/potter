@@ -19,7 +19,7 @@ use crate::merge::{Below, LayerOpen, read_file};
 use crate::ns::{StepRun, mount_points, run_step, wrap};
 use crate::sandboxed::SandboxCtx;
 use crate::seal::seal_in_sandbox;
-use crate::tarball::{epoch, owner};
+use crate::tarball::{epoch, owner, run_user};
 use crate::unpack::ensure_unpacked;
 
 /// The default step timeout (spec §12).
@@ -270,6 +270,23 @@ fn ids(spec: &str, store: &Store, layers: &[LayerRef], what: &str) -> Result<(u6
     };
     let (uid, gid) =
         owner(spec, passwd.as_deref(), group.as_deref()).map_err(|e| BuildError::Plan(format!("{what}: {e}")))?;
+    Ok((uid, gid, passwd))
+}
+
+/// The ids a `RUN` step runs as for `user`, with the image's passwd text: a bare numeric uid takes
+/// its passwd primary gid, or 0 ([`run_user`]).
+fn run_ids(
+    user: &str,
+    store: &Store,
+    layers: &[LayerRef],
+    what: &str,
+) -> Result<(u64, u64, Option<String>), BuildError> {
+    if user.parse::<u64>().is_err() {
+        return ids(user, store, layers, what);
+    }
+    let (passwd, group) = accounts(store, layers)?;
+    let (uid, gid) =
+        run_user(user, passwd.as_deref(), group.as_deref()).map_err(|e| BuildError::Plan(format!("{what}: {e}")))?;
     Ok((uid, gid, passwd))
 }
 
@@ -682,7 +699,7 @@ pub fn run_steps(
                     check_mount_targets(ctx, &sname, &state.layers, &targets)?;
                     let started = Instant::now();
                     let (d, size, upper) = if ctx.executor == ExecutorClass::Vm {
-                        let (uid, gid, passwd) = ids(user, ctx.store, &state.layers, &format!("step {sname}"))?;
+                        let (uid, gid, passwd) = run_ids(user, ctx.store, &state.layers, &format!("step {sname}"))?;
                         if let Some(home) = home_of(passwd.as_deref(), uid) {
                             step_env.entry("HOME".into()).or_insert(home);
                         }
@@ -860,7 +877,7 @@ pub fn run_steps(
                             .rev()
                             .map(|l| l.clone().expect("unpacked above"))
                             .collect();
-                        let (uid, gid, passwd) = ids(user, ctx.store, &state.layers, &format!("step {sname}"))?;
+                        let (uid, gid, passwd) = run_ids(user, ctx.store, &state.layers, &format!("step {sname}"))?;
                         if let Some(home) = home_of(passwd.as_deref(), uid) {
                             step_env.entry("HOME".into()).or_insert(home);
                         }
@@ -1403,6 +1420,34 @@ mod tests {
             binds: vec![],
             timeout_secs: None,
         }
+    }
+
+    #[test]
+    fn a_bare_numeric_run_user_runs_with_its_passwd_group_or_0() {
+        let mut b = tar::Builder::new(Vec::new());
+        let passwd = b"root:x:0:0::/root:/bin/sh\napp:x:1001:50::/app:/bin/sh\n";
+        let mut h = tar::Header::new_ustar();
+        h.set_size(passwd.len() as u64);
+        h.set_mode(0o644);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(0);
+        h.set_cksum();
+        b.append_data(&mut h, "etc/passwd", &passwd[..]).unwrap();
+        let layer = b.into_inner().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = kiln_store::Store::open(dir.path().join("kiln")).unwrap();
+        let d = store.put_bytes(&layer).unwrap();
+        let layers = [LayerRef {
+            descriptor: Descriptor::new(media::OCI_LAYER_TAR, d.clone(), layer.len() as u64),
+            diff_id: d,
+        }];
+        let (uid, gid, passwd) = run_ids("1001", &store, &layers, "x").unwrap();
+        assert_eq!((uid, gid), (1001, 50));
+        assert_eq!(home_of(passwd.as_deref(), uid).as_deref(), Some("/app"));
+        assert_eq!(run_ids("4242", &store, &layers, "x").unwrap().1, 0);
+        assert_eq!(run_ids("4242", &store, &[], "x").unwrap().1, 0);
+        assert_eq!(run_ids("1001:7", &store, &layers, "x").unwrap().1, 7);
     }
 
     #[test]

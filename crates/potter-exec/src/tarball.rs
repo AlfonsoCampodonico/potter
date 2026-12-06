@@ -208,6 +208,24 @@ pub fn owner(spec: &str, passwd: Option<&str>, group: Option<&str>) -> Result<(u
     Ok((uid, gid))
 }
 
+/// The ids a `RUN` step runs as for `spec`. As [`owner`], except that a bare numeric uid takes the
+/// primary gid of that uid in the image's `/etc/passwd`, or 0 when it has none (runc's rule; a COPY
+/// `--chown` owner keeps gid = uid, BuildKit's).
+pub fn run_user(spec: &str, passwd: Option<&str>, group: Option<&str>) -> Result<(u64, u64), String> {
+    match spec.parse::<u64>() {
+        Ok(uid) => Ok((uid, primary_gid(passwd, uid).unwrap_or(0))),
+        Err(_) => owner(spec, passwd, group),
+    }
+}
+
+/// The primary gid of `uid` in passwd(5) text.
+fn primary_gid(passwd: Option<&str>, uid: u64) -> Option<u64> {
+    passwd?.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 4 && f[2].parse::<u64>().ok() == Some(uid)).then(|| f[3].parse().ok())?
+    })
+}
+
 /// `SOURCE_DATE_EPOCH`, or 0: every layer potter writes has this mtime.
 pub fn epoch() -> u64 {
     std::env::var("SOURCE_DATE_EPOCH")
@@ -236,5 +254,20 @@ mod tests {
         assert!(owner("nobody-here", Some(passwd), None).is_err());
         assert!(owner("www-data", None, None).is_err());
         assert!(owner("", None, None).is_err());
+    }
+
+    #[test]
+    fn a_bare_numeric_run_user_takes_its_passwd_group_or_0() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nnode:x:1000:1000::/home/node:/bin/sh\napp:x:1001:50::/app:/bin/sh\n";
+        assert_eq!(run_user("1001", Some(passwd), None), Ok((1001, 50)));
+        assert_eq!(run_user("1000", Some(passwd), None), Ok((1000, 1000)));
+        // Not in passwd, or no passwd at all: group 0, as runc runs it.
+        assert_eq!(run_user("4242", Some(passwd), None), Ok((4242, 0)));
+        assert_eq!(run_user("1001", None, None), Ok((1001, 0)));
+        // A group named, or a user by name: as for an owner.
+        assert_eq!(run_user("1001:7", Some(passwd), None), Ok((1001, 7)));
+        assert_eq!(run_user("node", Some(passwd), None), Ok((1000, 1000)));
+        // An owner keeps gid = uid (BuildKit's --chown rule).
+        assert_eq!(owner("1001", Some(passwd), None), Ok((1001, 1001)));
     }
 }
