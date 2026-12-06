@@ -419,6 +419,32 @@ fn secret_defaults_and_required() {
 }
 
 #[test]
+fn secret_ids_take_upper_case_and_dots() {
+    let l = ok("FROM alpine\nRUN --mount=type=secret,id=GITHUB_TOKEN a\nRUN --mount=type=secret,id=npm.rc b");
+    let r = runs(&l.target.build.steps);
+    let secret = |i: usize| match r[i] {
+        Step::Run { secrets, .. } => secrets[0].clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        secret(0),
+        SecretRef {
+            id: "GITHUB_TOKEN".into(),
+            target: "/run/secrets/GITHUB_TOKEN".into()
+        }
+    );
+    assert_eq!(
+        secret(1),
+        SecretRef {
+            id: "npm.rc".into(),
+            target: "/run/secrets/npm.rc".into()
+        }
+    );
+    let e = err("FROM alpine\nRUN --mount=type=secret,id=a/b x").to_string();
+    assert!(e.contains("[A-Za-z0-9._-]"), "{e}");
+}
+
+#[test]
 fn bind_from_stage_and_image() {
     let l = ok("FROM alpine AS deps\nRUN x\nFROM alpine\n\
                 RUN --mount=from=deps,source=/out,target=/deps --mount=type=bind,from=nginx:1,target=/n true");

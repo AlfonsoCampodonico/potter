@@ -211,10 +211,10 @@ impl Lowerer<'_> {
                         ));
                     }
                 };
-                if !potter_plan::is_name(&id) {
+                if !potter_plan::is_secret_id(&id) {
                     return Err(LowerError::at(
                         line,
-                        format!("secret id {id:?} must match [a-z0-9._-]{{1,64}}"),
+                        format!("secret id {id:?} must match [A-Za-z0-9._-]{{1,64}}"),
                     ));
                 }
                 let target = match target_raw {
