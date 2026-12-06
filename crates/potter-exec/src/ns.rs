@@ -292,6 +292,21 @@ impl Drop for MadePoints {
 /// The umask a step runs with: BuildKit's (runc's) default, 0022.
 pub const STEP_UMASK: rustix::fs::Mode = rustix::fs::Mode::WGRP.union(rustix::fs::Mode::WOTH);
 
+/// Serialises [`spawn_with_step_umask`]: the umask is the process's, so two spawns must not interleave
+/// their set and restore.
+static UMASK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Starts the step's sandbox with [`STEP_UMASK`], which the child inherits, whatever the caller's:
+/// BuildKit runs every step with 0022. vmkit's spawn has no pre-exec hook, so the process umask is
+/// set around it and restored as soon as it returns.
+fn spawn_with_step_umask(spec: &Spec) -> Result<sandbox::Sandbox, BuildError> {
+    let _held = UMASK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let caller = rustix::process::umask(STEP_UMASK);
+    let spawned = sandbox::spawn(spec, sandbox::Stdio::piped());
+    rustix::process::umask(caller);
+    spawned.map_err(|e| BuildError::Infra(format!("starting the step's sandbox: {e}")))
+}
+
 /// Runs the step to completion (or its timeout).
 pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
     for (source, _) in &r.binds {
@@ -355,10 +370,7 @@ pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
         },
         run_dir: r.run_dir.join("sandbox"),
     };
-    // The step inherits potter's umask; BuildKit runs every step with 0022, whatever the caller's.
-    rustix::process::umask(STEP_UMASK);
-    let mut child = sandbox::spawn(&spec, sandbox::Stdio::piped())
-        .map_err(|e| BuildError::Infra(format!("starting the step's sandbox: {e}")))?;
+    let mut child = spawn_with_step_umask(&spec)?;
     let (tx, rx) = mpsc::channel::<String>();
     let readers: Vec<_> = [
         child.stdout().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),

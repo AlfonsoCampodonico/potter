@@ -105,14 +105,25 @@ fn the_workdir_is_created_and_the_user_applied() {
     );
 }
 
+/// Puts the umask back when dropped, a failed assertion included.
+struct RestoreUmask(rustix::fs::Mode);
+
+impl Drop for RestoreUmask {
+    fn drop(&mut self) {
+        rustix::process::umask(self.0);
+    }
+}
+
 #[test]
 fn a_step_runs_with_buildkits_umask_whatever_the_callers() {
     let Some(ctx) = Ctx::new() else { return };
     let base = ctx.busybox_lower();
-    let before = rustix::process::umask(rustix::fs::Mode::WOTH);
+    let _restore = RestoreUmask(rustix::process::umask(rustix::fs::Mode::WOTH));
     let ran = ctx.run(&base, "umask", "/", (0, 0), MINUTE);
-    rustix::process::umask(before);
     assert_eq!(ran.lines, ["0022"], "{:?}", ran.outcome.tail);
+    // potter's own umask is the caller's again once the step has started.
+    let now = rustix::process::umask(rustix::fs::Mode::WOTH);
+    assert_eq!(now, rustix::fs::Mode::WOTH);
 }
 
 #[test]

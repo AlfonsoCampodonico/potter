@@ -212,6 +212,7 @@ Deferred minors:
   - A typed guest-violation error from `BuildVm::run_step` (D4). Until then a guest can pick exit 3 or 4 through `InitFailed` text that contains a matched phrase, and through console output that kiln appends as the console tail to an error potter classifies by text (`GUEST_VIOLATIONS` matches anywhere in the message).
   - Pin a kernel and publish a kiln-init, by digest, so potter can fetch both and make `vm` the default executor (D11, D12).
   - A `max_devices` that reports the VMM's raw available devices; potter reads `capabilities().available_devices()` and caps it itself (D14), because kiln's `max_devices(vmm, net)` already subtracts the fixed devices.
+- ns steps now always run with umask 0022 (BuildKit's), whatever potter's own; cache entries built earlier under a caller umask other than 022 are reused as they are.
 - kiln-oci's `ContainerConfig` lacks `ExposedPorts`, `Healthcheck` and `Volumes`, and `ArgsEscaped` (inherited from bases such as php and node); potter drops them from Dockerfile images (`assemble::UNSUPPORTED_CONFIG_FIELDS`).
 - **Follow-ups for potter:**
   - `services`: kiln 72c8257 includes M3d, so the refusal in `check_supported` can go; a milestone of its own.
