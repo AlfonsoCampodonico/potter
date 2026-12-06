@@ -301,10 +301,27 @@ static UMASK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// set around it and restored as soon as it returns.
 fn spawn_with_step_umask(spec: &Spec) -> Result<sandbox::Sandbox, BuildError> {
     let _held = UMASK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let caller = rustix::process::umask(STEP_UMASK);
-    let spawned = sandbox::spawn(spec, sandbox::Stdio::piped());
-    rustix::process::umask(caller);
+    let spawned = {
+        let _umask = UmaskSet::new(STEP_UMASK);
+        sandbox::spawn(spec, sandbox::Stdio::piped())
+    };
     spawned.map_err(|e| BuildError::Infra(format!("starting the step's sandbox: {e}")))
+}
+
+/// The process umask set to a value until dropped, then the caller's again: also when what runs
+/// in between panics.
+struct UmaskSet(rustix::fs::Mode);
+
+impl UmaskSet {
+    fn new(mask: rustix::fs::Mode) -> Self {
+        UmaskSet(rustix::process::umask(mask))
+    }
+}
+
+impl Drop for UmaskSet {
+    fn drop(&mut self) {
+        rustix::process::umask(self.0);
+    }
 }
 
 /// Runs the step to completion (or its timeout).
@@ -443,6 +460,40 @@ pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_callers_umask_comes_back_after_a_panic() {
+        // The umask is the process's: changing it here would race the other tests that make
+        // files, so the check runs in a child process of this test binary.
+        const CHILD: &str = "POTTER_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let caller = rustix::fs::Mode::from_raw_mode(0o077);
+            rustix::process::umask(caller);
+            let unwound = std::panic::catch_unwind(|| {
+                let _umask = UmaskSet::new(STEP_UMASK);
+                panic!("spawn panicked");
+            });
+            assert!(unwound.is_err());
+            let now = rustix::process::umask(caller);
+            assert_eq!(now.bits(), 0o077, "the umask after the panic");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ns::tests::the_callers_umask_comes_back_after_a_panic",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     fn targets(mounts: &[Mount]) -> Vec<String> {
         mounts
