@@ -260,7 +260,7 @@ fn glob_matches(map: &BTreeMap<String, Node>, pattern: &str) -> Result<Vec<Strin
         return Ok(Vec::new());
     };
     let rest = &parts[first..];
-    let matcher = GlobBuilder::new(&rest.join("/"))
+    let matcher = GlobBuilder::new(&crate::inputs::go_glob(&rest.join("/")))
         .literal_separator(true)
         .build()
         .map_err(|e| BuildError::Plan(format!("copy_from: the path {pattern:?} is not a valid pattern: {e}")))?
@@ -1179,6 +1179,22 @@ mod tests {
         assert!(copy(&libs(), &["/out/*.dll"], "/lib/", None, None).unwrap().is_empty());
         let err = copy(&libs(), &["/out/a.dll"], "/lib/", None, None).unwrap_err();
         assert!(matches!(err, BuildError::Plan(_)), "{err}");
+    }
+
+    #[test]
+    fn copy_from_glob_braces_are_literal() {
+        // Go's `filepath.Match` has no alternation: `{a,b}` is the text itself.
+        let o = Opts::default().mode(0o755);
+        let mut t = TarBuilder::new();
+        t.dir("out", &o)
+            .file("out/a.so", b"a", &o)
+            .file("out/b.so", b"b", &o)
+            .file("out/x{a,b}.so", b"x", &o);
+        let layers = vec![layer(t.finish())];
+        let out = copy(&layers, &["/out/*{a,b}.so"], "/lib/", None, None).unwrap();
+        assert_eq!(paths(&out), ["lib", "lib/x{a,b}.so"]);
+        let out = copy(&layers, &["/o*/{a,b}.so"], "/lib/", None, None).unwrap();
+        assert!(out.is_empty(), "{:?}", paths(&out));
     }
 
     #[test]

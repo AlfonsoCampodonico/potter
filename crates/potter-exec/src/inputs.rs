@@ -454,27 +454,33 @@ fn is_wildcard(component: &str) -> bool {
 /// A `COPY` source component as a glob: braces outside a class are literal, as in Go's
 /// `filepath.Match`.
 fn component_glob(component: &str) -> Result<GlobMatcher, BuildError> {
-    let mut pattern = String::new();
+    glob(&go_glob(component))
+}
+
+/// A Go `filepath.Match` pattern in globset syntax: braces outside a class are literal there
+/// (globset would read `{a,b}` as alternation).
+pub(crate) fn go_glob(pattern: &str) -> String {
+    let mut out = String::new();
     let mut class = false;
-    for c in component.chars() {
+    for c in pattern.chars() {
         match c {
             '[' if !class => {
                 class = true;
-                pattern.push(c);
+                out.push(c);
             }
             ']' if class => {
                 class = false;
-                pattern.push(c);
+                out.push(c);
             }
             '{' | '}' if !class => {
-                pattern.push('[');
-                pattern.push(c);
-                pattern.push(']');
+                out.push('[');
+                out.push(c);
+                out.push(']');
             }
-            c => pattern.push(c),
+            c => out.push(c),
         }
     }
-    glob(&pattern)
+    out
 }
 
 /// `rel` in the context with every symlink on the way followed, as `COPY` follows its sources,
