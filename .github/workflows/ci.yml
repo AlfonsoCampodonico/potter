@@ -54,6 +54,11 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - run: sudo apt-get update && sudo apt-get install -y uidmap busybox-static passt nftables jq flex bison bc libelf-dev libssl-dev
+      - name: Upstream nameservers in /etc/resolv.conf
+        # The runner's /etc/resolv.conf names only systemd-resolved's stub, 127.0.0.53. Ubuntu 24.04's
+        # passt (0.0~git20240220) does not forward a guest's DNS to a loopback nameserver under
+        # --no-map-gw, so a step with egress resolves nothing; passt 2026 does. Name the upstream servers.
+        run: sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf && grep ^nameserver /etc/resolv.conf
       - name: A subordinate id range for the runner user
         run: |
           grep -q "^$USER:" /etc/subuid || echo "$USER:200000:65536" | sudo tee -a /etc/subuid
