@@ -30,7 +30,13 @@ fn inputs_digests(t: &Target, repo: &Path) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for step in &t.build.steps {
         if let Step::Inputs {
-            include, exclude, dest, ..
+            include,
+            exclude,
+            dest,
+            layout,
+            ignore,
+            mode,
+            ..
         } = step
         {
             let spec = InputsSpec {
@@ -40,6 +46,11 @@ fn inputs_digests(t: &Target, repo: &Path) -> Option<Vec<String>> {
                 dest,
                 owner: (0, 0),
                 epoch: 0,
+                layout: *layout,
+                ignore: *ignore,
+                mode: *mode,
+                below: &crate::merge::Below::empty(),
+                literal: false,
             };
             let (h, _) = build_inputs(&spec, Hashing(kiln_store::Hasher::new())).ok()?;
             out.push(h.0.finish().to_string());
@@ -110,6 +121,9 @@ mod tests {
             exclude: vec![],
             dest: "/app".into(),
             owner: "0:0".into(),
+            layout: Default::default(),
+            ignore: Default::default(),
+            mode: None,
         }];
         steps.extend(extra);
         Target {
@@ -117,6 +131,7 @@ mod tests {
             root: root.into(),
             platform: None,
             provider: "none".into(),
+            stages: Default::default(),
             build: Chain {
                 base: base.clone(),
                 steps,

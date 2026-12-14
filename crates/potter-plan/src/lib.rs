@@ -17,4 +17,4 @@ pub use explain::{Decision, Origin};
 pub use ir::*;
 pub use sanitize::sanitize;
 pub use schema::json_schema;
-pub use validate::{is_name, is_relative_path, validate};
+pub use validate::{is_name, is_relative_path, is_secret_id, validate};

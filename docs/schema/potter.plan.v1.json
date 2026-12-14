@@ -83,6 +83,84 @@
         }
       ]
     },
+    "Bind": {
+      "description": "A read-only mount for one `run` step (`RUN --mount=type=bind`).",
+      "type": "object",
+      "properties": {
+        "exclude": {
+          "description": "For `context`, the `.dockerignore` patterns left out of the mount (its matching rules).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "from": {
+          "$ref": "#/$defs/BindSource"
+        },
+        "source": {
+          "description": "Relative to the target root for `context`; absolute in the source filesystem otherwise.",
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from",
+        "source",
+        "target"
+      ]
+    },
+    "BindSource": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "context"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "stage": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "stage"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "image": {
+              "type": "object",
+              "properties": {
+                "digest": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "reference": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "reference"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "image"
+          ]
+        }
+      ]
+    },
     "CacheMount": {
       "type": "object",
       "properties": {
@@ -196,6 +274,34 @@
           "required": [
             "target"
           ]
+        },
+        {
+          "description": "`COPY --from=<image>`, resolved like `Base::Oci`.",
+          "type": "object",
+          "properties": {
+            "image": {
+              "type": "object",
+              "properties": {
+                "digest": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "reference": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "reference"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "image"
+          ]
         }
       ]
     },
@@ -233,6 +339,13 @@
           "format": "uint32",
           "minimum": 0
         },
+        "name_in_dir": {
+          "description": "In a write step, the name the file takes inside `path` when `path` is a directory below\n(`COPY <<EOF /etc` puts `/etc/EOF`, as `COPY` puts a file into a directory).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
           "type": "string"
         }
@@ -242,6 +355,78 @@
         "path",
         "content",
         "mode"
+      ]
+    },
+    "Healthcheck": {
+      "description": "The OCI/Docker `Healthcheck` config; durations in nanoseconds.",
+      "type": "object",
+      "properties": {
+        "interval_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "retries": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start_interval_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "start_period_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "test": {
+          "description": "`[\"NONE\"]`, `[\"CMD\", arg…]` or `[\"CMD-SHELL\", command]`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "test"
+      ]
+    },
+    "IgnoreRules": {
+      "description": "Which ignore rules an `inputs` step (and a context bind) applies.",
+      "oneOf": [
+        {
+          "description": "potter's default excludes plus `.potterignore`, then `exclude`.",
+          "type": "string",
+          "const": "potter"
+        },
+        {
+          "description": "Only `exclude`, matched with `.dockerignore` rules (`!` re-includes).",
+          "type": "string",
+          "const": "docker"
+        }
       ]
     },
     "Image": {
@@ -311,12 +496,48 @@
     "ImageConfig": {
       "type": "object",
       "properties": {
+        "cmd": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "entrypoint": {
+          "description": "When set (with `cmd`), the OCI config's `Entrypoint` comes from here, not from a process.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "env": {
           "type": "object",
           "additionalProperties": {
             "type": "string"
           },
           "default": {}
+        },
+        "exposed_ports": {
+          "description": "Each `\"<port>/<tcp|udp|sctp>\"`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "healthcheck": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Healthcheck"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "labels": {
           "type": "object",
@@ -343,6 +564,12 @@
         "user": {
           "type": "string"
         },
+        "volumes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "workdir": {
           "type": "string"
         }
@@ -351,6 +578,21 @@
       "required": [
         "workdir",
         "user"
+      ]
+    },
+    "InputsLayout": {
+      "description": "How an `inputs` step places its sources under `dest`.",
+      "oneOf": [
+        {
+          "description": "Every matched file keeps its path relative to the target root.",
+          "type": "string",
+          "const": "tree"
+        },
+        {
+          "description": "As `COPY` places them: a file goes to `dest` (or inside it when `dest` ends in `/` or\nthere are several sources), a directory's contents go to `dest`, and each match of a\nwildcard is placed as its own source.",
+          "type": "string",
+          "const": "docker"
+        }
       ]
     },
     "Process": {
@@ -483,6 +725,9 @@
                 "type": "string"
               }
             },
+            "ignore": {
+              "$ref": "#/$defs/IgnoreRules"
+            },
             "include": {
               "type": "array",
               "items": {
@@ -492,6 +737,18 @@
             "kind": {
               "type": "string",
               "const": "inputs"
+            },
+            "layout": {
+              "$ref": "#/$defs/InputsLayout"
+            },
+            "mode": {
+              "description": "Applied to every copied entry (`COPY --chmod`).",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
             },
             "name": {
               "type": "string"
@@ -512,6 +769,13 @@
         {
           "type": "object",
           "properties": {
+            "binds": {
+              "description": "Read-only mounts visible to this step only.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Bind"
+              }
+            },
             "cache_mounts": {
               "type": "array",
               "default": [],
@@ -685,6 +949,42 @@
             "kind",
             "name"
           ]
+        },
+        {
+          "description": "A host-built layer of directories and inline files (`COPY <<EOF`, `WORKDIR`).",
+          "type": "object",
+          "properties": {
+            "dirs": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "files": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/GeneratedFile"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "write"
+            },
+            "name": {
+              "type": "string"
+            },
+            "owner": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "name",
+            "owner"
+          ]
         }
       ]
     },
@@ -713,6 +1013,13 @@
         "root": {
           "description": "Relative to the repository root; \".\" is the root itself.",
           "type": "string"
+        },
+        "stages": {
+          "description": "Named chains that `Base::Stage`, `CopySource::Stage` and `BindSource::Stage` refer to,\nwithin this target (a Dockerfile's stages: `\"0\"`, `\"1\"`, … or their lowercased names).",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Chain"
+          }
         }
       },
       "additionalProperties": false,

@@ -28,6 +28,10 @@ fn summary(step: &Step) -> String {
         Step::CopyFrom { paths, .. } => paths.join(" "),
         Step::Apt { packages, .. } => packages.join(" "),
         Step::Meta { .. } => String::new(),
+        Step::Write { dirs, files, .. } => {
+            let paths = dirs.iter().chain(files.iter().map(|f| &f.path));
+            paths.map(String::as_str).collect::<Vec<_>>().join(" ")
+        }
     }
 }
 
@@ -35,6 +39,15 @@ pub fn plan(p: &PlannedRepo) -> String {
     let mut s = String::new();
     for t in &p.plan.targets {
         writeln!(s, "target {} ({}, root {})", t.name, t.provider, t.root).unwrap();
+        // The stages the build chain uses (a Dockerfile's), each with its base and steps.
+        for (name, chain) in &t.stages {
+            writeln!(s, "  stage {name}:").unwrap();
+            writeln!(s, "    base: {}", base(&chain.base)).unwrap();
+            writeln!(s, "    steps:").unwrap();
+            for st in &chain.steps {
+                writeln!(s, "      {:<8} {:<18} {}", st.kind(), st.name(), summary(st)).unwrap();
+            }
+        }
         writeln!(s, "  build base: {}", base(&t.build.base)).unwrap();
         writeln!(s, "  steps:").unwrap();
         for st in &t.build.steps {

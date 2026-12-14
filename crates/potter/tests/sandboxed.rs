@@ -105,6 +105,27 @@ fn the_workdir_is_created_and_the_user_applied() {
     );
 }
 
+/// Puts the umask back when dropped, a failed assertion included.
+struct RestoreUmask(rustix::fs::Mode);
+
+impl Drop for RestoreUmask {
+    fn drop(&mut self) {
+        rustix::process::umask(self.0);
+    }
+}
+
+#[test]
+fn a_step_runs_with_buildkits_umask_whatever_the_callers() {
+    let Some(ctx) = Ctx::new() else { return };
+    let base = ctx.busybox_lower();
+    let _restore = RestoreUmask(rustix::process::umask(rustix::fs::Mode::WOTH));
+    let ran = ctx.run(&base, "umask", "/", (0, 0), MINUTE);
+    assert_eq!(ran.lines, ["0022"], "{:?}", ran.outcome.tail);
+    // potter's own umask is the caller's again once the step has started.
+    let now = rustix::process::umask(rustix::fs::Mode::WOTH);
+    assert_eq!(now, rustix::fs::Mode::WOTH);
+}
+
 #[test]
 fn undeclared_host_files_are_not_visible() {
     let Some(ctx) = Ctx::new() else { return };
@@ -140,6 +161,9 @@ fn inputs(name: &str, include: &[&str], dest: &str) -> potter_plan::Step {
         exclude: vec![],
         dest: dest.into(),
         owner: "0:0".into(),
+        layout: Default::default(),
+        ignore: Default::default(),
+        mode: None,
     }
 }
 
@@ -153,6 +177,7 @@ fn run(name: &str, script: &str) -> potter_plan::Step {
         network: false,
         cache_mounts: vec![],
         secrets: vec![],
+        binds: vec![],
         timeout_secs: None,
     }
 }
@@ -187,6 +212,182 @@ fn a_chain_runs_then_hits_and_undeclared_changes_keep_every_key() {
     assert_eq!(first.layers, second.layers);
     std::fs::write(repo.path().join("src/a.txt"), "b").unwrap();
     assert_eq!(ctx.chain(&target, repo.path()).unwrap().executed, 1);
+}
+
+/// A target on `base` whose stages are `stages` (name, base stage or `None` for `base`, steps).
+fn staged(
+    ctx: &Ctx,
+    base: &str,
+    stages: &[(&str, Option<&str>, Vec<potter_plan::Step>)],
+    build_base: Option<&str>,
+    steps: Vec<potter_plan::Step>,
+) -> potter_plan::Target {
+    let on = |stage: Option<&str>| match stage {
+        Some(name) => potter_plan::Base::Stage { name: name.into() },
+        None => potter_plan::Base::Oci {
+            reference: base.into(),
+            digest: None,
+        },
+    };
+    let mut target = ctx.target(base, steps);
+    target.build.base = on(build_base);
+    target.image.base = target.build.base.clone();
+    for (name, stage_base, steps) in stages {
+        target.stages.insert(
+            name.to_string(),
+            potter_plan::Chain {
+                base: on(*stage_base),
+                steps: steps.clone(),
+            },
+        );
+    }
+    target
+}
+
+fn copy_stage(name: &str, stage: &str, paths: &[&str], dest: &str) -> potter_plan::Step {
+    potter_plan::Step::CopyFrom {
+        name: name.into(),
+        from: potter_plan::CopySource::Stage(stage.into()),
+        paths: paths.iter().map(|p| p.to_string()).collect(),
+        dest: dest.into(),
+        owner: "0:0".into(),
+        mode: None,
+    }
+}
+
+#[test]
+fn stage_base_stacks_layers() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let repo = repo(&[]);
+    let target = staged(
+        &ctx,
+        &base,
+        &[("s", None, vec![run("x", "echo x > /x")])],
+        Some("s"),
+        vec![run("check", "test -f /x && test ! -e /y && echo y > /y")],
+    );
+    let state = ctx.chain(&target, repo.path()).unwrap();
+    // busybox, the stage's step, the build chain's step.
+    assert_eq!(state.layers.len(), 3);
+    assert!(ctx.layer_paths(&state.layers[1]).contains(&"x".to_string()));
+    assert!(ctx.layer_paths(&state.layers[2]).contains(&"y".to_string()));
+    assert_eq!(state.executed, 1, "the stage's step runs in the stage's chain");
+}
+
+#[test]
+fn stage_results_are_cached() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let repo = repo(&[]);
+    let target = staged(
+        &ctx,
+        &base,
+        &[
+            ("a", None, vec![run("make-a", "mkdir -p /out && echo a > /out/a")]),
+            ("b", Some("a"), vec![run("make-b", "rm /out/a && echo b > /out/b")]),
+            ("unused", None, vec![run("never", "exit 1")]),
+        ],
+        None,
+        vec![
+            copy_stage("pick", "b", &["/out"], "/app"),
+            run("check", "test -f /app/b && test ! -e /app/a"),
+        ],
+    );
+    let (first, events) = ctx.chain_events(&target, repo.path());
+    first.unwrap();
+    let ran: Vec<(&str, &str)> = events
+        .iter()
+        .filter(|(_, _, s)| matches!(s, potter_exec::chain::StepState::Done { .. }))
+        .map(|(t, s, _)| (t.as_str(), s.as_str()))
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            ("stage a of target app", "make-a"),
+            ("stage b of target app", "make-b"),
+            ("app", "check"),
+        ]
+    );
+    let (second, events) = ctx.chain_events(&target, repo.path());
+    second.unwrap();
+    let hits: Vec<(&str, &str)> = events.iter().map(|(t, s, _)| (t.as_str(), s.as_str())).collect();
+    assert_eq!(hits, ran, "every step of every stage reports once");
+    assert!(
+        events
+            .iter()
+            .all(|(_, _, s)| *s == potter_exec::chain::StepState::Cached),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_bind_is_seen_read_only_and_left_out_of_the_layer() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let repo = repo(&[("go.mod", "module x\n"), ("main.go", "package main\n")]);
+    let mut step = run(
+        "bound",
+        "cat /src/go.mod && grep -q 'module x' /src/go.mod && ! touch /src/go.mod && test ! -e /src/main.go \
+         && echo ok > /done",
+    );
+    if let potter_plan::Step::Run { binds, .. } = &mut step {
+        binds.push(potter_plan::Bind {
+            from: potter_plan::BindSource::Context,
+            source: "go.mod".into(),
+            target: "/src/go.mod".into(),
+            exclude: vec![],
+        });
+    }
+    let target = ctx.target(&base, vec![step]);
+    let state = ctx.chain(&target, repo.path()).unwrap();
+    let paths = ctx.layer_paths(state.layers.last().unwrap());
+    assert!(paths.contains(&"done".to_string()), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.starts_with("src")), "{paths:?}");
+    // Editing the bound file reruns the step; editing another file does not.
+    std::fs::write(repo.path().join("main.go"), "package other\n").unwrap();
+    assert_eq!(ctx.chain(&target, repo.path()).unwrap().executed, 0);
+    std::fs::write(repo.path().join("go.mod"), "module x // edited\n").unwrap();
+    assert_eq!(ctx.chain(&target, repo.path()).unwrap().executed, 1);
+}
+
+/// A cache inside a read-only bind and two nested binds listed deeper first all attach, parents
+/// first, and nothing of the mount points reaches the layer.
+#[test]
+fn nested_mounts_attach_parents_first() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let repo = repo(&[("go.mod", "module x\n"), ("lib/a.txt", "a")]);
+    let bind = |source: &str, target: &str| potter_plan::Bind {
+        from: potter_plan::BindSource::Context,
+        source: source.into(),
+        target: target.into(),
+        exclude: vec![],
+    };
+    let mut step = run(
+        "nested",
+        "echo built > /app/target/out && test -f /app/go.mod && ! touch /app/new \
+         && test -f /src/a.txt && grep -q 'module x' /src/go.mod && echo ok > /done",
+    );
+    if let potter_plan::Step::Run {
+        binds, cache_mounts, ..
+    } = &mut step
+    {
+        cache_mounts.push(potter_plan::CacheMount {
+            id: "target".into(),
+            target: "/app/target".into(),
+            sharing: Default::default(),
+        });
+        binds.extend([bind(".", "/app"), bind("go.mod", "/src/go.mod"), bind("lib", "/src")]);
+    }
+    let target = ctx.target(&base, vec![step]);
+    let state = ctx.chain(&target, repo.path()).unwrap();
+    let paths = ctx.layer_paths(state.layers.last().unwrap());
+    assert!(paths.contains(&"done".to_string()), "{paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.starts_with("app") || p.starts_with("src")),
+        "{paths:?}"
+    );
 }
 
 #[test]
@@ -249,6 +450,7 @@ fn a_target_assembles_into_a_kiln_image() {
         path: "/etc/app.conf".into(),
         content: "x=1\n".into(),
         mode: 0o640,
+        name_in_dir: None,
     });
     target.image.config = potter_plan::ImageConfig::new("/app", "1000:1000");
     target.image.config.env.insert("B".into(), "2".into());

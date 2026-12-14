@@ -7,6 +7,7 @@ pub mod apt;
 pub mod assemble;
 pub mod attest;
 pub mod base;
+mod binds;
 pub mod catalog_build;
 pub mod chain;
 pub mod composite;
@@ -28,5 +29,6 @@ pub mod tarball;
 mod testing;
 pub mod unpack;
 pub mod vm;
+pub mod write;
 
 pub use error::{BuildError, RefusedBy};

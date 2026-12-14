@@ -86,6 +86,7 @@ pub(crate) fn install(name: &str, script: String) -> Step {
         network: true,
         cache_mounts: vec![],
         secrets: vec![],
+        binds: vec![],
         timeout_secs: None,
     }
 }
@@ -271,6 +272,7 @@ pub fn lower_step(step: &Step) -> Step {
                 network,
                 cache_mounts,
                 secrets,
+                binds,
                 timeout_secs,
                 ..
             } = install(name, apt_install(&packages.join(" ")))
@@ -286,6 +288,7 @@ pub fn lower_step(step: &Step) -> Step {
                 network,
                 cache_mounts,
                 secrets,
+                binds,
                 timeout_secs,
             }
         }
@@ -487,6 +490,7 @@ mod tests {
             network: true,
             cache_mounts: vec![],
             secrets: vec![],
+            binds: vec![],
             timeout_secs: None,
         };
         assert_eq!(lower_step(&run), run);

@@ -1035,6 +1035,7 @@ checksum = "b67d3d2e287e4b86c10b3f3b641033d1f89b74bdb39d05f34952e2b9a6fe21cd"
 dependencies = [
  "console",
  "once_cell",
+ "serde",
  "similar",
  "tempfile",
 ]
@@ -1385,16 +1386,19 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "ed25519-dalek",
+ "flate2",
  "kiln-erofs",
  "kiln-image",
  "kiln-oci",
  "kiln-registry",
  "kiln-run",
  "kiln-store",
+ "libc",
  "potter-cache",
  "potter-catalog",
  "potter-config",
  "potter-detect",
+ "potter-dockerfile",
  "potter-exec",
  "potter-plan",
  "potter-supply",
@@ -1466,6 +1470,16 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "potter-dockerfile"
+version = "0.1.0"
+dependencies = [
+ "insta",
+ "potter-plan",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

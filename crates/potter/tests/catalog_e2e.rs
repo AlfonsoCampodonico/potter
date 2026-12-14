@@ -156,6 +156,7 @@ fn run_in(ctx: &Ctx, image: &str, process: &[String], script: &str) -> (bool, Ve
         network: false,
         cache_mounts: vec![],
         secrets: vec![],
+        binds: vec![],
         timeout: Duration::from_secs(180),
         run_dir: runs.join("run"),
         keep_whole: vec![],

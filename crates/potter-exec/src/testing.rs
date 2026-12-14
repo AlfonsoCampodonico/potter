@@ -36,14 +36,29 @@ pub fn registry_with_image(
         }
         tar.file(path, data, &o);
     }
-    let raw = tar.finish();
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    gz.write_all(&raw).unwrap();
-    let layer = TestLayer {
-        media_type: media::OCI_LAYER_GZIP.into(),
-        blob: gz.finish().unwrap(),
-        diff_id: Digest::of(&raw),
-    };
+    registry_with_layers(tag, &[tar.finish()], env, workdir)
+}
+
+/// An image for the host platform, tagged `tag`, of the layer tars `layers` (bottom first, each
+/// gzip-compressed), served by a fresh registry.
+pub fn registry_with_layers(
+    tag: &str,
+    layers: &[Vec<u8>],
+    env: &[&str],
+    workdir: &str,
+) -> (TestRegistry, tempfile::TempDir) {
+    let layers: Vec<TestLayer> = layers
+        .iter()
+        .map(|raw| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(raw).unwrap();
+            TestLayer {
+                media_type: media::OCI_LAYER_GZIP.into(),
+                blob: gz.finish().unwrap(),
+                diff_id: Digest::of(raw),
+            }
+        })
+        .collect();
     let dir = tempfile::tempdir().unwrap();
     let mut layout = LayoutBuilder::new(dir.path());
     let config = ContainerConfig {
@@ -51,7 +66,7 @@ pub fn registry_with_image(
         working_dir: Some(workdir.to_string()),
         ..Default::default()
     };
-    let image = layout.image(&Platform::host(), &[layer], config);
+    let image = layout.image(&Platform::host(), &layers, config);
     layout.add(image, Some(tag));
     let path = layout.finish();
     (TestRegistry::serve_layout(&path, Config::default()), dir)

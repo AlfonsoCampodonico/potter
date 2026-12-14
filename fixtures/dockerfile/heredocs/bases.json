@@ -1,0 +1,39 @@
+{
+  "python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e": {
+    "cmd": [
+      "python3"
+    ],
+    "digest": "sha256:d76f585fb0d5107dd47143da5e61554fd9cae656a30f3470f815cb8475769b6a",
+    "entrypoint": null,
+    "env": [
+      [
+        "PATH",
+        "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      ],
+      [
+        "LANG",
+        "C.UTF-8"
+      ],
+      [
+        "GPG_KEY",
+        "7169605F62C751356D054A26A821E680E5FA6305"
+      ],
+      [
+        "PYTHON_VERSION",
+        "3.13.18"
+      ],
+      [
+        "PYTHON_SHA256",
+        "abb0102e6d4ae027509bcb82327d9dd85515b44a3ba8ad538cfc5e9847029f68"
+      ]
+    ],
+    "exposed_ports": [],
+    "healthcheck": null,
+    "labels": {},
+    "onbuild": [],
+    "stop_signal": null,
+    "user": null,
+    "volumes": [],
+    "workdir": "/"
+  }
+}

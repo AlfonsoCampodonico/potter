@@ -1,0 +1,13 @@
+{
+  "architecture": "arm64",
+  "config": {
+    "Entrypoint": [
+      "/hello"
+    ],
+    "Env": [
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    ],
+    "WorkingDir": "/"
+  },
+  "os": "linux"
+}

@@ -1,0 +1,161 @@
+---
+source: crates/potter-dockerfile/tests/lower.rs
+expression: l.target
+---
+{
+  "name": "app",
+  "root": ".",
+  "provider": "dockerfile",
+  "stages": {
+    "vendor": {
+      "base": {
+        "kind": "oci",
+        "reference": "composer:2@sha256:5b2137f112f939a92788ceb5e55f54859d9dbf467a44037cf7760bdda949f365",
+        "digest": "sha256:00c34bf107ea859ce808b598ac1edad6ad3879136fc4425c8c8ab3cfb45b1b83"
+      },
+      "steps": [
+        {
+          "kind": "write",
+          "name": "workdir-3",
+          "dirs": [
+            "/app"
+          ],
+          "files": [],
+          "owner": "0:0"
+        },
+        {
+          "kind": "inputs",
+          "name": "copy-4",
+          "include": [
+            "composer.json",
+            "composer.lock"
+          ],
+          "exclude": [],
+          "dest": "/app/",
+          "owner": "0:0",
+          "layout": "docker",
+          "ignore": "docker"
+        },
+        {
+          "kind": "run",
+          "name": "run-5",
+          "command": {
+            "shell": "composer install --no-dev --no-scripts --no-interaction --no-progress"
+          },
+          "env": {
+            "COMPOSER_ALLOW_SUPERUSER": "1",
+            "COMPOSER_HOME": "/tmp",
+            "COMPOSER_VERSION": "2.11.3",
+            "GPG_KEYS": "1198C0117593497A5EC5C199286AF1F9897469DC 49D9AF6BC72A80D6691719C8AA23F5BE9C7097D4 D95C03BC702BE9515344AE3374E44BC9067701A5",
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "PHPIZE_DEPS": "autoconf \t\tdpkg-dev dpkg \t\tfile \t\tg++ \t\tgcc \t\tlibc-dev \t\tmake \t\tpkgconf \t\tre2c",
+            "PHP_ASC_URL": "https://www.php.net/distributions/php-8.5.13.tar.xz.asc",
+            "PHP_CFLAGS": "-fstack-protector-strong -fpic -fpie -O2 -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64",
+            "PHP_CPPFLAGS": "-fstack-protector-strong -fpic -fpie -O2 -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64",
+            "PHP_INI_DIR": "/usr/local/etc/php",
+            "PHP_LDFLAGS": "-Wl,-O1 -pie",
+            "PHP_SHA256": "607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f",
+            "PHP_URL": "https://www.php.net/distributions/php-8.5.13.tar.xz",
+            "PHP_VERSION": "8.5.13"
+          },
+          "workdir": "/app",
+          "user": "0",
+          "network": true,
+          "cache_mounts": [
+            {
+              "id": "tmp-cache",
+              "target": "/tmp/cache",
+              "sharing": "exclusive"
+            }
+          ],
+          "secrets": []
+        }
+      ]
+    }
+  },
+  "build": {
+    "base": {
+      "kind": "oci",
+      "reference": "php:8.4-cli@sha256:150f2510d8d74a01a9dffa2fcaf1ec59050b9b8d6cf5c29ffa32b668f4fa0f01",
+      "digest": "sha256:87a911012bbab838509cab230518a83504289868f75d39c855f38030033fa5f3"
+    },
+    "steps": [
+      {
+        "kind": "write",
+        "name": "workdir-8",
+        "dirs": [
+          "/var/www"
+        ],
+        "files": [],
+        "owner": "0:0"
+      },
+      {
+        "kind": "copy_from",
+        "name": "copy-9",
+        "from": {
+          "stage": "vendor"
+        },
+        "paths": [
+          "/app"
+        ],
+        "dest": "/var/www",
+        "owner": "www-data:www-data"
+      },
+      {
+        "kind": "inputs",
+        "name": "copy-10",
+        "include": [
+          "public"
+        ],
+        "exclude": [],
+        "dest": "/var/www/public",
+        "owner": "www-data:www-data",
+        "layout": "docker",
+        "ignore": "docker"
+      }
+    ]
+  },
+  "image": {
+    "base": {
+      "kind": "oci",
+      "reference": "php:8.4-cli@sha256:150f2510d8d74a01a9dffa2fcaf1ec59050b9b8d6cf5c29ffa32b668f4fa0f01",
+      "digest": "sha256:87a911012bbab838509cab230518a83504289868f75d39c855f38030033fa5f3"
+    },
+    "runtime_steps": [],
+    "export": [],
+    "files": [],
+    "config": {
+      "env": {
+        "GPG_KEYS": "AFD8691FDAEDF03BDF6E460563F15A9B715376CA 9D7F99A0CB8F05C8A6958D6256A97AF7600A39A6 0616E93D95AF471243E26761770426E17EBBB3DD",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PHPIZE_DEPS": "autoconf \t\tdpkg-dev \t\tfile \t\tg++ \t\tgcc \t\tlibc-dev \t\tmake \t\tpkg-config \t\tre2c",
+        "PHP_ASC_URL": "https://www.php.net/distributions/php-8.4.28.tar.xz.asc",
+        "PHP_CFLAGS": "-fstack-protector-strong -fpic -fpie -O2 -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64",
+        "PHP_CPPFLAGS": "-fstack-protector-strong -fpic -fpie -O2 -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64",
+        "PHP_INI_DIR": "/usr/local/etc/php",
+        "PHP_LDFLAGS": "-Wl,-O1 -pie",
+        "PHP_SHA256": "0c8ec360e5dd8154f270b2fd50cd44ecc824e6ee39c85f911312b80d4daecd72",
+        "PHP_URL": "https://www.php.net/distributions/php-8.4.28.tar.xz",
+        "PHP_VERSION": "8.4.28"
+      },
+      "workdir": "/var/www",
+      "user": "",
+      "labels": {},
+      "entrypoint": [
+        "docker-php-entrypoint"
+      ],
+      "cmd": [
+        "php",
+        "-S",
+        "0.0.0.0:8000",
+        "-t",
+        "public"
+      ],
+      "exposed_ports": [
+        "8000/tcp"
+      ]
+    },
+    "processes": {},
+    "services": {}
+  }
+}

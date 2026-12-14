@@ -1,0 +1,3 @@
+/bin	d	0755	0:0	-	-	-
+/bin/README	f	0755	0:0	63	7cdd2abead726e382525eb81e2fb97e28fd3b5d91d0ec94a857b7bbce7e8a534	-
+/bin/hello	f	0755	0:0	35	04840a600e12efcd1bd4fb221b454b9c02b78b19a80db4a17e911ba6c88914d4	-

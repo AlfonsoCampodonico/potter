@@ -361,6 +361,7 @@ pub(crate) fn build_php(
                 path: php_config::NGINX_PATH.into(),
                 content: php_config::nginx(port, &docroot_abs),
                 mode: 0o644,
+                name_in_dir: None,
             });
             php_config::NGINX_PATH.to_string()
         }
@@ -377,6 +378,7 @@ pub(crate) fn build_php(
                 path: php_config::FPM_PATH.into(),
                 content: php_config::fpm(),
                 mode: 0o644,
+                name_in_dir: None,
             });
             php_config::FPM_PATH.to_string()
         }

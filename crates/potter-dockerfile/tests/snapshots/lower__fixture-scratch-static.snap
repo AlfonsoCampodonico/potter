@@ -1,0 +1,69 @@
+---
+source: crates/potter-dockerfile/tests/lower.rs
+expression: l.target
+---
+{
+  "name": "app",
+  "root": ".",
+  "provider": "dockerfile",
+  "build": {
+    "base": {
+      "kind": "oci",
+      "reference": "scratch"
+    },
+    "steps": [
+      {
+        "kind": "inputs",
+        "name": "copy-3",
+        "include": [
+          "bin"
+        ],
+        "exclude": [],
+        "dest": "/bin",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker",
+        "mode": 493
+      }
+    ]
+  },
+  "image": {
+    "base": {
+      "kind": "oci",
+      "reference": "scratch"
+    },
+    "runtime_steps": [],
+    "export": [],
+    "files": [],
+    "config": {
+      "env": {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      },
+      "workdir": "/",
+      "user": "",
+      "labels": {
+        "dev.potter.fixture": "dockerfile",
+        "org.opencontainers.image.title": "scratch-static"
+      },
+      "stop_signal": "SIGTERM",
+      "entrypoint": [
+        "/bin/hello"
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "/bin/hello",
+          "--health"
+        ],
+        "interval_ns": 30000000000,
+        "timeout_ns": 3000000000,
+        "retries": 2
+      },
+      "volumes": [
+        "/data"
+      ]
+    },
+    "processes": {},
+    "services": {}
+  }
+}

@@ -38,6 +38,13 @@ jobs:
         env:
           VMKIT_SANDBOX: /usr/local/bin/vmkit-sandbox
           POTTER_REQUIRE_SANDBOX_TESTS: "1"
+      # The Dockerfile fixtures against their buildx snapshots; the bases come from Docker Hub.
+      - run: cargo test -p potter --test dockerfile
+        env:
+          VMKIT_SANDBOX: /usr/local/bin/vmkit-sandbox
+          POTTER_REQUIRE_SANDBOX_TESTS: "1"
+          POTTER_REQUIRE_DOCKERFILE_TESTS: "1"
+          POTTER_TEST_NETWORK: "1"
   # VM builds end to end: kiln build mode on Firecracker, x86_64 KVM (hosted arm64 runners have no
   # /dev/kvm; aarch64 runs in the Lima VM). kiln-init and vmkit come from the pinned revs.
   vm-x86_64:
@@ -79,8 +86,10 @@ jobs:
         # About half the CPUs: every test boots its own VMs. The egress test is opt-in and needs a
         # host that serves plain HTTP. KILN_KEEP_RUN_DIR keeps every kiln run directory (console,
         # VMM log, run.json) for the step below; potter's own scratch is gone with each test.
+        # vm-tests.sh also builds the Dockerfile fixtures with --executor vm.
         env:
           POTTER_TEST_NETWORK: "1"
+          POTTER_REQUIRE_DOCKERFILE_TESTS: "1"
           POTTER_TEST_EGRESS_HOST: captive.apple.com
           KILN_KEEP_RUN_DIR: "1"
         run: |

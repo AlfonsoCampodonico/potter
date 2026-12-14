@@ -1,0 +1,21 @@
+{
+  "architecture": "arm64",
+  "config": {
+    "ArgsEscaped": true,
+    "Cmd": [
+      "node",
+      "index.js"
+    ],
+    "Entrypoint": [
+      "docker-entrypoint.sh"
+    ],
+    "Env": [
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "NODE_VERSION=22.23.5",
+      "YARN_VERSION=1.22.22"
+    ],
+    "User": "node",
+    "WorkingDir": "/app"
+  },
+  "os": "linux"
+}
