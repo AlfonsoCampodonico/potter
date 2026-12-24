@@ -50,7 +50,7 @@ pub fn assign(previous: Option<&Index>, built: Vec<Entry>, created: String) -> R
             None => Outcome::New,
         };
         if outcome != Outcome::Kept {
-            if let Some(old) = previous.and_then(|p| p.by_digest(&e.digest)) {
+            if let Some(old) = previous.and_then(|p| p.by_digest_on(&e.digest, e.arch)) {
                 return Err(BuildError::Plan(format!(
                     "{} {} built the layer {}, which the previous catalog already lists as {} {} \
                      and something supersedes",
@@ -334,15 +334,60 @@ mod tests {
         let mut mixed = build(Arch::X86_64, 2);
         mixed.entries.push(on(Arch::Aarch64, entry("node", "26", 5)));
         plan(merge(Some(&previous), &[mixed], time()), "both x86_64 and aarch64");
-        // Both arches' builds made the same layer.
+        // Both arches' builds made one digest, but do not agree about the layer.
+        let mut other = build(Arch::Aarch64, 2);
+        other.entries[1].version = "26.9".into();
         plan(
-            merge(
-                Some(&previous),
-                &[build(Arch::X86_64, 2), build(Arch::Aarch64, 2)],
-                time(),
-            ),
+            merge(Some(&previous), &[build(Arch::X86_64, 2), other], time()),
             "duplicate digest",
         );
+    }
+
+    #[test]
+    fn a_layer_that_is_the_same_on_both_arches_is_listed_for_each() {
+        let build = |previous: Option<&Index>, arch, n| {
+            assign(previous, vec![on(arch, entry("pipenv", "2026", n))], time())
+                .unwrap()
+                .index
+        };
+        let first = merge(
+            None,
+            &[build(None, Arch::X86_64, 1), build(None, Arch::Aarch64, 1)],
+            time(),
+        )
+        .unwrap();
+        let listed = |i: &Index| i.current().map(|e| (e.arch, e.digest.clone())).collect::<Vec<_>>();
+        assert_eq!(listed(&first), [(Arch::X86_64, d(1)), (Arch::Aarch64, d(1))]);
+
+        // Rebuilt on both: each new entry supersedes its own arch's.
+        let next = merge(
+            Some(&first),
+            &[
+                build(Some(&first), Arch::X86_64, 2),
+                build(Some(&first), Arch::Aarch64, 2),
+            ],
+            time(),
+        )
+        .unwrap();
+        assert_eq!(listed(&next), [(Arch::X86_64, d(2)), (Arch::Aarch64, d(2))]);
+        // Changed on one arch only, then again the same on both.
+        let one = merge(
+            Some(&first),
+            &[
+                build(Some(&first), Arch::X86_64, 2),
+                build(Some(&first), Arch::Aarch64, 1),
+            ],
+            time(),
+        )
+        .unwrap();
+        assert_eq!(listed(&one), [(Arch::Aarch64, d(1)), (Arch::X86_64, d(2))]);
+        let both = merge(
+            Some(&one),
+            &[build(Some(&one), Arch::X86_64, 2), build(Some(&one), Arch::Aarch64, 2)],
+            time(),
+        )
+        .unwrap();
+        assert_eq!(listed(&both), [(Arch::X86_64, d(2)), (Arch::Aarch64, d(2))]);
     }
 
     #[test]

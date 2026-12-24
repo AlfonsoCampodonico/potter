@@ -72,6 +72,8 @@ The index JSON is canonical (JCS), at most 8 MiB and 10,000 entries:
 - A rebuilt layer gets a new entry whose `supersedes` names the digest it replaces, for the same
   name, line and arch. Superseded entries stay listed and resolvable by digest; resolution picks,
   within a line, the entry nothing supersedes.
+- A layer without machine code can come out byte for byte the same on both architectures. It is
+  then listed once for each, stored once, and superseded on each architecture separately.
 - `fixes` lists advisory ids the superseding entry fixes (see [Advisories](#advisories-fixes)).
 - `env` is applied bottom first over the composite's config: `PATH` entries are prepended, other
   variables override.
@@ -93,7 +95,8 @@ index before using it, and fails closed:
    Check its `artifactType`, its single layer's media type and size, and that it is signed.
 2. Fetch the index blob by digest and check its SHA-256.
 3. Check the signature against a trusted key, before parsing the index.
-4. Parse the index, refusing unknown fields, bad digests and duplicates.
+4. Parse the index, refusing unknown fields, bad digests and duplicates: a digest listed twice for
+   one architecture, or by entries that disagree about the layer.
 5. Refuse an index whose `serial` is lower than the highest serial already verified for this
    location (kept in `$POTTER_HOME/catalog/<location id>/serial`) unless it is pinned with
    `--catalog-index sha256:<hex>`. A pinned index must still verify.

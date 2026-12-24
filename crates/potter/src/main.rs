@@ -1824,7 +1824,7 @@ fn run_catalog(command: CatalogCmd) -> Result<(), (String, u8)> {
                 index
                     .entries
                     .iter()
-                    .find(|n| n.supersedes.as_deref() == Some(&e.digest))
+                    .find(|n| n.arch == e.arch && n.supersedes.as_deref() == Some(&e.digest))
             };
             let rows: Vec<(&Entry, Option<&Entry>)> = match all {
                 true => index.entries.iter().map(|e| (e, successor(e))).collect(),
@@ -1900,24 +1900,36 @@ fn run_catalog(command: CatalogCmd) -> Result<(), (String, u8)> {
         CatalogCmd::Affected { what, json } => {
             let mut rows: Vec<(&Entry, Option<String>)> = Vec::new();
             if what.starts_with("sha256:") {
-                let target = index
-                    .by_digest(&what)
-                    .ok_or_else(|| (format!("the catalog has no entry with digest {what}"), 2))?;
-                let mut seen = std::collections::BTreeSet::from([target.digest.as_str()]);
-                let mut at = target;
-                while let Some(older) = at.supersedes.as_deref().and_then(|d| index.by_digest(d)) {
-                    if !seen.insert(older.digest.as_str()) {
-                        break;
-                    }
-                    rows.push((older, Some("superseded".into())));
-                    at = older;
+                // One entry per architecture that has the layer, each with its own history.
+                let targets: Vec<&Entry> = index.entries.iter().filter(|e| e.digest == what).collect();
+                if targets.is_empty() {
+                    return Err((format!("the catalog has no entry with digest {what}"), 2));
                 }
-                let mut frontier = vec![target.digest.as_str()];
-                while let Some(d) = frontier.pop() {
-                    for newer in index.entries.iter().filter(|e| e.supersedes.as_deref() == Some(d)) {
-                        if seen.insert(newer.digest.as_str()) {
-                            rows.push((newer, Some("supersedes".into())));
-                            frontier.push(newer.digest.as_str());
+                for target in targets {
+                    let mut seen = std::collections::BTreeSet::from([target.digest.as_str()]);
+                    let mut at = target;
+                    while let Some(older) = at
+                        .supersedes
+                        .as_deref()
+                        .and_then(|d| index.by_digest_on(d, target.arch))
+                    {
+                        if !seen.insert(older.digest.as_str()) {
+                            break;
+                        }
+                        rows.push((older, Some("superseded".into())));
+                        at = older;
+                    }
+                    let mut frontier = vec![target.digest.as_str()];
+                    while let Some(d) = frontier.pop() {
+                        for newer in index
+                            .entries
+                            .iter()
+                            .filter(|e| e.arch == target.arch && e.supersedes.as_deref() == Some(d))
+                        {
+                            if seen.insert(newer.digest.as_str()) {
+                                rows.push((newer, Some("supersedes".into())));
+                                frontier.push(newer.digest.as_str());
+                            }
                         }
                     }
                 }
