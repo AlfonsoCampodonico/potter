@@ -21,8 +21,21 @@ potter-exec = { path = "../potter-exec" }
 potter-supply = { path = "../potter-supply" }
 potter-plan = { path = "../potter-plan" }
 serde_json = "1.0.151"
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.10.9"
+toml = "0.9"
+# The daemon and its client; all of it already comes with kiln-registry's reqwest.
+futures-util = { version = "0.3.34", default-features = false }
+http-body-util = "0.1.5"
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
+tokio = { version = "1.53.2", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tar = "0.4.44"
 tempfile = "3.27.0"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4.6"
 
 [dev-dependencies]
 kiln-erofs = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "72c82570e6306c9ec2d60ae0473065110a8889d2" }
@@ -35,4 +48,3 @@ base64 = "0.22"
 flate2 = "1.1.10"
 ed25519-dalek = { version = "2.2.0", features = ["pkcs8", "pem"] }
 predicates = "3.1.4"
-sha2 = "0.10.9"

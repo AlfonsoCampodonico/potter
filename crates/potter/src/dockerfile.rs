@@ -196,6 +196,31 @@ fn inside_context(file: &Path, context: &Path, canonical: &Path) -> Result<bool,
     Ok(canonical_dir(file).is_ok_and(|dir| dir.starts_with(canonical)))
 }
 
+/// For a build elsewhere: the Dockerfile's path in the context, and the `.dockerignore` that
+/// applies. A Dockerfile outside the context cannot be sent.
+pub fn in_context(file: &Path, context: &Path) -> Result<(String, Option<String>), CliError> {
+    let canonical = canonical_context(context)?;
+    let outside = || {
+        CliError::new(
+            format!(
+                "-f {}: a remote build needs its Dockerfile inside the context",
+                file.display()
+            ),
+            2,
+        )
+    };
+    if !inside_context(file, context, &canonical)? {
+        return Err(outside());
+    }
+    let ignore = dockerignore(file, &canonical, true)?;
+    let rel = lexical(file)?;
+    let rel = rel
+        .strip_prefix(lexical(context)?)
+        .or_else(|_| rel.strip_prefix(&canonical))
+        .map_err(|_| outside())?;
+    Ok((rel.to_str().ok_or_else(outside)?.to_string(), ignore))
+}
+
 /// Where the Dockerfile and the `.dockerignore` beside it may resolve: under the context when the
 /// Dockerfile is named inside it (any symlink on the way counts); else the Dockerfile anywhere (as
 /// `docker build -f` does) and the `.dockerignore` under the context or the Dockerfile's directory.

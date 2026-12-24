@@ -11,6 +11,20 @@ use crate::error::BuildError;
 /// How often a wait looks for cancellation.
 pub const POLL: Duration = Duration::from_millis(100);
 
+/// Whether this process was asked to stop.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Stops every build of this process at its next check: running steps are killed, and no new one
+/// starts. For a signal handler's thread.
+pub fn interrupt() {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`interrupt`] was called.
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
 /// The scheduler's state for one invocation of potter; clones share what is held.
 #[derive(Debug, Clone)]
 pub struct Sched {
@@ -77,8 +91,12 @@ impl Sched {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
-    /// Fails once another chain of the group did: that chain's error is the build's.
+    /// Fails once another chain of the group did (that chain's error is the build's), or the
+    /// process was interrupted.
     pub(crate) fn check(&self) -> Result<(), BuildError> {
+        if interrupted() {
+            return Err(BuildError::Infra("interrupted".into()));
+        }
         if self.cancelled.load(Ordering::Relaxed) {
             return Err(BuildError::Infra("stopped: another stage failed".into()));
         }

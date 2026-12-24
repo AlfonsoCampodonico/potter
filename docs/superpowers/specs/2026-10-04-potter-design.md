@@ -829,7 +829,7 @@ Each milestone gets its own implementation plan.
 | P5a | Dockerfile frontend | `potter-dockerfile` (parser, lowering), the IR and executor changes it needs (stages, `docker`-layout inputs, binds, `Write`, image config), `potter plan\|build -f`, six fixtures against committed buildx snapshots | Linux (parser and lowering also macOS) | P2 (P4 for VM runs) |
 | P5b | Dockerfile proof | A live buildx oracle in CI, the BuildKit parser corpus, `cargo-fuzz`, `ADD <local archive>`, and the CLI contract for `kiln build --builder potter` | Linux | P5a |
 | P6 | Remote cache, graph and supply chain | Remote cache, tenant keys, monorepo discovery, dedup, `--affected`, `--progress json`, SBOM/provenance/signing and `potter verify` (§17), build Jobs (§18) | Linux | P2 |
-| P7 | Daemon | gRPC API, build queue, warm VM pool, concurrency and tenant quotas, wrapping the library | Linux + KVM | P4, P6 |
+| P7 | Daemon | Build queue, warm VM pool, concurrency and tenant quotas (`potter serve`, `docs/daemon.md`). Plain HTTP with streamed JSON events instead of gRPC, and one `potter build` process per build instead of the library: the CLI's events and isolation as they are. The warm VM pool is not done | Linux + KVM | P4, P6 |
 
 P2 deliberately comes before the catalog and the VM executor, so real images come out early on a host without KVM. Detectors emit catalog refs from P1a. Until P3 ships the catalog, P2 maps each ref to an upstream OCI image (`php:8.4-fpm`, `node:22-slim`, …). For PHP web targets, P2's mapping turns the `nginx` ref into an `apt-get install nginx` step on top of `php:X-fpm`, and P3 replaces it with the catalog nginx layer.
 

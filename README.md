@@ -27,7 +27,8 @@ image was made. Detection only parses files; it never runs your code.
 | Dockerfile frontend (`potter plan -f`, `potter build -f`) | Works on `ns` and `vm`, with refusals named by line (exit 2). `ADD` of a local archive is not supported yet (P5b), and `RUN --mount=type=bind` is refused on `vm` |
 | `potter catalog ls`, `resolve`, `verify`, `affected` | Works. The catalog is built and published by CI (`.github/workflows/catalog.yml`) |
 | Builds in Kubernetes | Works in an unprivileged pod with its own user namespace: `deploy/Dockerfile`, `deploy/job.yaml` and [docs/kubernetes.md](docs/kubernetes.md) |
-| PHP in the catalog, build daemon (P7) | Not started |
+| Build daemon (`potter serve`, `potter build --remote`) | Works: a queue, tenants with their own token, cache and limits, streamed progress ([docs/daemon.md](docs/daemon.md)). Pushes to a registry only; no build secrets, no warm VM pool |
+| PHP in the catalog | Not started |
 
 `potter build` refuses unsupported parts of a plan by name, with the milestone that ships them
 (exit 2).

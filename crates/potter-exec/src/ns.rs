@@ -437,7 +437,7 @@ pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
     let mut tail = VecDeque::with_capacity(TAIL);
     let mut timed_out = false;
     loop {
-        if r.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if r.cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::schedule::interrupted() {
             let _ = child.kill();
             break;
         }

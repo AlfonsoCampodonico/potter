@@ -1,7 +1,10 @@
 //! potter: build kiln microVM images from source.
 
 mod dockerfile;
+mod interrupt;
+mod remote;
 mod render;
+mod serve;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -109,9 +112,18 @@ enum Cmd {
         /// Resolve catalog bases against this index (sha256:<hex>) instead of the catalog's current one
         #[arg(long)]
         catalog_index: Option<String>,
+        /// Build on this `potter serve` instead of here, with the token in $POTTER_TOKEN; needs
+        /// --output registry=<ref>
+        #[arg(long, value_name = "URL", conflicts_with_all = [
+            "executor", "tenant", "tags", "jobs", "secrets", "cache_from", "cache_to", "affected",
+            "sign_key", "builder_id", "tenant_key_file", "catalog_index",
+        ])]
+        remote: Option<String>,
         #[command(flatten)]
         df: DockerfileFlags,
     },
+    /// Run the build daemon: `potter build --remote` for other machines (docs/daemon.md)
+    Serve(serve::ServeArgs),
     /// Swap a built image's run base for a patched one without rebuilding it (spec §16)
     Rebase {
         /// The image in the kiln store: a name or a digest
@@ -464,8 +476,23 @@ fn main() -> ExitCode {
             tenant_key_file,
             max_layers,
             catalog_index,
+            remote,
             df,
         } => {
+            if let Some(url) = remote {
+                let json = progress == ProgressMode::Json;
+                let request = serve::BuildRequest {
+                    no_cache,
+                    max_layers,
+                    source_revision: source_revision.or_else(|| potter_exec::attest::source_revision(&path)),
+                    gzip: compression == CompressionArg::Gzip,
+                    ..Default::default()
+                };
+                return match build_remote(&url, &path, &target, &output, df, request, json) {
+                    Ok(code) => ExitCode::from(code),
+                    Err((e, code)) => fail(&e, code),
+                };
+            }
             let df = match build_dockerfile_args(df, &path, &target, &secrets, affected.as_deref()) {
                 Ok(df) => df,
                 Err((e, code)) => return fail(&e, code),
@@ -494,7 +521,8 @@ fn main() -> ExitCode {
             };
             let env = std::env::var("POTTER_REMOTE_CACHE").ok().filter(|v| !v.is_empty());
             let remotes = (cache_from.or_else(|| env.clone()), cache_to.or(env));
-            build(
+            interrupt::watch();
+            let code = build(
                 &path,
                 &target,
                 executor,
@@ -512,11 +540,61 @@ fn main() -> ExitCode {
                 catalog_index.as_deref(),
                 df.as_ref(),
                 jobs,
-            )
+            );
+            if potter_exec::schedule::interrupted() {
+                return ExitCode::from(interrupt::CODE);
+            }
+            code
         }
+        Cmd::Serve(args) => match serve::serve(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e, 4),
+        },
         Cmd::Unpack { blob, media_type, dest } => helper(potter_exec::unpack::unpack_blob(&blob, &media_type, &dest)),
         Cmd::Seal { upper, out, skip } => helper(potter_exec::seal::seal_to_file(&upper, &out, &skip)),
     }
+}
+
+/// `potter build --remote`: `request` completed from the other flags, and the build's exit code.
+fn build_remote(
+    url: &str,
+    path: &Path,
+    targets: &[String],
+    outputs: &[String],
+    df: DockerfileFlags,
+    mut request: serve::BuildRequest,
+    json: bool,
+) -> Result<u8, (String, u8)> {
+    let token = std::env::var("POTTER_TOKEN")
+        .map_err(|_| ("--remote needs the server's token in $POTTER_TOKEN".to_string(), 2))?;
+    request.output = match outputs {
+        [one] => one.strip_prefix("registry=").map(str::to_string),
+        _ => None,
+    }
+    .ok_or(("--remote needs exactly one --output registry=<ref>".to_string(), 2))?;
+    let ([] | [_]) = targets else {
+        return Err(("--remote builds one --target".into(), 2));
+    };
+    request.target = targets.first().cloned();
+    let context = match df.args(path, request.target.clone(), &[])? {
+        None if request.target.is_none() => return Err(("--remote needs one --target".into(), 2)),
+        None => remote::pack(path, None, &[])?,
+        Some(args) => {
+            let (file, ignore) = dockerfile::in_context(&args.file, path).map_err(|e| (e.message, e.code))?;
+            // As a local build does, KEY alone takes its value from this environment.
+            request.build_args = (args.build_args.iter())
+                .filter_map(|a| match a.contains('=') {
+                    true => Some(a.clone()),
+                    false => std::env::var(a).ok().map(|v| format!("{a}={v}")),
+                })
+                .collect();
+            request.stage = args.stage;
+            let keep = [file.clone(), format!("{file}.dockerignore"), ".dockerignore".into()];
+            request.file = Some(file);
+            remote::pack(path, ignore.as_deref(), &keep)?
+        }
+    };
+    remote::build(url, &token, &request, context, json)
 }
 
 /// `-f` and its flags on `potter build`: at most one `--target`, and no `--affected`.

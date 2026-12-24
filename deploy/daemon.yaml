@@ -1,0 +1,73 @@
+# The build daemon (docs/daemon.md). Needs the Secrets potter-tenants and potter-registry.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: potter-state
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: { storage: 100Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: potter
+spec:
+  selector: { app: potter }
+  ports: [{ port: 7170 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: potter
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: potter }
+  template:
+    metadata:
+      labels: { app: potter }
+    spec:
+      hostUsers: false
+      automountServiceAccountToken: false
+      # Running builds finish before the pod goes.
+      terminationGracePeriodSeconds: 1800
+      securityContext:
+        runAsUser: 65535
+        runAsGroup: 65535
+        runAsNonRoot: true
+        fsGroup: 65535
+        fsGroupChangePolicy: OnRootMismatch
+      containers:
+        - name: potter
+          image: registry.example.com/potter:latest
+          args:
+            - serve
+            - --listen=0.0.0.0:7170
+            - --tenants=/etc/potter/tenants.toml
+            - --state=/var/lib/potter
+            - --
+            - --executor=ns
+          ports: [{ containerPort: 7170 }]
+          readinessProbe:
+            httpGet: { path: /healthz, port: 7170 }
+          resources:
+            requests: { cpu: "2", memory: 4Gi }
+            limits: { memory: 16Gi }
+          securityContext:
+            procMount: Unmasked
+            seccompProfile: { type: Unconfined }
+            appArmorProfile: { type: Unconfined }
+          volumeMounts:
+            - { name: state, mountPath: /var/lib/potter }
+            - { name: tun, mountPath: /dev/net/tun }
+            - { name: tenants, mountPath: /etc/potter, readOnly: true }
+            # The directory for `docker_config = "/registry"` in tenants.toml.
+            - { name: registry, mountPath: /registry, readOnly: true }
+      volumes:
+        - name: state
+          persistentVolumeClaim: { claimName: potter-state }
+        - { name: tun, hostPath: { path: /dev/net/tun, type: CharDevice } }
+        - { name: tenants, secret: { secretName: potter-tenants } }
+        - { name: registry, secret: { secretName: potter-registry } }
