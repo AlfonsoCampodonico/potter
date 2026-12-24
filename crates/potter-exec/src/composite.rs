@@ -54,7 +54,7 @@ pub fn composite(
         .collect::<Result<Vec<_>, _>>()?;
     let open: Vec<LayerOpen> = layers
         .iter()
-        .map(|d| Box::new(move || layer_reader(store, d)) as LayerOpen)
+        .map(|d| LayerOpen::new(move || layer_reader(store, d)))
         .collect();
     let (layer, diff_id) = merged_layer(store, &open, &dir)?;
     let config = ImageConfig {

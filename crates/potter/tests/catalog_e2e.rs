@@ -158,6 +158,7 @@ fn run_in(ctx: &Ctx, image: &str, process: &[String], script: &str) -> (bool, Ve
         secrets: vec![],
         binds: vec![],
         timeout: Duration::from_secs(180),
+        cancel: &std::sync::atomic::AtomicBool::new(false),
         run_dir: runs.join("run"),
         keep_whole: vec![],
         log: &mut log,

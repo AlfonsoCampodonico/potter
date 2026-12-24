@@ -8,8 +8,25 @@ use vmkit::sandbox::{self, Command, Ids, Limits, Mount, Network, Program, Root, 
 
 use crate::error::BuildError;
 
-/// Subordinate ids mapped in every sandbox potter starts (spec §9.4).
-pub const IDS: u32 = 65536;
+/// How many subordinate ids potter maps in every sandbox it starts (spec §9.4): 65536, or 65534
+/// where it runs in a user namespace of only 65536 ids itself, such as a Kubernetes pod with
+/// `hostUsers: false`. Of those, one is potter's own and 0 is the container's root, which leaves
+/// ids up to `nobody` (65534) for steps.
+pub fn ids() -> u32 {
+    static IDS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *IDS.get_or_init(|| ids_within(&std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default()))
+}
+
+/// [`ids`] for a process whose `/proc/self/uid_map` is `uid_map`.
+fn ids_within(uid_map: &str) -> u32 {
+    let lengths = uid_map
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(2)?.parse::<u64>().ok());
+    match lengths.sum::<u64>() {
+        1..=65536 => 65534,
+        _ => 65536,
+    }
+}
 
 /// `open_files` and `processes`, capped at the caller's own hard limits: a sandbox cannot
 /// raise a hard limit.
@@ -101,7 +118,7 @@ impl SandboxCtx {
                     writable: true,
                 })
                 .collect(),
-            ids: Ids::Subordinate { count: IDS },
+            ids: Ids::Subordinate { count: ids() },
             network: Network::None,
             nest: false,
             seccomp: false,
@@ -148,5 +165,18 @@ pub fn helper_error(what: &str, out: &Output) -> BuildError {
         BuildError::StepOutput(detail)
     } else {
         BuildError::Infra(format!("{what} ({}): {stderr}", out.status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pod_sized_user_namespace_leaves_ids_up_to_nobody() {
+        assert_eq!(ids_within("         0          0 4294967295\n"), 65536);
+        assert_eq!(ids_within("0 1334968320 65536\n"), 65534);
+        assert_eq!(ids_within("0 1000 1\n1 100000 65536\n"), 65536);
+        assert_eq!(ids_within(""), 65536);
     }
 }

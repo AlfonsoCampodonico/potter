@@ -525,7 +525,7 @@ fn follow(root: &OwnedFd, rel: &str) -> Result<Option<(String, RawMode)>, BuildE
                 return Err(BuildError::SymlinkEscape { path, target });
             }
             let mut next = split(&target);
-            next.extend(todo.drain(..));
+            next.append(&mut todo);
             todo = next;
             continue;
         }

@@ -282,14 +282,20 @@ fn egress_opens_only_for_steps_that_ask_in_one_vm() {
         &base,
         vec![
             with_network(run("a", &format!("! nslookup {host}")), false),
-            with_network(run("b", &format!("wget -q -O /dev/null http://{host}")), true),
+            // Bounded (busybox waits 900 s by default), and not quiet: a failure says whether the
+            // name resolved and to what, or the reply never came.
+            with_network(run("b", &format!("wget -T 30 -O /dev/null http://{host}")), true),
             with_network(run("c", &format!("! wget -q -T 5 -O /dev/null http://{host}")), false),
         ],
     );
     let (state, lines) = ctx.vm_chain(&target, repo.path(), &backend);
     let state = state.unwrap_or_else(|e| panic!("{e}: {lines:?}"));
     assert_eq!(state.executed, 3);
-    assert_eq!(backend.boots.get(), 1, "one VM for the whole chain (D1)");
+    assert_eq!(
+        backend.boots.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "one VM for the whole chain (D1)"
+    );
 }
 
 #[test]

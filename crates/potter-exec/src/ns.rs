@@ -13,7 +13,6 @@ use potter_plan::Command as StepCommand;
 use vmkit::sandbox::{self, Command, Ids, Mount, Network, Program, Root, Spec, User};
 
 use crate::error::{BuildError, io};
-use crate::sandboxed::IDS;
 
 /// Lines of output kept for a failure report (spec §12).
 pub const TAIL: usize = 200;
@@ -36,6 +35,8 @@ pub struct StepRun<'a> {
     /// Bind sources (host path, target), bound read-only for this step only (`RUN --mount=type=bind`).
     pub binds: Vec<(PathBuf, String)>,
     pub timeout: Duration,
+    /// Kills the step once set: another chain of the build failed.
+    pub cancel: &'a std::sync::atomic::AtomicBool,
     /// Holds the sandbox's own files and the step's `resolv.conf`.
     pub run_dir: PathBuf,
     /// Texts masked in every line before `log` sees it, on both sides of a cut too
@@ -292,15 +293,12 @@ impl Drop for MadePoints {
 /// The umask a step runs with: BuildKit's (runc's) default, 0022.
 pub const STEP_UMASK: rustix::fs::Mode = rustix::fs::Mode::WGRP.union(rustix::fs::Mode::WOTH);
 
-/// Serialises [`spawn_with_step_umask`]: the umask is the process's, so two spawns must not interleave
-/// their set and restore.
-static UMASK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Starts the step's sandbox with [`STEP_UMASK`], which the child inherits, whatever the caller's:
-/// BuildKit runs every step with 0022. vmkit's spawn has no pre-exec hook, so the process umask is
-/// set around it and restored as soon as it returns.
+/// BuildKit runs every step with 0022. vmkit's spawn has no pre-exec hook, so the umask is set
+/// around it and restored as soon as it returns. The umask is the whole process's until the thread
+/// takes its own, as this one does: other threads start steps and write files meanwhile.
 fn spawn_with_step_umask(spec: &Spec) -> Result<sandbox::Sandbox, BuildError> {
-    let _held = UMASK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    own_umask()?;
     let spawned = {
         let _umask = UmaskSet::new(STEP_UMASK);
         sandbox::spawn(spec, sandbox::Stdio::piped())
@@ -308,7 +306,22 @@ fn spawn_with_step_umask(spec: &Spec) -> Result<sandbox::Sandbox, BuildError> {
     spawned.map_err(|e| BuildError::Infra(format!("starting the step's sandbox: {e}")))
 }
 
-/// The process umask set to a value until dropped, then the caller's again: also when what runs
+/// Gives the calling thread its own umask, root and working directory, as they are now.
+#[cfg(target_os = "linux")]
+fn own_umask() -> Result<(), BuildError> {
+    // Deprecated for the flags that unshare more than this one does (file descriptors).
+    #[allow(deprecated)]
+    rustix::thread::unshare(rustix::thread::UnshareFlags::FS)
+        .map_err(|e| BuildError::Infra(format!("giving the step's thread its own umask: {e}")))
+}
+
+/// Only Linux has sandboxes to start.
+#[cfg(not(target_os = "linux"))]
+fn own_umask() -> Result<(), BuildError> {
+    Ok(())
+}
+
+/// The thread's umask set to a value until dropped, then the caller's again: also when what runs
 /// in between panics.
 struct UmaskSet(rustix::fs::Mode);
 
@@ -368,7 +381,9 @@ pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
             work: r.work.clone(),
         },
         mounts,
-        ids: Ids::Subordinate { count: IDS },
+        ids: Ids::Subordinate {
+            count: crate::sandboxed::ids(),
+        },
         network: if r.network {
             Network::Egress(vmkit::NetSpec::default())
         } else {
@@ -422,8 +437,12 @@ pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
     let mut tail = VecDeque::with_capacity(TAIL);
     let mut timed_out = false;
     loop {
+        if r.cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::schedule::interrupted() {
+            let _ = child.kill();
+            break;
+        }
         let left = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
+        match rx.recv_timeout(left.min(crate::schedule::POLL)) {
             Ok(line) => {
                 (r.log)(&line);
                 if tail.len() == TAIL {
@@ -432,6 +451,7 @@ pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
                 tail.push_back(line);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 timed_out = true;
                 let _ = child.kill();
@@ -692,6 +712,7 @@ mod tests {
             secrets: vec![],
             binds: vec![(tree, "/src".into())],
             timeout: Duration::from_secs(1),
+            cancel: &std::sync::atomic::AtomicBool::new(false),
             run_dir: dir.path().join("run"),
             keep_whole: vec![],
             log: &mut log,

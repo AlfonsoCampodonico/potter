@@ -1,0 +1,56 @@
+# Builds one target of a git repository and pushes it (docs/kubernetes.md).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: potter-build-
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      hostUsers: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 65535
+        runAsGroup: 65535
+        runAsNonRoot: true
+        fsGroup: 65535
+      initContainers:
+        - name: source
+          image: &potter registry.example.com/potter:latest
+          command: [git, clone, --depth=1, "https://github.com/example/app.git", /work/src]
+          volumeMounts:
+            - { name: work, mountPath: /work }
+      containers:
+        - name: build
+          image: *potter
+          args:
+            - build
+            - --executor=ns
+            - --progress=json
+            - --target=app
+            - --output=registry=registry.example.com/app:latest
+            - /work/src
+          env:
+            - { name: DOCKER_CONFIG, value: /registry }
+          resources:
+            requests: { cpu: "2", memory: 4Gi }
+            limits: { memory: 8Gi }
+          securityContext:
+            procMount: Unmasked
+            seccompProfile: { type: Unconfined }
+            appArmorProfile: { type: Unconfined }
+          volumeMounts:
+            - { name: work, mountPath: /work, readOnly: true }
+            - { name: state, mountPath: /var/lib/potter }
+            - { name: tun, mountPath: /dev/net/tun }
+            - { name: registry, mountPath: /registry, readOnly: true }
+      volumes:
+        - { name: work, emptyDir: {} }
+        - { name: state, emptyDir: {} }
+        - { name: tun, hostPath: { path: /dev/net/tun, type: CharDevice } }
+        - name: registry
+          secret:
+            secretName: registry
+            items: [{ key: .dockerconfigjson, path: config.json }]

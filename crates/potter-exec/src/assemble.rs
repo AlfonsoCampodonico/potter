@@ -14,7 +14,7 @@ use kiln_store::{Digest, Store};
 use potter_catalog::Resolution;
 use potter_plan::{Base, Chain, GeneratedFile, Image, Process, Target};
 
-use crate::chain::{BuildCtx, LayerRef, Progress, StepRecord, run_chain, run_steps};
+use crate::chain::{BuildCtx, LayerRef, Progress, StepRecord, run_chains};
 use crate::error::{BuildError, io};
 use crate::merge::{ExportSpec, export_layer};
 use crate::sonames::Caps;
@@ -325,7 +325,7 @@ pub fn default_process(processes: &BTreeMap<String, Process>) -> Option<&Process
 }
 
 /// The Docker config fields kiln-oci's `ContainerConfig` cannot carry yet; `image_config` drops
-/// them, and a comparison against buildx's config must leave them out.
+/// them (`oci_output` writes them), and a comparison against buildx's config must leave them out.
 pub const UNSUPPORTED_CONFIG_FIELDS: &[&str] = &["ArgsEscaped", "ExposedPorts", "Healthcheck", "Volumes"];
 
 /// The OCI config of `image` on `platform`, over a base with `base_env` and `base_labels`. The
@@ -524,9 +524,20 @@ pub fn build_target(
     repo_root: &Path,
     tags: &[String],
 ) -> Result<Built, BuildError> {
-    let chain = run_chain(ctx, target, repo_root)?;
-    ctx.deps.insert(target.name.clone(), chain.layers.clone());
     let image = &target.image;
+    if image.export.is_empty() && (image.base != target.build.base || !image.runtime_steps.is_empty()) {
+        return Err(BuildError::Plan(format!(
+            "target {}: an image with its own base or runtime steps needs `export` paths",
+            target.name
+        )));
+    }
+    // An image that exports has a base of its own: its chain runs beside the build's.
+    let own_base = (!image.export.is_empty()).then(|| Chain {
+        base: image.base.clone(),
+        steps: image.runtime_steps.clone(),
+    });
+    let (chain, own) = run_chains(ctx, target, repo_root, own_base.as_ref())?;
+    ctx.deps.insert(target.name.clone(), chain.layers.clone());
     let infra = |e: &dyn std::fmt::Display| BuildError::Infra(format!("target {}: {e}", target.name));
     // The image's base: its own chain (the run base and its runtime steps), or with no exports
     // the build chain itself, whose run base is the OCI base it was lowered onto or its composite.
@@ -541,13 +552,45 @@ pub fn build_target(
         Option<Resolution>,
         Vec<LayerRef>,
         Vec<LayerRef>,
-    ) = if image.export.is_empty() {
-        if image.base != target.build.base || !image.runtime_steps.is_empty() {
-            return Err(BuildError::Plan(format!(
-                "target {}: an image with its own base or runtime steps needs `export` paths",
-                target.name
-            )));
+    ) = if let (Some(run_chain), Some(run)) = (own_base, own) {
+        let mut layers = run.layers.clone();
+        let run_base = RunBase::of(ctx.store, &run).map_err(|e| infra(&e))?;
+        steps.extend(run.records.iter().cloned());
+        // Neither a composite nor the empty base is an image of its own.
+        if run.catalog.is_none() && run.base_ref != crate::base::SCRATCH {
+            bases.push(BaseRecord {
+                reference: run.base_ref.clone(),
+                digest: run.base.resolved.manifest_digest.clone(),
+            });
         }
+        let store = ctx.store;
+        let listings = ctx.home.listings();
+        let open: Vec<crate::merge::LayerOpen> = chain
+            .layers
+            .iter()
+            .map(|l| crate::merge::LayerOpen::stored(store, &l.descriptor, &listings))
+            .collect();
+        let spill = ctx.home.runs();
+        let spec = ExportSpec {
+            exports: &image.export,
+            epoch: epoch(),
+            spill_dir: &spill,
+        };
+        let (file, _) = export_layer(&open, &spec, tmp(ctx)?)?;
+        let export = store_layer(ctx.store, file, "export")?;
+        // Re-packed on the host from the build chain's layers.
+        steps.push(StepRecord {
+            chain: target.name.clone(),
+            step: "potter:export".into(),
+            key: None,
+            layer: export.diff_id.clone(),
+            class: None,
+        });
+        let mut kept = run.layers[run.base.layers().len()..].to_vec();
+        kept.push(export.clone());
+        layers.push(export.clone());
+        (run_base, run_chain, layers, run.catalog, kept, vec![export])
+    } else {
         let n = chain.base.layers().len();
         let run_base = RunBase::new(
             ctx.store,
@@ -583,55 +626,6 @@ pub fn build_target(
             above.clone(),
             above,
         )
-    } else {
-        let run_chain = Chain {
-            base: image.base.clone(),
-            steps: image.runtime_steps.clone(),
-        };
-        let run = run_steps(
-            ctx,
-            &format!("{}:run", target.name),
-            &target.name,
-            &run_chain,
-            &repo_root.join(&target.root),
-            crate::stopgap::Role::Run,
-        )?;
-        let mut layers = run.layers.clone();
-        let run_base = RunBase::of(ctx.store, &run).map_err(|e| infra(&e))?;
-        steps.extend(run.records.iter().cloned());
-        // Neither a composite nor the empty base is an image of its own.
-        if run.catalog.is_none() && run.base_ref != crate::base::SCRATCH {
-            bases.push(BaseRecord {
-                reference: run.base_ref.clone(),
-                digest: run.base.resolved.manifest_digest.clone(),
-            });
-        }
-        let store = ctx.store;
-        let open: Vec<crate::merge::LayerOpen> = chain
-            .layers
-            .iter()
-            .map(|l| Box::new(move || crate::base::layer_reader(store, &l.descriptor)) as crate::merge::LayerOpen)
-            .collect();
-        let spill = ctx.home.runs();
-        let spec = ExportSpec {
-            exports: &image.export,
-            epoch: epoch(),
-            spill_dir: &spill,
-        };
-        let (file, _) = export_layer(&open, &spec, tmp(ctx)?)?;
-        let export = store_layer(ctx.store, file, "export")?;
-        // Re-packed on the host from the build chain's layers.
-        steps.push(StepRecord {
-            chain: target.name.clone(),
-            step: "potter:export".into(),
-            key: None,
-            layer: export.diff_id.clone(),
-            class: None,
-        });
-        let mut kept = run.layers[run.base.layers().len()..].to_vec();
-        kept.push(export.clone());
-        layers.push(export.clone());
-        (run_base, run_chain, layers, run.catalog, kept, vec![export])
     };
     if !image.files.is_empty() {
         let file = files_layer(&image.files, tmp(ctx)?)?;

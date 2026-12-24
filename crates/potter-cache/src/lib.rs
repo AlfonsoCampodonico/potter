@@ -112,6 +112,21 @@ impl PotterHome {
         self.root.join("unpacked")
     }
 
+    /// What large layers hold, one listing per layer blob; safe to delete.
+    pub fn listings(&self) -> PathBuf {
+        self.root.join("listings")
+    }
+
+    /// Which blob each layer compressed to, for OCI output; safe to delete.
+    pub fn compressed(&self) -> PathBuf {
+        self.root.join("compressed")
+    }
+
+    /// The base images a registry has served to `tenant`; safe to delete.
+    pub fn bases(&self, tenant: &Tenant) -> PathBuf {
+        self.root.join("cache").join(tenant.as_str()).join("bases")
+    }
+
     /// `tenant`'s persistent cache mounts.
     pub fn mounts(&self, tenant: &Tenant) -> PathBuf {
         self.root.join("mounts").join(tenant.as_str())

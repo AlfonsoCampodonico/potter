@@ -1,7 +1,10 @@
 //! potter: build kiln microVM images from source.
 
 mod dockerfile;
+mod interrupt;
+mod remote;
 mod render;
+mod serve;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -63,6 +66,9 @@ enum Cmd {
         /// Tag the image (default potter/<target>:latest); with several targets, give none
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// How many of a target's stages build at once (default: the CPUs, or half of them for vm)
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        jobs: Option<u16>,
         /// A build secret for steps that mount it: id=<id>,src=<file>
         #[arg(long = "secret")]
         secrets: Vec<String>,
@@ -78,9 +84,14 @@ enum Cmd {
         /// plain: lines on stderr; json: one event per line on stdout (spec §11)
         #[arg(long, value_enum, default_value = "auto")]
         progress: ProgressMode,
-        /// Also push the image, with its SBOM and provenance attached: registry=<ref>
+        /// Also write the image as standard OCI, compressed (repeatable): registry=<ref> pushes it with
+        /// its SBOM and provenance, oci-archive=<file> writes a tar for `docker load` (`-` is stdout),
+        /// oci-layout=<dir> writes a layout directory
         #[arg(long)]
-        output: Option<String>,
+        output: Vec<String>,
+        /// How --output compresses the layers potter built
+        #[arg(long, value_enum, default_value = "zstd")]
+        compression: CompressionArg,
         /// Sign the pushed image and its attestations with this PKCS#8 PEM key (spec §17)
         #[arg(long)]
         sign_key: Option<PathBuf>,
@@ -101,9 +112,18 @@ enum Cmd {
         /// Resolve catalog bases against this index (sha256:<hex>) instead of the catalog's current one
         #[arg(long)]
         catalog_index: Option<String>,
+        /// Build on this `potter serve` instead of here, with the token in $POTTER_TOKEN; needs
+        /// --output registry=<ref>
+        #[arg(long, value_name = "URL", conflicts_with_all = [
+            "executor", "tenant", "tags", "jobs", "secrets", "cache_from", "cache_to", "affected",
+            "sign_key", "builder_id", "tenant_key_file", "catalog_index",
+        ])]
+        remote: Option<String>,
         #[command(flatten)]
         df: DockerfileFlags,
     },
+    /// Run the build daemon: `potter build --remote` for other machines (docs/daemon.md)
+    Serve(serve::ServeArgs),
     /// Swap a built image's run base for a patched one without rebuilding it (spec §16)
     Rebase {
         /// The image in the kiln store: a name or a digest
@@ -308,12 +328,14 @@ impl DockerfileFlags {
 fn plan_dockerfile(
     args: &DockerfileArgs,
     store: &kiln_store::Store,
+    known: Option<&potter_exec::base::KnownBases>,
 ) -> Result<potter_config::PlannedRepo, (String, u8)> {
     let (plan, warnings) = dockerfile::plan_dockerfile(
         args,
         store,
         &kiln_oci::Platform::host(),
         kiln_registry::DockerConfig::from_env(),
+        known,
     )
     .map_err(|CliError { message, code }| (message, code))?;
     for w in warnings {
@@ -440,20 +462,37 @@ fn main() -> ExitCode {
             tenant,
             no_cache,
             tags,
+            jobs,
             secrets,
             progress,
             cache_from,
             cache_to,
             affected,
             output,
+            compression,
             sign_key,
             builder_id,
             source_revision,
             tenant_key_file,
             max_layers,
             catalog_index,
+            remote,
             df,
         } => {
+            if let Some(url) = remote {
+                let json = progress == ProgressMode::Json;
+                let request = serve::BuildRequest {
+                    no_cache,
+                    max_layers,
+                    source_revision: source_revision.or_else(|| potter_exec::attest::source_revision(&path)),
+                    gzip: compression == CompressionArg::Gzip,
+                    ..Default::default()
+                };
+                return match build_remote(&url, &path, &target, &output, df, request, json) {
+                    Ok(code) => ExitCode::from(code),
+                    Err((e, code)) => fail(&e, code),
+                };
+            }
             let df = match build_dockerfile_args(df, &path, &target, &secrets, affected.as_deref()) {
                 Ok(df) => df,
                 Err((e, code)) => return fail(&e, code),
@@ -463,7 +502,16 @@ fn main() -> ExitCode {
                 Some(d) => vec![d.target.clone().unwrap_or_else(|| dockerfile::DEFAULT_TARGET.into())],
                 None => target,
             };
-            let publish = match Publish::check(output.as_deref(), sign_key, builder_id, source_revision, &target) {
+            let json = progress == ProgressMode::Json;
+            let outputs = match Outputs::check(
+                &output,
+                compression,
+                sign_key,
+                builder_id,
+                source_revision,
+                &target,
+                json,
+            ) {
                 Ok(p) => p,
                 Err((e, code)) => return fail(&e, code),
             };
@@ -473,7 +521,8 @@ fn main() -> ExitCode {
             };
             let env = std::env::var("POTTER_REMOTE_CACHE").ok().filter(|v| !v.is_empty());
             let remotes = (cache_from.or_else(|| env.clone()), cache_to.or(env));
-            build(
+            interrupt::watch();
+            let code = build(
                 &path,
                 &target,
                 executor,
@@ -482,19 +531,70 @@ fn main() -> ExitCode {
                 no_cache,
                 &tags,
                 &secrets,
-                progress == ProgressMode::Json,
+                json,
                 remotes,
                 affected.as_deref(),
-                publish.as_ref(),
+                &outputs,
                 tenant_key,
                 max_layers,
                 catalog_index.as_deref(),
                 df.as_ref(),
-            )
+                jobs,
+            );
+            if potter_exec::schedule::interrupted() {
+                return ExitCode::from(interrupt::CODE);
+            }
+            code
         }
+        Cmd::Serve(args) => match serve::serve(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e, 4),
+        },
         Cmd::Unpack { blob, media_type, dest } => helper(potter_exec::unpack::unpack_blob(&blob, &media_type, &dest)),
         Cmd::Seal { upper, out, skip } => helper(potter_exec::seal::seal_to_file(&upper, &out, &skip)),
     }
+}
+
+/// `potter build --remote`: `request` completed from the other flags, and the build's exit code.
+fn build_remote(
+    url: &str,
+    path: &Path,
+    targets: &[String],
+    outputs: &[String],
+    df: DockerfileFlags,
+    mut request: serve::BuildRequest,
+    json: bool,
+) -> Result<u8, (String, u8)> {
+    let token = std::env::var("POTTER_TOKEN")
+        .map_err(|_| ("--remote needs the server's token in $POTTER_TOKEN".to_string(), 2))?;
+    request.output = match outputs {
+        [one] => one.strip_prefix("registry=").map(str::to_string),
+        _ => None,
+    }
+    .ok_or(("--remote needs exactly one --output registry=<ref>".to_string(), 2))?;
+    let ([] | [_]) = targets else {
+        return Err(("--remote builds one --target".into(), 2));
+    };
+    request.target = targets.first().cloned();
+    let context = match df.args(path, request.target.clone(), &[])? {
+        None if request.target.is_none() => return Err(("--remote needs one --target".into(), 2)),
+        None => remote::pack(path, None, &[])?,
+        Some(args) => {
+            let (file, ignore) = dockerfile::in_context(&args.file, path).map_err(|e| (e.message, e.code))?;
+            // As a local build does, KEY alone takes its value from this environment.
+            request.build_args = (args.build_args.iter())
+                .filter_map(|a| match a.contains('=') {
+                    true => Some(a.clone()),
+                    false => std::env::var(a).ok().map(|v| format!("{a}={v}")),
+                })
+                .collect();
+            request.stage = args.stage;
+            let keep = [file.clone(), format!("{file}.dockerignore"), ".dockerignore".into()];
+            request.file = Some(file);
+            remote::pack(path, ignore.as_deref(), &keep)?
+        }
+    };
+    remote::build(url, &token, &request, context, json)
 }
 
 /// `-f` and its flags on `potter build`: at most one `--target`, and no `--affected`.
@@ -582,6 +682,129 @@ fn changed_since(
     potter_exec::affected::affected(plan, path, &then, &then_root).map_err(|e| (e.to_string(), e.exit_code()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CompressionArg {
+    /// Smaller and faster to unpack; needs containerd 1.5, Docker 23 or Podman 3
+    Zstd,
+    /// For older runtimes and registries
+    Gzip,
+}
+
+/// Where a build writes its image besides the kiln store: the `--output` flags.
+#[derive(Default)]
+struct Outputs {
+    registry: Option<Publish>,
+    archives: Vec<PathBuf>,
+    layouts: Vec<PathBuf>,
+    compression: potter_exec::oci_output::LayerCompression,
+}
+
+impl Outputs {
+    /// Checks the output flags before anything runs.
+    fn check(
+        flags: &[String],
+        compression: CompressionArg,
+        sign_key: Option<PathBuf>,
+        builder_id: String,
+        source_revision: Option<String>,
+        targets: &[String],
+        json: bool,
+    ) -> Result<Outputs, (String, u8)> {
+        let mut out = Outputs {
+            compression: match compression {
+                CompressionArg::Zstd => potter_exec::oci_output::LayerCompression::Zstd,
+                CompressionArg::Gzip => potter_exec::oci_output::LayerCompression::Gzip,
+            },
+            ..Default::default()
+        };
+        let mut registry: Option<&str> = None;
+        for flag in flags {
+            match flag.split_once('=') {
+                Some(("registry", _)) if registry.is_some() => {
+                    return Err(("--output: give at most one registry=<ref>".into(), 2));
+                }
+                Some(("registry", _)) => registry = Some(flag),
+                Some(("oci-archive", f)) if !f.is_empty() => out.archives.push(f.into()),
+                Some(("oci-layout", d)) if !d.is_empty() => out.layouts.push(d.into()),
+                _ => {
+                    return Err((
+                        format!(
+                            "--output: expected registry=<ref>, oci-archive=<file> or oci-layout=<dir>, not {flag:?}"
+                        ),
+                        2,
+                    ));
+                }
+            }
+        }
+        if out.to_stdout() {
+            use std::io::IsTerminal;
+            if json {
+                return Err((
+                    "--output oci-archive=- and --progress json both write to stdout".into(),
+                    2,
+                ));
+            }
+            if std::io::stdout().is_terminal() {
+                return Err((
+                    "--output oci-archive=-: refusing to write an archive to a terminal; pipe it, or name a file"
+                        .into(),
+                    2,
+                ));
+            }
+        }
+        if !flags.is_empty() && targets.len() != 1 {
+            return Err(("--output needs exactly one --target".into(), 2));
+        }
+        out.registry = Publish::check(registry, sign_key, builder_id, source_revision, targets)?;
+        Ok(out)
+    }
+
+    /// Whether an archive takes stdout, so that nothing else may be printed there.
+    fn to_stdout(&self) -> bool {
+        self.archives.iter().any(|a| a.as_os_str() == "-")
+    }
+
+    fn any(&self) -> bool {
+        self.registry.is_some() || !self.archives.is_empty() || !self.layouts.is_empty()
+    }
+
+    /// Writes the archives and layouts of the standard image `manifest`, named `name`; returns where.
+    fn write_files(
+        &self,
+        store: &kiln_store::Store,
+        manifest: &kiln_store::Digest,
+        name: &str,
+    ) -> Result<Vec<String>, potter_exec::BuildError> {
+        use potter_exec::oci_output::{write_archive, write_layout};
+        let mut written = Vec::new();
+        for dir in &self.layouts {
+            write_layout(store, manifest, name, dir)?;
+            written.push(dir.display().to_string());
+        }
+        for file in &self.archives {
+            if file.as_os_str() == "-" {
+                write_archive(store, manifest, name, std::io::BufWriter::new(std::io::stdout().lock()))?;
+                written.push("stdout".into());
+                continue;
+            }
+            let failed = |e: std::io::Error| potter_exec::BuildError::Infra(format!("writing {}: {e}", file.display()));
+            // Complete or not there: a failure never leaves half an archive under the name asked for.
+            let dir = file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let tmp = tempfile::Builder::new()
+                .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))
+                .tempfile_in(dir)
+                .map_err(failed)?;
+            write_archive(store, manifest, name, std::io::BufWriter::new(tmp.as_file()))?;
+            tmp.persist(file).map_err(|e| failed(e.error))?;
+            written.push(file.display().to_string());
+        }
+        Ok(written)
+    }
+}
+
 /// Where a build publishes (spec §17, §18).
 struct Publish {
     reference: kiln_registry::Reference,
@@ -601,7 +824,7 @@ impl Publish {
     ) -> Result<Option<Publish>, (String, u8)> {
         let Some(output) = output else {
             return match sign_key {
-                Some(_) => Err(("--sign-key needs --output".into(), 2)),
+                Some(_) => Err(("--sign-key needs --output registry=<ref>".into(), 2)),
                 None => Ok(None),
             };
         };
@@ -1030,6 +1253,7 @@ fn rebase(
         deps: Default::default(),
         stages: Default::default(),
         catalog: catalog.as_ref(),
+        sched: Default::default(),
         progress: &mut progress,
     };
     let req = potter_exec::rebase::Request {
@@ -1169,11 +1393,12 @@ fn build(
     json: bool,
     remotes: (Option<String>, Option<String>),
     affected_ref: Option<&str>,
-    publish: Option<&Publish>,
+    outputs: &Outputs,
     tenant_key_flag: Option<[u8; 32]>,
     max_layers: Option<u32>,
     catalog_index: Option<&str>,
     dockerfile: Option<&DockerfileArgs>,
+    jobs: Option<u16>,
 ) -> ExitCode {
     use potter_exec::chain::{BuildCtx, Progress, StepState};
     use serde_json::json;
@@ -1181,6 +1406,10 @@ fn build(
     if !tags.is_empty() && only.len() != 1 {
         return fail("--tag needs exactly one --target", 2);
     }
+    let tenant = match potter_cache::Tenant::new(tenant) {
+        Ok(t) => t,
+        Err(e) => return fail(&e.to_string(), 2),
+    };
     let vm_cfg = match check_executor(executor, vm) {
         Ok(c) => c,
         Err(code) => return code,
@@ -1195,7 +1424,7 @@ fn build(
         Err(code) => return code,
     };
     let planned = match dockerfile {
-        Some(df) => plan_dockerfile(df, &store),
+        Some(df) => plan_dockerfile(df, &store, Some(&potter_exec::base::KnownBases::of(&home, &tenant))),
         None => {
             potter_config::plan_repo(path, None).map_err(|e| (e.to_string(), if e.is_infrastructure() { 4 } else { 2 }))
         }
@@ -1223,6 +1452,8 @@ fn build(
                 selected.push(name);
             } else if json {
                 emit(json!({"event": "unchanged", "target": name}));
+            } else if outputs.to_stdout() {
+                eprintln!("{}: unchanged", sanitize(&name));
             } else {
                 println!("{}: unchanged", sanitize(&name));
             }
@@ -1238,10 +1469,6 @@ fn build(
         Err(e) => return fail(&e.to_string(), e.exit_code()),
     };
     let targets: Vec<&potter_plan::Target> = order.iter().map(|&i| &planned.plan.targets[i]).collect();
-    let tenant = match potter_cache::Tenant::new(tenant) {
-        Ok(t) => t,
-        Err(e) => return fail(&e.to_string(), 2),
-    };
     let secrets = match read_secrets(secret_flags) {
         Ok(s) => s,
         Err((e, code)) => return fail(&e, code),
@@ -1320,6 +1547,8 @@ fn build(
         // Step output passes through unmodified (spec §11).
         Progress::Log { target, step, line } => eprintln!("[{target}/{step}] {line}"),
     };
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let jobs = jobs.map_or(if backend.is_some() { cpus / 2 } else { cpus }, usize::from);
     let mut ctx = BuildCtx {
         store: &store,
         home: &home,
@@ -1341,21 +1570,54 @@ fn build(
         deps: Default::default(),
         stages: Default::default(),
         catalog: catalog.as_ref(),
+        sched: potter_exec::schedule::Sched::new(jobs),
         progress: &mut progress,
     };
-    let sign_key = match publish
-        .and_then(|p| p.sign_key.as_deref())
-        .map(|k| potter_supply::sign::SigningKey::load(&k.to_string_lossy()).map_err(|e| format!("--sign-key: {e}")))
-    {
-        Some(Err(e)) => return fail(&e, 2),
-        Some(Ok(k)) => Some(k),
-        None => None,
-    };
+    let sign_key =
+        match outputs.registry.as_ref().and_then(|p| p.sign_key.as_deref()).map(|k| {
+            potter_supply::sign::SigningKey::load(&k.to_string_lossy()).map_err(|e| format!("--sign-key: {e}"))
+        }) {
+            Some(Err(e)) => return fail(&e, 2),
+            Some(Ok(k)) => Some(k),
+            None => None,
+        };
     let started = now_rfc3339();
     for t in targets {
         let built =
             potter_exec::assemble::build_target(&mut ctx, t, path, if only.contains(&t.name) { tags } else { &[] });
-        let built = match (built, publish) {
+        // The standard form of the image, for every --output.
+        let built = match built {
+            Ok(b) if outputs.any() && only.contains(&t.name) => potter_exec::oci_output::standard_image(
+                &store,
+                &home,
+                &b.manifest_digest,
+                &t.image.config,
+                outputs.compression,
+            )
+            .and_then(|manifest_digest| {
+                for to in outputs.write_files(&store, &manifest_digest, &b.reference)? {
+                    if json {
+                        emit(json!({
+                            "event": "written",
+                            "target": b.target,
+                            "to": to,
+                            "digest": manifest_digest.to_string(),
+                        }));
+                    } else {
+                        eprintln!(
+                            "[{}] wrote {}@{manifest_digest} to {}",
+                            sanitize(&b.target),
+                            sanitize(&b.reference),
+                            sanitize(&to)
+                        );
+                    }
+                }
+                // What is pushed, attested and signed is this image.
+                Ok(potter_exec::assemble::Built { manifest_digest, ..b })
+            }),
+            r => r,
+        };
+        let built = match (built, &outputs.registry) {
             (Ok(b), Some(p)) if only.contains(&t.name) => {
                 let mut warn = |w: String| (ctx.progress)(Progress::Warning(w));
                 match publish_target(
@@ -1379,12 +1641,17 @@ fn build(
                                 "referrers": referrers.iter().map(|d| d.to_string()).collect::<Vec<_>>(),
                             }));
                         } else {
-                            println!(
+                            let line = format!(
                                 "pushed {}@{} ({} attestations)",
                                 sanitize(&p.reference.to_string()),
                                 b.manifest_digest,
                                 referrers.len()
                             );
+                            if outputs.to_stdout() {
+                                eprintln!("{line}");
+                            } else {
+                                println!("{line}");
+                            }
                         }
                         Ok(b)
                     }
@@ -1410,13 +1677,18 @@ fn build(
                 if let Some(m) = render::layer_merges(&b.layers) {
                     eprintln!("[{}] layers: {m}", sanitize(&b.target));
                 }
-                println!(
+                let line = format!(
                     "{} {} (executed {}, cached {})",
                     sanitize(&b.reference),
                     b.digest,
                     b.executed,
                     b.cached
-                )
+                );
+                if outputs.to_stdout() {
+                    eprintln!("{line}");
+                } else {
+                    println!("{line}");
+                }
             }
             Err(e) => {
                 if json {
@@ -1442,7 +1714,7 @@ fn plan(
         Some(df) => kiln_store::Store::default_root()
             .and_then(kiln_store::Store::open)
             .map_err(|e| (e.to_string(), 4))
-            .and_then(|store| plan_dockerfile(df, &store)),
+            .and_then(|store| plan_dockerfile(df, &store, None)),
         None => potter_config::plan_repo(path, target)
             .map_err(|e| (e.to_string(), if e.is_infrastructure() { 4 } else { 2 })),
     };

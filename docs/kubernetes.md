@@ -1,0 +1,51 @@
+# Building in Kubernetes
+
+`deploy/Dockerfile` is an image with `potter` and what its namespace executor needs. It builds in a
+pod without a Docker socket, a daemon or KVM.
+
+```sh
+docker build -f deploy/Dockerfile -t <registry>/potter .
+```
+
+`deploy/job.yaml` is a Job that clones a repository, builds one target and pushes it. Change its image,
+repository, target and registry; the registry login is a `kubernetes.io/dockerconfigjson` Secret named
+`registry`.
+
+```sh
+kubectl create secret docker-registry registry --docker-server=... --docker-username=... --docker-password=...
+kubectl create -f deploy/job.yaml
+kubectl logs -f job/<name>
+```
+
+## What the pod needs
+
+The pod is not privileged. potter runs as uid 65535 without capabilities, in the pod's own user namespace,
+and makes each step's sandbox inside it.
+
+| Setting | Why |
+|---|---|
+| `hostUsers: false` | The pod's root is an unprivileged id on the node, and `procMount: Unmasked` requires it |
+| `procMount: Unmasked` | A step has its own PID namespace, and the kernel refuses a new `/proc` below a masked one |
+| `seccompProfile` and `appArmorProfile`: `Unconfined` | The default profiles refuse `unshare` and `mount`. potter gives every step its own seccomp filter |
+| `/dev/net/tun` as a `hostPath` | `pasta`, the network of steps that may download |
+| `allowPrivilegeEscalation` left unset | `newuidmap` gets its one capability from its file |
+
+- User namespaces need Kubernetes 1.33 (where they are on by default), containerd 2 or CRI-O, and a node
+  filesystem with id-mapped mounts (Linux 6.3 or later for all the volume types a pod mounts).
+- These settings are outside the `baseline` Pod Security Standard, so builds want a namespace of their
+  own, labelled `pod-security.kubernetes.io/enforce: privileged`.
+- A pod with its own user namespace has 65536 ids. potter needs two of them, so a step may use ids up to
+  65534 (`nobody`), and an image with files of a higher id fails to unpack.
+- On older clusters, `securityContext: {privileged: true}` in place of all of the above works too, without
+  the isolation from the node.
+- Steps are not limited one by one, as there is no cgroup delegation in a pod; the pod's `resources` bound
+  the whole build.
+- Steps with network access reach public addresses only, not the cluster's: a package mirror inside the
+  cluster is refused, as is the metadata service.
+
+## The cache
+
+`/var/lib/potter` holds the step cache and the unpacked bases. The Job uses an `emptyDir`, so each build
+starts cold unless it shares a registry cache with `--cache-from` and `--cache-to`. The cache key is made
+on first use, so builds that share a cache must share the key: pass one with `--tenant-key-file`.
+A volume kept between builds is faster, for one pod at a time.

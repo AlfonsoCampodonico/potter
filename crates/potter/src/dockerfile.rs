@@ -10,6 +10,7 @@ use kiln_oci::{ImageConfig, Platform};
 use kiln_registry::DockerConfig;
 use kiln_store::Store;
 use potter_dockerfile::{BaseConfig, BaseConfigs, LowerOptions};
+use potter_exec::base::KnownBases;
 use potter_plan::{Healthcheck, Plan, Step, Target, sanitize};
 
 /// The most a Dockerfile or a `.dockerignore` may hold.
@@ -62,6 +63,7 @@ pub fn plan_dockerfile(
     store: &Store,
     platform: &Platform,
     auth: DockerConfig,
+    known: Option<&KnownBases>,
 ) -> Result<(Plan, Vec<String>), CliError> {
     let context = canonical_context(&args.context)?;
     let inside = inside_context(&args.file, &args.context, &context)?;
@@ -77,7 +79,7 @@ pub fn plan_dockerfile(
     };
     let dockerfile_error = |e: &dyn std::fmt::Display| CliError::new(one_line(&e.to_string()), 2);
     let df = potter_dockerfile::parse(&text).map_err(|e| dockerfile_error(&e))?;
-    let configs = resolve_bases(&df, &opts, store, platform, auth)?;
+    let configs = resolve_bases(&df, &opts, store, platform, auth, known)?;
     let lowered = potter_dockerfile::lower(&df, &opts, &configs).map_err(|e| dockerfile_error(&e))?;
     let mut target = lowered.target;
     let supplied = secret_ids(&args.secrets);
@@ -97,6 +99,7 @@ pub fn resolve_bases(
     store: &Store,
     platform: &Platform,
     auth: DockerConfig,
+    known: Option<&KnownBases>,
 ) -> Result<BaseConfigs, CliError> {
     let refs = potter_dockerfile::bases(df, opts).map_err(|e| CliError::new(one_line(&e.to_string()), 2))?;
     let mut configs = BaseConfigs::new();
@@ -104,7 +107,8 @@ pub fn resolve_bases(
         let failed =
             |e: potter_exec::BuildError| CliError::new(one_line(&format!("Dockerfile:{line}: {e}")), e.exit_code());
         let (digest, config) =
-            potter_exec::base::resolve_config(store, &reference, platform, auth.clone()).map_err(failed)?;
+            potter_exec::base::resolve_config_known(store, &reference, platform, auth.clone(), known)
+                .map_err(failed)?;
         let raw = potter_exec::base::stored_config(store, &digest).map_err(failed)?;
         configs.insert(reference, base_config(digest, &config, &raw));
     }
@@ -190,6 +194,31 @@ fn inside_context(file: &Path, context: &Path, canonical: &Path) -> Result<bool,
     }
     // A directory that does not resolve holds no Dockerfile to read.
     Ok(canonical_dir(file).is_ok_and(|dir| dir.starts_with(canonical)))
+}
+
+/// For a build elsewhere: the Dockerfile's path in the context, and the `.dockerignore` that
+/// applies. A Dockerfile outside the context cannot be sent.
+pub fn in_context(file: &Path, context: &Path) -> Result<(String, Option<String>), CliError> {
+    let canonical = canonical_context(context)?;
+    let outside = || {
+        CliError::new(
+            format!(
+                "-f {}: a remote build needs its Dockerfile inside the context",
+                file.display()
+            ),
+            2,
+        )
+    };
+    if !inside_context(file, context, &canonical)? {
+        return Err(outside());
+    }
+    let ignore = dockerignore(file, &canonical, true)?;
+    let rel = lexical(file)?;
+    let rel = rel
+        .strip_prefix(lexical(context)?)
+        .or_else(|_| rel.strip_prefix(&canonical))
+        .map_err(|_| outside())?;
+    Ok((rel.to_str().ok_or_else(outside)?.to_string(), ignore))
 }
 
 /// Where the Dockerfile and the `.dockerignore` beside it may resolve: under the context when the
@@ -334,7 +363,10 @@ fn unsupported_config_warnings(target: &Target) -> Vec<String> {
                 _ => (true, field),
             };
             set.then(|| {
-                format!("{instruction} is not written to the image config yet (kiln-oci lacks the {field} field)")
+                format!(
+                    "{instruction} is not written to the kiln image's config yet (kiln-oci lacks the {field} field); \
+                     an image written with --output has it"
+                )
             })
         })
         .collect()

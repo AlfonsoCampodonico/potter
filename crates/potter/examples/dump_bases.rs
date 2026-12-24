@@ -44,7 +44,7 @@ fn run(file: &str, platform: &str) -> Result<String, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let store = kiln_store::Store::open(dir.path()).map_err(|e| e.to_string())?;
     let auth = kiln_registry::DockerConfig::anonymous();
-    let configs = dockerfile::resolve_bases(&df, &opts, &store, &platform, auth).map_err(|e| e.message)?;
+    let configs = dockerfile::resolve_bases(&df, &opts, &store, &platform, auth, None).map_err(|e| e.message)?;
     let out: serde_json::Map<String, Value> = configs.iter().map(|(r, b)| (r.clone(), base_json(b))).collect();
     let mut text = serde_json::to_string_pretty(&Value::Object(out)).map_err(|e| e.to_string())?;
     text.push('\n');

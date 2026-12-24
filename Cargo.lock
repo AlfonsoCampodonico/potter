@@ -845,6 +845,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpdate"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -865,6 +871,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -1131,7 +1138,7 @@ dependencies = [
 [[package]]
 name = "kiln-erofs"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=72c82570e6306c9ec2d60ae0473065110a8889d2#72c82570e6306c9ec2d60ae0473065110a8889d2"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
 dependencies = [
  "tar",
  "tempfile",
@@ -1141,7 +1148,7 @@ dependencies = [
 [[package]]
 name = "kiln-image"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=72c82570e6306c9ec2d60ae0473065110a8889d2#72c82570e6306c9ec2d60ae0473065110a8889d2"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
 dependencies = [
  "flate2",
  "kiln-erofs",
@@ -1159,7 +1166,7 @@ dependencies = [
 [[package]]
 name = "kiln-oci"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=72c82570e6306c9ec2d60ae0473065110a8889d2#72c82570e6306c9ec2d60ae0473065110a8889d2"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
 dependencies = [
  "kiln-registry",
  "kiln-store",
@@ -1172,7 +1179,7 @@ dependencies = [
 [[package]]
 name = "kiln-proto"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=72c82570e6306c9ec2d60ae0473065110a8889d2#72c82570e6306c9ec2d60ae0473065110a8889d2"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -1183,7 +1190,7 @@ dependencies = [
 [[package]]
 name = "kiln-registry"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=72c82570e6306c9ec2d60ae0473065110a8889d2#72c82570e6306c9ec2d60ae0473065110a8889d2"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
 dependencies = [
  "base64 0.23.1",
  "kiln-store",
@@ -1198,7 +1205,7 @@ dependencies = [
 [[package]]
 name = "kiln-run"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=72c82570e6306c9ec2d60ae0473065110a8889d2#72c82570e6306c9ec2d60ae0473065110a8889d2"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
 dependencies = [
  "kiln-image",
  "kiln-proto",
@@ -1215,7 +1222,7 @@ dependencies = [
 [[package]]
 name = "kiln-store"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=72c82570e6306c9ec2d60ae0473065110a8889d2#72c82570e6306c9ec2d60ae0473065110a8889d2"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
 dependencies = [
  "serde",
  "serde_json",
@@ -1387,6 +1394,10 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "flate2",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "kiln-erofs",
  "kiln-image",
  "kiln-oci",
@@ -1403,11 +1414,16 @@ dependencies = [
  "potter-plan",
  "potter-supply",
  "predicates",
+ "reqwest",
  "rustix",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
+ "signal-hook",
  "tar",
  "tempfile",
+ "tokio",
+ "toml",
  "vmkit",
  "zstd",
 ]
@@ -2437,8 +2453,21 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
+ "tokio-macros",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -2617,7 +2646,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vmkit"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/vmkit?rev=924ae248ee09d7969bb865085d4b6a19e1736eee#924ae248ee09d7969bb865085d4b6a19e1736eee"
+source = "git+https://github.com/AlfonsoCampodonico/vmkit?rev=ca9bf0993d5ed7c9fda86f43acb95dc5813a7af4#ca9bf0993d5ed7c9fda86f43acb95dc5813a7af4"
 dependencies = [
  "libc",
  "rustix",

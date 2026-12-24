@@ -6,9 +6,9 @@ license.workspace = true
 description = "potter's signed runtime catalog: index format, signing, fetching and resolution (P3)"
 
 [dependencies]
-kiln-oci = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "72c82570e6306c9ec2d60ae0473065110a8889d2" }
-kiln-registry = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "72c82570e6306c9ec2d60ae0473065110a8889d2" }
-kiln-store = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "72c82570e6306c9ec2d60ae0473065110a8889d2" }
+kiln-oci = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
+kiln-registry = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
+kiln-store = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
 potter-plan = { path = "../potter-plan" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

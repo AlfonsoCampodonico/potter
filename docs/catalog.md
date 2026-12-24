@@ -258,6 +258,8 @@ done, two things fail, by design:
   compiled in (step 3) and no published catalog to fetch (steps 4 and 5). PHP projects do not use
   the catalog and build as before.
 
+`scripts/catalog-setup.sh` does steps 1 to 3, up to committing the public key.
+
 1. Make the signing key, on a trusted machine:
 
    ```sh

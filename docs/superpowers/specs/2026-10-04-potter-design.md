@@ -147,7 +147,7 @@ It is meant to be serious open-source software (stable plan and cache formats, r
 | Layer capture | Each step's overlay upper is sealed and converted to an OCI-format tar diff, which goes through kiln's untrusted tar ingest into erofs | One ingest path for both executors and for OCI bases, already hardened for untrusted layers. |
 | Diff transport (VM) | A dedicated raw output disk, not vsock | High throughput. The disk size is the output cap, so the cap holds by construction. The control channel stays small. |
 | Export and `COPY --from` | Computed **on the host** from the chain's erofs layers, using kiln's merge logic | Deterministic, on the trusted side, and no guest round trip. |
-| Step chains | The steps in a target form a **linear chain**. Parallelism comes from building several targets at once | Matches overlay layering and keeps cache keys simple prefixes. |
+| Step chains | The steps in a target form a **linear chain**. Parallelism comes from building several stages or targets at once | Matches overlay layering and keeps cache keys simple prefixes. |
 | Declared inputs | Enforced: a step sees only the declared input files of itself and its ancestors (§9.2) | Makes input-precise cache keys safe instead of merely hopeful. |
 | Runtimes | A catalog of composable, signed erofs runtime layers (§7). System packages come from `apt` steps pinned to a `snapshot.debian.org` date | No package manager in the hot path, heavy dedup across tenants, reproducibility. |
 | Base OS | Minimal Debian stable (glibc) | Compatible with prebuilt native wheels, gems and npm binaries. |
@@ -664,7 +664,7 @@ Image assembly runs entirely on the host:
 3. **Image:** the run base (catalog composite or OCI layers), then the export layer, then the kiln init layer. The kiln config is built from `ImageConfig` and `processes`, and committed to `$KILN_HOME` through kiln-image's commit path.
 4. **Output:**
    - `--output kiln` (the default; tagged `potter/<target>:<git-short-sha>` and `:latest`)
-   - `--output oci-layout=<dir>` (not built yet)
+   - `--output oci-layout=<dir>` and `--output oci-archive=<file>` (a standard, compressed OCI image)
    - `--output registry=<ref>` (push through kiln)
 
 ---
@@ -676,7 +676,8 @@ Image assembly runs entirely on the host:
   - deployable roots (dirs with a provider match and a process).
   - With no workspace manifest, there is a single target at the root.
 - **Deduplication:** identical step keys across targets are executed once. The scheduler holds an in-flight map from key to a shared future, so a second target waits instead of recomputing.
-- **Scheduling:** targets run in parallel up to `--jobs` (default: host CPUs / 2 for `vm`; CPUs for `ns`). Each VM gets `--step-cpus` (default 2) and `--step-mem` (default 4 GiB).
+- **Scheduling, stages (shipped):** the stages of a target that don't use each other, and an image's own run base, build at once, up to `--jobs`. A step two of them share runs once, stages that mount the same cache take turns, and the first failure stops the steps still running (with `vm`, once their current step ends).
+- **Scheduling, targets (not yet: they build one after another):** targets run in parallel up to `--jobs` (default: host CPUs / 2 for `vm`; CPUs for `ns`). Each VM gets `--step-cpus` (default 2) and `--step-mem` (default 4 GiB).
 - **`--affected <git-ref>`:**
   - Computes each target's inputs-layer digests at HEAD and at `<ref>`, using a read-only `git` object read via `gix` with no checkout.
   - A target is affected if any inputs digest, its plan hash, or its base resolution differs. Only affected targets build.
@@ -828,7 +829,7 @@ Each milestone gets its own implementation plan.
 | P5a | Dockerfile frontend | `potter-dockerfile` (parser, lowering), the IR and executor changes it needs (stages, `docker`-layout inputs, binds, `Write`, image config), `potter plan\|build -f`, six fixtures against committed buildx snapshots | Linux (parser and lowering also macOS) | P2 (P4 for VM runs) |
 | P5b | Dockerfile proof | A live buildx oracle in CI, the BuildKit parser corpus, `cargo-fuzz`, `ADD <local archive>`, and the CLI contract for `kiln build --builder potter` | Linux | P5a |
 | P6 | Remote cache, graph and supply chain | Remote cache, tenant keys, monorepo discovery, dedup, `--affected`, `--progress json`, SBOM/provenance/signing and `potter verify` (§17), build Jobs (§18) | Linux | P2 |
-| P7 | Daemon | gRPC API, build queue, warm VM pool, concurrency and tenant quotas, wrapping the library | Linux + KVM | P4, P6 |
+| P7 | Daemon | Build queue, warm VM pool, concurrency and tenant quotas (`potter serve`, `docs/daemon.md`). Plain HTTP with streamed JSON events instead of gRPC, and one `potter build` process per build instead of the library: the CLI's events and isolation as they are. The warm VM pool is not done | Linux + KVM | P4, P6 |
 
 P2 deliberately comes before the catalog and the VM executor, so real images come out early on a host without KVM. Detectors emit catalog refs from P1a. Until P3 ships the catalog, P2 maps each ref to an upstream OCI image (`php:8.4-fpm`, `node:22-slim`, …). For PHP web targets, P2's mapping turns the `nginx` ref into an `apt-get install nginx` step on top of `php:X-fpm`, and P3 replaces it with the catalog nginx layer.
 
