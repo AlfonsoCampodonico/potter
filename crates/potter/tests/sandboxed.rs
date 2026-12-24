@@ -118,6 +118,9 @@ impl Drop for RestoreUmask {
 fn a_step_runs_with_buildkits_umask_whatever_the_callers() {
     let Some(ctx) = Ctx::new() else { return };
     let base = ctx.busybox_lower();
+    // This thread's own umask, not the one the other tests make their files with.
+    #[allow(deprecated)]
+    rustix::thread::unshare(rustix::thread::UnshareFlags::FS).unwrap();
     let _restore = RestoreUmask(rustix::process::umask(rustix::fs::Mode::WOTH));
     let ran = ctx.run(&base, "umask", "/", (0, 0), MINUTE);
     assert_eq!(ran.lines, ["0022"], "{:?}", ran.outcome.tail);

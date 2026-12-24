@@ -340,6 +340,7 @@ flowchart LR
 | `--tenant ID` | Whose cache this build uses (default `local`) |
 | `--tenant-key-file F` | The tenant's 32-byte cache key, raw or hex (default: kept in `$POTTER_HOME`) |
 | `--no-cache` | Run every step, ignoring the cache |
+| `--jobs N` | How many of a target's stages build at once (default: the CPUs, or half of them with `--executor vm`) |
 | `--cache-from`, `--cache-to` | Remote cache `<registry>[/<prefix>]` (default `$POTTER_REMOTE_CACHE`) |
 | `--affected REF` | Only build targets that changed since a git ref |
 | `--secret id=ID,src=FILE` | A build secret for steps that mount it |

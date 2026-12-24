@@ -147,7 +147,7 @@ It is meant to be serious open-source software (stable plan and cache formats, r
 | Layer capture | Each step's overlay upper is sealed and converted to an OCI-format tar diff, which goes through kiln's untrusted tar ingest into erofs | One ingest path for both executors and for OCI bases, already hardened for untrusted layers. |
 | Diff transport (VM) | A dedicated raw output disk, not vsock | High throughput. The disk size is the output cap, so the cap holds by construction. The control channel stays small. |
 | Export and `COPY --from` | Computed **on the host** from the chain's erofs layers, using kiln's merge logic | Deterministic, on the trusted side, and no guest round trip. |
-| Step chains | The steps in a target form a **linear chain**. Parallelism comes from building several targets at once | Matches overlay layering and keeps cache keys simple prefixes. |
+| Step chains | The steps in a target form a **linear chain**. Parallelism comes from building several stages or targets at once | Matches overlay layering and keeps cache keys simple prefixes. |
 | Declared inputs | Enforced: a step sees only the declared input files of itself and its ancestors (§9.2) | Makes input-precise cache keys safe instead of merely hopeful. |
 | Runtimes | A catalog of composable, signed erofs runtime layers (§7). System packages come from `apt` steps pinned to a `snapshot.debian.org` date | No package manager in the hot path, heavy dedup across tenants, reproducibility. |
 | Base OS | Minimal Debian stable (glibc) | Compatible with prebuilt native wheels, gems and npm binaries. |
@@ -676,7 +676,8 @@ Image assembly runs entirely on the host:
   - deployable roots (dirs with a provider match and a process).
   - With no workspace manifest, there is a single target at the root.
 - **Deduplication:** identical step keys across targets are executed once. The scheduler holds an in-flight map from key to a shared future, so a second target waits instead of recomputing.
-- **Scheduling:** targets run in parallel up to `--jobs` (default: host CPUs / 2 for `vm`; CPUs for `ns`). Each VM gets `--step-cpus` (default 2) and `--step-mem` (default 4 GiB).
+- **Scheduling, stages (shipped):** the stages of a target that don't use each other, and an image's own run base, build at once, up to `--jobs`. A step two of them share runs once, stages that mount the same cache take turns, and the first failure stops the steps still running (with `vm`, once their current step ends).
+- **Scheduling, targets (not yet: they build one after another):** targets run in parallel up to `--jobs` (default: host CPUs / 2 for `vm`; CPUs for `ns`). Each VM gets `--step-cpus` (default 2) and `--step-mem` (default 4 GiB).
 - **`--affected <git-ref>`:**
   - Computes each target's inputs-layer digests at HEAD and at `<ref>`, using a read-only `git` object read via `gix` with no checkout.
   - A target is affected if any inputs digest, its plan hash, or its base resolution differs. Only affected targets build.

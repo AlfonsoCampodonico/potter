@@ -63,6 +63,9 @@ enum Cmd {
         /// Tag the image (default potter/<target>:latest); with several targets, give none
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// How many of a target's stages build at once (default: the CPUs, or half of them for vm)
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        jobs: Option<u16>,
         /// A build secret for steps that mount it: id=<id>,src=<file>
         #[arg(long = "secret")]
         secrets: Vec<String>,
@@ -447,6 +450,7 @@ fn main() -> ExitCode {
             tenant,
             no_cache,
             tags,
+            jobs,
             secrets,
             progress,
             cache_from,
@@ -507,6 +511,7 @@ fn main() -> ExitCode {
                 max_layers,
                 catalog_index.as_deref(),
                 df.as_ref(),
+                jobs,
             )
         }
         Cmd::Unpack { blob, media_type, dest } => helper(potter_exec::unpack::unpack_blob(&blob, &media_type, &dest)),
@@ -1170,6 +1175,7 @@ fn rebase(
         deps: Default::default(),
         stages: Default::default(),
         catalog: catalog.as_ref(),
+        sched: Default::default(),
         progress: &mut progress,
     };
     let req = potter_exec::rebase::Request {
@@ -1314,6 +1320,7 @@ fn build(
     max_layers: Option<u32>,
     catalog_index: Option<&str>,
     dockerfile: Option<&DockerfileArgs>,
+    jobs: Option<u16>,
 ) -> ExitCode {
     use potter_exec::chain::{BuildCtx, Progress, StepState};
     use serde_json::json;
@@ -1462,6 +1469,8 @@ fn build(
         // Step output passes through unmodified (spec §11).
         Progress::Log { target, step, line } => eprintln!("[{target}/{step}] {line}"),
     };
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let jobs = jobs.map_or(if backend.is_some() { cpus / 2 } else { cpus }, usize::from);
     let mut ctx = BuildCtx {
         store: &store,
         home: &home,
@@ -1483,6 +1492,7 @@ fn build(
         deps: Default::default(),
         stages: Default::default(),
         catalog: catalog.as_ref(),
+        sched: potter_exec::schedule::Sched::new(jobs),
         progress: &mut progress,
     };
     let sign_key =

@@ -18,6 +18,7 @@ use crate::inputs::{InputsSpec, build_inputs};
 use crate::merge::{Below, LayerOpen, read_file};
 use crate::ns::{StepRun, mount_points, run_step, wrap};
 use crate::sandboxed::SandboxCtx;
+use crate::schedule::Sched;
 use crate::seal::seal_in_sandbox;
 use crate::tarball::{epoch, owner, run_user};
 use crate::unpack::ensure_unpacked;
@@ -53,6 +54,8 @@ pub struct BuildCtx<'a> {
     /// Where each stage chain ended, by (target, stage): what `Base::Stage` stacks and
     /// `CopySource::Stage` reads. A target's stages are built before its build chain.
     pub stages: BTreeMap<(String, String), ChainState>,
+    /// How many of a target's chains run at once, and what they hold.
+    pub sched: Sched,
     pub progress: &'a mut dyn FnMut(Progress),
 }
 
@@ -313,6 +316,30 @@ fn home_of(passwd: Option<&str>, uid: u64) -> Option<String> {
 /// Runs `target`'s build chain from `repo_root`, after the stages it uses (each kept in
 /// `ctx.stages`).
 pub fn run_chain(ctx: &mut BuildCtx, target: &Target, repo_root: &Path) -> Result<ChainState, BuildError> {
+    Ok(run_chains(ctx, target, repo_root, None)?.0)
+}
+
+/// A chain of a target, in the order [`run_chains`] starts them.
+struct Node<'t> {
+    /// Its name in `ctx.stages`, for a stage.
+    stage: Option<&'t str>,
+    /// Its name in progress, records and errors.
+    what: String,
+    chain: &'t Chain,
+    role: crate::stopgap::Role,
+    /// The nodes of the stages it uses.
+    after: Vec<usize>,
+}
+
+/// Runs `target`'s build chain, and its image's chain `run` when it has one of its own, after the
+/// stages they use. Chains that don't use each other run at once, `ctx.sched.jobs` at most. When
+/// one fails no other starts, the steps running are stopped, and its error is returned.
+pub(crate) fn run_chains(
+    ctx: &mut BuildCtx,
+    target: &Target,
+    repo_root: &Path,
+    run: Option<&Chain>,
+) -> Result<(ChainState, Option<ChainState>), BuildError> {
     check_supported(target)?;
     // Every chain of the target, before any of them looks anything up or boots a VM.
     if ctx.executor == ExecutorClass::Vm {
@@ -324,27 +351,164 @@ pub fn run_chain(ctx: &mut BuildCtx, target: &Target, repo_root: &Path) -> Resul
         check_vm_binds(&format!("target {name}'s image"), &target.image.runtime_steps)?;
     }
     let source_root = repo_root.join(&target.root);
-    for stage in crate::graph::stage_order(target)? {
-        let chain = &target.stages[&stage];
-        let what = format!("stage {stage} of target {}", target.name);
-        let state = run_steps(
-            ctx,
-            &what,
-            &target.name,
+    let order = crate::graph::stage_order(target)?;
+    // A stage comes after every stage it uses, so each `after` names nodes before it.
+    let after = |chain: &Chain| -> Vec<usize> {
+        crate::graph::stage_refs(chain)
+            .iter()
+            .filter_map(|r| order.iter().position(|s| s == r))
+            .collect()
+    };
+    let mut nodes: Vec<Node> = order
+        .iter()
+        .map(|stage| Node {
+            stage: Some(stage),
+            what: format!("stage {stage} of target {}", target.name),
+            chain: &target.stages[stage],
+            role: crate::stopgap::Role::Build,
+            after: after(&target.stages[stage]),
+        })
+        .collect();
+    nodes.push(Node {
+        stage: None,
+        what: target.name.clone(),
+        chain: &target.build,
+        role: crate::stopgap::Role::Build,
+        after: after(&target.build),
+    });
+    if let Some(chain) = run {
+        nodes.push(Node {
+            stage: None,
+            what: format!("{}:run", target.name),
             chain,
-            &source_root,
-            crate::stopgap::Role::Build,
-        )?;
-        ctx.stages.insert((target.name.clone(), stage), state);
+            role: crate::stopgap::Role::Run,
+            after: after(chain),
+        });
     }
-    run_steps(
-        ctx,
-        &target.name,
-        &target.name,
-        &target.build,
-        &source_root,
-        crate::stopgap::Role::Build,
-    )
+    let mut ended = if ctx.sched.jobs == 1 {
+        let mut ended = Vec::new();
+        for n in &nodes {
+            let state = run_steps(ctx, &n.what, &target.name, n.chain, &source_root, n.role)?;
+            keep_stage(ctx, target, n, &state);
+            ended.push(Some(state));
+        }
+        ended
+    } else {
+        run_nodes(ctx, target, &nodes, &source_root)?
+    };
+    let run = run.and_then(|_| ended.pop().flatten());
+    let build = ended.pop().flatten().expect("the build chain ran");
+    Ok((build, run))
+}
+
+fn keep_stage(ctx: &mut BuildCtx, target: &Target, node: &Node, state: &ChainState) {
+    if let Some(stage) = node.stage {
+        ctx.stages
+            .insert((target.name.clone(), stage.to_string()), state.clone());
+    }
+}
+
+/// What a chain's thread tells the one that started it.
+enum Event {
+    Progress(Progress),
+    /// The node's result, or what it panicked with.
+    Ended(usize, std::thread::Result<Result<Box<ChainState>, BuildError>>),
+}
+
+/// Runs `nodes` on a thread each, as [`run_chains`] says. All progress is reported from this thread.
+fn run_nodes(
+    ctx: &mut BuildCtx,
+    target: &Target,
+    nodes: &[Node],
+    source_root: &Path,
+) -> Result<Vec<Option<ChainState>>, BuildError> {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    let sched = ctx.sched.group();
+    let mut ended: Vec<Option<ChainState>> = nodes.iter().map(|_| None).collect();
+    let mut started = vec![false; nodes.len()];
+    let mut running = 0;
+    let mut failed: Option<std::thread::Result<BuildError>> = None;
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel::<Event>();
+        loop {
+            for (i, node) in nodes.iter().enumerate() {
+                let ready = !started[i] && node.after.iter().all(|&a| ended[a].is_some());
+                if failed.is_some() || running == sched.jobs || !ready {
+                    continue;
+                }
+                started[i] = true;
+                running += 1;
+                let tx = tx.clone();
+                // Everything the chain reads, copied out of `ctx`: its progress sink stays here.
+                let (store, home, tenant, index, sandbox) = (ctx.store, ctx.home, ctx.tenant, ctx.index, ctx.sandbox);
+                let (backend, secrets, catalog) = (ctx.backend, ctx.secrets, ctx.catalog);
+                let (cache_from, cache_to) = (ctx.cache_from, ctx.cache_to);
+                let (platform, auth, sched) = (ctx.platform.clone(), ctx.auth.clone(), sched.clone());
+                let (no_cache, executor, tenant_key) = (ctx.no_cache, ctx.executor, ctx.tenant_key);
+                let (deps, stages) = (ctx.deps.clone(), ctx.stages.clone());
+                scope.spawn(move || {
+                    let mut progress = |p: Progress| {
+                        let _ = tx.send(Event::Progress(p));
+                    };
+                    let mut ctx = BuildCtx {
+                        store,
+                        home,
+                        tenant,
+                        index,
+                        sandbox,
+                        platform,
+                        no_cache,
+                        auth,
+                        executor,
+                        backend,
+                        secrets,
+                        tenant_key,
+                        cache_from,
+                        cache_to,
+                        catalog,
+                        deps,
+                        stages,
+                        sched,
+                        progress: &mut progress,
+                    };
+                    let r = catch_unwind(AssertUnwindSafe(|| {
+                        run_steps(&mut ctx, &node.what, &target.name, node.chain, source_root, node.role).map(Box::new)
+                    }));
+                    let _ = tx.send(Event::Ended(i, r));
+                });
+            }
+            if running == 0 {
+                break;
+            }
+            // `tx` is here too, so this waits for as long as a chain runs.
+            match rx.recv().expect("this thread holds a sender") {
+                Event::Progress(p) => (ctx.progress)(p),
+                Event::Ended(i, r) => {
+                    running -= 1;
+                    match r {
+                        Ok(Ok(state)) => {
+                            keep_stage(ctx, target, &nodes[i], &state);
+                            ended[i] = Some(*state);
+                        }
+                        // The first failure is the build's: the others may only follow from it.
+                        Ok(Err(e)) => {
+                            sched.cancel();
+                            failed.get_or_insert(Ok(e));
+                        }
+                        Err(panic) => {
+                            sched.cancel();
+                            failed.get_or_insert(Err(panic));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    match failed {
+        None => Ok(ended),
+        Some(Ok(e)) => Err(e),
+        Some(Err(panic)) => resume_unwind(panic),
+    }
 }
 
 /// What a chain's base is built from.
@@ -441,6 +605,7 @@ fn layer_refs(base: &BaseImage) -> Vec<LayerRef> {
 /// fetched into the store: the source of a `COPY --from=<image>` or a bind from an image.
 pub(crate) fn image_layers(ctx: &BuildCtx, reference: &str, digest: Option<&str>) -> Result<Vec<LayerRef>, BuildError> {
     let known = KnownBases::of(ctx.home, ctx.tenant);
+    let _pull = ctx.sched.hold([format!("image {reference}")])?;
     let image = resolve_base_known(
         ctx.store,
         reference,
@@ -476,6 +641,8 @@ pub fn run_steps(
     let (lowered, steps) = lower_base(chain, role)?;
     let mut state = match lowered {
         LoweredBase::Oci { reference, digest } => {
+            // Two stages on one base download it once.
+            let _pull = ctx.sched.hold([format!("image {reference}")])?;
             let base = resolve_base_known(
                 ctx.store,
                 &reference,
@@ -522,9 +689,12 @@ pub fn run_steps(
     let mut vm_session: Option<crate::vm::Session> = None;
     // Layers of inputs and copies built ahead of their step for a VM's boot, by step index.
     let mut prebuilt: BTreeMap<usize, LayerRef> = BTreeMap::new();
+    // The cache disks that VM holds.
+    let mut vm_disks: Option<crate::schedule::Held> = None;
     let session = &mut vm_session;
     let result = (|| -> Result<(), BuildError> {
         for (i, step) in steps.iter().enumerate() {
+            ctx.sched.check()?;
             let sname = step.name().to_string();
             match step {
                 Step::Meta { env, workdir, user, .. } => {
@@ -628,6 +798,17 @@ pub fn run_steps(
                             .and_then(|e| Digest::parse(&e.layer?).ok())
                             .filter(|d| ctx.store.has_blob(d))
                     };
+                    // The same step in another stage running now: wait for it and take its layer. A
+                    // chain in its VM looks nothing up, and must not wait here while it holds the
+                    // VM's cache disks.
+                    let own = candidates
+                        .iter()
+                        .find(|(c, _)| *c == ctx.executor)
+                        .expect("a build looks up its own class")
+                        .1;
+                    let _step = (!ctx.no_cache && session.is_none())
+                        .then(|| ctx.sched.hold([format!("step {}", own.hex())]))
+                        .transpose()?;
                     // After a miss the rest of the chain runs in its VM, unlooked-up (spec §9.1).
                     let mut hit = candidates
                         .iter()
@@ -699,11 +880,7 @@ pub fn run_steps(
                         continue;
                     }
                     // A miss: the step runs under this build's own class.
-                    key = candidates
-                        .iter()
-                        .find(|(c, _)| *c == ctx.executor)
-                        .expect("a build looks up its own class")
-                        .1;
+                    key = own;
                     // A mount target through a symlink below would be followed on the host when
                     // the sandbox makes its mount point: refused on both executors.
                     let targets: Vec<(&str, &str)> = cache_mounts
@@ -796,6 +973,9 @@ pub fn run_steps(
                                     _ => {}
                                 }
                             }
+                            // The last VM's disks are free, and other stages wait for this one's.
+                            drop(vm_disks.take());
+                            vm_disks = Some(ctx.sched.hold(vm_caches.iter().map(|c| format!("cache {}", c.id)))?);
                             let progress = &mut *ctx.progress;
                             *session = Some(crate::vm::Session::start(
                                 backend,
@@ -891,6 +1071,7 @@ pub fn run_steps(
                         // Every layer so far, unpacked, top first.
                         for (i, layer) in state.layers.iter().enumerate() {
                             if lowers[i].is_none() {
+                                let _unpack = ctx.sched.hold([format!("unpack {}", layer.descriptor.digest)])?;
                                 lowers[i] = Some(ensure_unpacked(ctx.sandbox, ctx.store, &layer.descriptor, ctx.home)?);
                             }
                         }
@@ -912,7 +1093,9 @@ pub fn run_steps(
                             .keep();
                         runs.push(run.clone());
                         let mut mounts = Vec::new();
-                        // Held until the step ends: exclusive mounts (spec §8.5).
+                        // Held until the step ends: exclusive mounts (spec §8.5). Another stage of this
+                        // build is waited for; another build is not.
+                        let stage_held = ctx.sched.hold(cache_mounts.iter().map(|m| format!("cache {}", m.id)))?;
                         let mut held = Vec::new();
                         for m in cache_mounts {
                             check_cache_id(&sname, &m.id)?;
@@ -999,6 +1182,7 @@ pub fn run_steps(
                             secrets: secret_mounts.clone(),
                             binds: bound.mounts.clone(),
                             timeout,
+                            cancel: ctx.sched.flag(),
                             run_dir: run.join("run"),
                             keep_whole: keep_whole(&values),
                             log: &mut log,
@@ -1011,7 +1195,10 @@ pub fn run_steps(
                         }
                         let outcome = outcome.map_err(in_step(&sname))?;
                         drop(held);
+                        drop(stage_held);
                         if !outcome.status.success() {
+                            // Killed because another stage failed: not this step's failure.
+                            ctx.sched.check()?;
                             (ctx.progress)(Progress::Step {
                                 target: tname.clone(),
                                 step: sname.clone(),
@@ -1504,6 +1691,7 @@ mod tests {
             deps: BTreeMap::new(),
             stages: Default::default(),
             catalog: None,
+            sched: Default::default(),
             progress: &mut progress,
         };
         let mut bound = run("bound");
@@ -2408,6 +2596,7 @@ pub(crate) mod tests_support {
             deps: BTreeMap::new(),
             stages: Default::default(),
             catalog,
+            sched: Default::default(),
             progress: &mut progress,
         };
         f(&mut ctx)

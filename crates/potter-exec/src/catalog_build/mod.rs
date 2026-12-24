@@ -124,6 +124,7 @@ pub fn build(parts: &mut Parts, req: &Request) -> Result<Report, BuildError> {
                 catalog: catalog.as_ref(),
                 deps: Default::default(),
                 stages: Default::default(),
+                sched: Default::default(),
                 progress: &mut *parts.progress,
             };
             run_chain(&mut ctx, &recipe.target, &recipe.dir)?
@@ -355,6 +356,7 @@ fn smoke(
         catalog: Some(catalog),
         deps: Default::default(),
         stages: Default::default(),
+        sched: Default::default(),
         progress: &mut *parts.progress,
     };
     match run_steps(

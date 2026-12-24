@@ -160,6 +160,7 @@ fn with_ctx<R>(
         deps: BTreeMap::new(),
         stages: BTreeMap::new(),
         catalog: None,
+        sched: Default::default(),
         progress: &mut progress,
     };
     let r = f(&mut ctx);

@@ -114,7 +114,8 @@ pub struct StepOutcome {
     pub sealed: Option<StepSealed>,
 }
 
-pub trait BuildBackend {
+/// Shared by the chains that run at once, each with VMs of its own.
+pub trait BuildBackend: Sync {
     /// `Capabilities.max_virtio_devices` of the VMM.
     fn max_devices(&self) -> usize;
     /// Boots a VM: `Config{mode: Build}`, then `Hello` and `Ready`.

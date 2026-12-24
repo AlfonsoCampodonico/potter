@@ -23,6 +23,7 @@ pub mod publish;
 pub mod rebase;
 pub mod remote;
 pub mod sandboxed;
+pub mod schedule;
 pub mod seal;
 pub mod sonames;
 pub mod stopgap;

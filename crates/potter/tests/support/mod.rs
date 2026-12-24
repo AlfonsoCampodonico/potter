@@ -229,6 +229,7 @@ impl Ctx {
             deps: Default::default(),
             stages: Default::default(),
             catalog: None,
+            sched: Default::default(),
             progress: &mut progress,
         };
         potter_exec::chain::run_chain(&mut ctx, target, repo)
@@ -262,6 +263,7 @@ impl Ctx {
             deps: Default::default(),
             stages: Default::default(),
             catalog: None,
+            sched: Default::default(),
             progress: &mut progress,
         };
         potter_exec::assemble::build_target(&mut ctx, target, repo, tags)
@@ -302,6 +304,7 @@ impl Ctx {
             deps: Default::default(),
             stages: Default::default(),
             catalog: None,
+            sched: Default::default(),
             progress: &mut progress,
         };
         let r = potter_exec::chain::run_chain(&mut ctx, target, repo);
@@ -341,6 +344,7 @@ impl Ctx {
             deps: Default::default(),
             stages: Default::default(),
             catalog: None,
+            sched: Default::default(),
             progress: &mut progress,
         };
         let r = potter_exec::chain::run_chain(&mut ctx, target, repo);
@@ -400,6 +404,7 @@ impl Ctx {
             secrets: vec![],
             binds: vec![],
             timeout,
+            cancel: &std::sync::atomic::AtomicBool::new(false),
             run_dir: runs.join("run"),
             keep_whole: vec![],
             log: &mut log,
@@ -475,14 +480,14 @@ pub fn vm_env() -> Option<&'static VmEnv> {
 /// A backend that counts the VMs it boots.
 pub struct Counting<'a> {
     pub inner: &'a dyn potter_exec::vm::backend::BuildBackend,
-    pub boots: std::cell::Cell<usize>,
+    pub boots: std::sync::atomic::AtomicUsize,
 }
 
 impl<'a> Counting<'a> {
     pub fn new(inner: &'a dyn potter_exec::vm::backend::BuildBackend) -> Self {
         Self {
             inner,
-            boots: std::cell::Cell::new(0),
+            boots: Default::default(),
         }
     }
 }
@@ -496,7 +501,7 @@ impl potter_exec::vm::backend::BuildBackend for Counting<'_> {
         &self,
         spec: potter_exec::vm::backend::BuildSpec,
     ) -> Result<Box<dyn potter_exec::vm::backend::BuildVm>, BuildError> {
-        self.boots.set(self.boots.get() + 1);
+        self.boots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.start(spec)
     }
 }
@@ -549,6 +554,7 @@ impl Ctx {
             deps: Default::default(),
             stages: Default::default(),
             catalog: None,
+            sched: Default::default(),
             progress: &mut progress,
         };
         let r = potter_exec::chain::run_chain(&mut ctx, target, repo);

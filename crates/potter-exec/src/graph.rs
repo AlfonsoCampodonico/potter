@@ -32,7 +32,7 @@ fn sources(target: &Target) -> Vec<&str> {
 }
 
 /// The stages `chain` uses: its base, and the sources of its copies and binds, in step order.
-fn stage_refs(chain: &Chain) -> Vec<&str> {
+pub(crate) fn stage_refs(chain: &Chain) -> Vec<&str> {
     let mut out = Vec::new();
     if let Base::Stage { name } = &chain.base {
         out.push(name.as_str());

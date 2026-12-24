@@ -14,7 +14,7 @@ use kiln_store::{Digest, Store};
 use potter_catalog::Resolution;
 use potter_plan::{Base, Chain, GeneratedFile, Image, Process, Target};
 
-use crate::chain::{BuildCtx, LayerRef, Progress, StepRecord, run_chain, run_steps};
+use crate::chain::{BuildCtx, LayerRef, Progress, StepRecord, run_chains};
 use crate::error::{BuildError, io};
 use crate::merge::{ExportSpec, export_layer};
 use crate::sonames::Caps;
@@ -524,9 +524,20 @@ pub fn build_target(
     repo_root: &Path,
     tags: &[String],
 ) -> Result<Built, BuildError> {
-    let chain = run_chain(ctx, target, repo_root)?;
-    ctx.deps.insert(target.name.clone(), chain.layers.clone());
     let image = &target.image;
+    if image.export.is_empty() && (image.base != target.build.base || !image.runtime_steps.is_empty()) {
+        return Err(BuildError::Plan(format!(
+            "target {}: an image with its own base or runtime steps needs `export` paths",
+            target.name
+        )));
+    }
+    // An image that exports has a base of its own: its chain runs beside the build's.
+    let own_base = (!image.export.is_empty()).then(|| Chain {
+        base: image.base.clone(),
+        steps: image.runtime_steps.clone(),
+    });
+    let (chain, own) = run_chains(ctx, target, repo_root, own_base.as_ref())?;
+    ctx.deps.insert(target.name.clone(), chain.layers.clone());
     let infra = |e: &dyn std::fmt::Display| BuildError::Infra(format!("target {}: {e}", target.name));
     // The image's base: its own chain (the run base and its runtime steps), or with no exports
     // the build chain itself, whose run base is the OCI base it was lowered onto or its composite.
@@ -541,61 +552,7 @@ pub fn build_target(
         Option<Resolution>,
         Vec<LayerRef>,
         Vec<LayerRef>,
-    ) = if image.export.is_empty() {
-        if image.base != target.build.base || !image.runtime_steps.is_empty() {
-            return Err(BuildError::Plan(format!(
-                "target {}: an image with its own base or runtime steps needs `export` paths",
-                target.name
-            )));
-        }
-        let n = chain.base.layers().len();
-        let run_base = RunBase::new(
-            ctx.store,
-            &chain.base_ref,
-            &chain.base,
-            &chain.base.env(),
-            &chain.layers[..n],
-        )
-        .and_then(|b| match &chain.catalog {
-            Some(r) => b.with_catalog(ctx.store, r),
-            None => Ok(b),
-        })
-        .map_err(|e| infra(&e))?;
-        // A rebase resolves a composite's catalog base again; any other base is an OCI one.
-        let base = match &chain.catalog {
-            Some(_) => target.build.base.clone(),
-            None => Base::Oci {
-                reference: chain.base_ref.clone(),
-                digest: None,
-            },
-        };
-        let run_chain = Chain {
-            base,
-            steps: Vec::new(),
-        };
-        // With no export, every layer above the base is the app's.
-        let above = chain.layers[n..].to_vec();
-        (
-            run_base,
-            run_chain,
-            chain.layers.clone(),
-            chain.catalog.clone(),
-            above.clone(),
-            above,
-        )
-    } else {
-        let run_chain = Chain {
-            base: image.base.clone(),
-            steps: image.runtime_steps.clone(),
-        };
-        let run = run_steps(
-            ctx,
-            &format!("{}:run", target.name),
-            &target.name,
-            &run_chain,
-            &repo_root.join(&target.root),
-            crate::stopgap::Role::Run,
-        )?;
+    ) = if let (Some(run_chain), Some(run)) = (own_base, own) {
         let mut layers = run.layers.clone();
         let run_base = RunBase::of(ctx.store, &run).map_err(|e| infra(&e))?;
         steps.extend(run.records.iter().cloned());
@@ -633,6 +590,42 @@ pub fn build_target(
         kept.push(export.clone());
         layers.push(export.clone());
         (run_base, run_chain, layers, run.catalog, kept, vec![export])
+    } else {
+        let n = chain.base.layers().len();
+        let run_base = RunBase::new(
+            ctx.store,
+            &chain.base_ref,
+            &chain.base,
+            &chain.base.env(),
+            &chain.layers[..n],
+        )
+        .and_then(|b| match &chain.catalog {
+            Some(r) => b.with_catalog(ctx.store, r),
+            None => Ok(b),
+        })
+        .map_err(|e| infra(&e))?;
+        // A rebase resolves a composite's catalog base again; any other base is an OCI one.
+        let base = match &chain.catalog {
+            Some(_) => target.build.base.clone(),
+            None => Base::Oci {
+                reference: chain.base_ref.clone(),
+                digest: None,
+            },
+        };
+        let run_chain = Chain {
+            base,
+            steps: Vec::new(),
+        };
+        // With no export, every layer above the base is the app's.
+        let above = chain.layers[n..].to_vec();
+        (
+            run_base,
+            run_chain,
+            chain.layers.clone(),
+            chain.catalog.clone(),
+            above.clone(),
+            above,
+        )
     };
     if !image.files.is_empty() {
         let file = files_layer(&image.files, tmp(ctx)?)?;

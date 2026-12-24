@@ -291,7 +291,11 @@ fn egress_opens_only_for_steps_that_ask_in_one_vm() {
     let (state, lines) = ctx.vm_chain(&target, repo.path(), &backend);
     let state = state.unwrap_or_else(|e| panic!("{e}: {lines:?}"));
     assert_eq!(state.executed, 3);
-    assert_eq!(backend.boots.get(), 1, "one VM for the whole chain (D1)");
+    assert_eq!(
+        backend.boots.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "one VM for the whole chain (D1)"
+    );
 }
 
 #[test]

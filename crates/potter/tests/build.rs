@@ -654,3 +654,95 @@ fn a_published_image_carries_signed_attestations_that_verify() {
     let statement = base64::engine::general_purpose::STANDARD.decode(payload).unwrap();
     assert!(String::from_utf8_lossy(&statement).contains("laravel/framework"));
 }
+
+/// A Dockerfile's `(code, events, stderr)`, built with `--progress json`.
+fn dockerfile_events(ctx: &Ctx, text: &str, extra: &[&str]) -> (i32, Vec<serde_json::Value>, String) {
+    let repo = tempfile::tempdir().unwrap();
+    let file = repo.path().join("Dockerfile");
+    std::fs::write(&file, text).unwrap();
+    let mut args = vec!["--progress", "json", "-f", file.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    let (code, stdout, stderr) = build(ctx, repo.path(), &args);
+    let events = stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    (code, events, stderr)
+}
+
+/// The events named `kind`, by the stage or target they are of.
+fn of_kind<'e>(events: &'e [serde_json::Value], kind: &str) -> Vec<(usize, &'e str)> {
+    let all = events.iter().enumerate().filter(|(_, e)| e["event"] == kind);
+    all.map(|(i, e)| (i, e["target"].as_str().unwrap())).collect()
+}
+
+/// Two stages that don't use each other, and a last one that copies from both.
+fn two_stages(base: &str, a: &str, b: &str) -> String {
+    format!(
+        "FROM {base} AS a\nRUN {a}\nFROM {base} AS b\nRUN {b}\nFROM {base}\n\
+         COPY --from=a /out /a\nCOPY --from=b /out /b\nRUN cat /a /b > /both\n"
+    )
+}
+
+#[test]
+fn stages_build_at_once_up_to_jobs_into_the_same_image() {
+    let (_reg, _dir, base) = support::serve_busybox();
+    let text = two_stages(&base, "sleep 1; echo a > /out", "sleep 1; echo b > /out");
+    let mut digests = Vec::new();
+    for (jobs, together) in [("1", false), ("4", true)] {
+        let Some(ctx) = Ctx::new() else { return };
+        let (code, events, stderr) = dockerfile_events(&ctx, &text, &["--jobs", jobs]);
+        assert_eq!(code, 0, "{stderr}");
+        let first_sealed = of_kind(&events, "sealed")[0].0;
+        let started = of_kind(&events, "step_start");
+        assert_eq!(started.len(), 3, "{events:?}");
+        assert_eq!(started[1].0 < first_sealed, together, "--jobs {jobs}: {events:?}");
+        // The last stage waits for both.
+        assert!(started[2].0 > of_kind(&events, "sealed")[1].0, "{events:?}");
+        digests.push(events.last().unwrap()["digest"].clone());
+    }
+    assert_eq!(digests[0], digests[1]);
+}
+
+#[test]
+fn a_step_two_stages_share_runs_once() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let same = "sleep 1; echo x > /out";
+    let (code, events, stderr) = dockerfile_events(&ctx, &two_stages(&base, same, same), &["--jobs", "4"]);
+    assert_eq!(code, 0, "{stderr}");
+    // The shared step and the last stage's.
+    assert_eq!(of_kind(&events, "step_start").len(), 2, "{events:?}");
+    assert_eq!(of_kind(&events, "cache_hit").len(), 1, "{events:?}");
+}
+
+#[test]
+fn stages_that_share_a_cache_mount_take_turns() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    // Each stage leaves a line for the other; at the end one of them saw both.
+    let mounted = |me: &str| format!("--mount=type=cache,id=c,target=/c echo {me} >> /c/n; sleep 1; cp /c/n /out");
+    let text =
+        two_stages(&base, &mounted("a"), &mounted("b")).replace("RUN cat", "RUN grep -hc . /a /b | grep 2 && cat");
+    let (code, events, stderr) = dockerfile_events(&ctx, &text, &["--jobs", "4"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["event"] == "warning" && e["message"].as_str().unwrap().contains("in use")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_failing_stage_stops_the_others_and_is_the_error() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let started = std::time::Instant::now();
+    let text = two_stages(&base, "sleep 300; touch /out", "sleep 2; exit 7");
+    let (code, events, stderr) = dockerfile_events(&ctx, &text, &["--jobs", "4"]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("exit status: 7"), "{stderr}");
+    assert!(started.elapsed().as_secs() < 100, "the sleeping stage was not stopped");
+    let failed = of_kind(&events, "failed");
+    assert_eq!(failed.len(), 1, "{events:?}");
+    assert!(failed[0].1.contains('b'), "{events:?}");
+    assert_eq!(of_kind(&events, "step_start").len(), 2, "{events:?}");
+}
