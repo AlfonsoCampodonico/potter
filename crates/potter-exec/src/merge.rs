@@ -405,7 +405,7 @@ fn resolve(map: &BTreeMap<String, Node>, path: &str) -> Option<String> {
                 done.clear();
             }
             let mut next = split(target);
-            next.extend(todo.drain(..));
+            next.append(&mut todo);
             todo = next;
         }
     }
