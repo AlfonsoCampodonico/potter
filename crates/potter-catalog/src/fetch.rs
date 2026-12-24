@@ -454,8 +454,13 @@ pub fn write_layout(
         (INDEX_TAG.to_string(), index_manifest.clone()),
     ];
     for (desc, path) in layers {
+        // Two architectures can share a layer: it has one name.
+        let tag = layer_tag(&desc.digest);
+        if named.iter().any(|(n, _)| *n == tag) {
+            continue;
+        }
         copy_blob(path, &blobs, desc)?;
-        named.push((layer_tag(&desc.digest), manifest(LAYER_TYPE, desc.clone(), None)?));
+        named.push((tag, manifest(LAYER_TYPE, desc.clone(), None)?));
     }
 
     let index_json = dir.join("index.json");

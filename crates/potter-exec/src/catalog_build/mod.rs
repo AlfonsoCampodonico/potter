@@ -215,7 +215,7 @@ pub fn build(parts: &mut Parts, req: &Request) -> Result<Report, BuildError> {
     for (b, (_, outcome)) in built.iter().zip(assigned.outcomes) {
         let entry = assigned
             .index
-            .by_digest(&b.entry.digest)
+            .by_digest_on(&b.entry.digest, b.entry.arch)
             .cloned()
             .expect("every built layer has an entry");
         // The layer's bytes hold its metadata, so the same digest is the same entry.
@@ -288,9 +288,11 @@ pub fn merge(store: &Store, home: &Path, auth: DockerConfig, req: &MergeRequest)
     )?;
     let mut blobs = Vec::new();
     for e in index.current() {
+        // A layout holds the layers current in it: one that lists the layer only as superseded
+        // does not have it.
         let from = builds
             .iter()
-            .find(|b| b.index.by_digest(&e.digest).is_some())
+            .find(|b| b.index.current().any(|c| c.digest == e.digest))
             .expect("every merged entry comes from a layout");
         let d = fetch_layer(from, e, store, auth.clone())?;
         blobs.push((d.clone(), store.blob_path(&d.digest)));

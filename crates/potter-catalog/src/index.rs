@@ -86,7 +86,7 @@ impl Index {
         if index.entries.len() > MAX_ENTRIES {
             return Err(hostile(format!("index has more than {MAX_ENTRIES} entries")));
         }
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeMap<&str, Vec<&Entry>> = BTreeMap::new();
         for e in &index.entries {
             for (field, value) in [("digest", &e.digest), ("diff_id", &e.diff_id)] {
                 if !is_sha256(value) {
@@ -99,9 +99,13 @@ impl Index {
                     e.name, e.executor
                 )));
             }
-            if !seen.insert(e.digest.as_str()) {
+            // A layer without machine code (pipenv) can come out the same on both architectures:
+            // one entry for each, alike in all they say about the layer.
+            let twins = seen.entry(e.digest.as_str()).or_default();
+            if twins.iter().any(|t| t.arch == e.arch || !t.same_layer(e)) {
                 return Err(hostile(format!("duplicate digest {}", e.digest)));
             }
+            twins.push(e);
         }
         Ok(index)
     }
@@ -115,14 +119,40 @@ impl Index {
 
     /// Entries no other entry supersedes.
     pub fn current(&self) -> impl Iterator<Item = &Entry> {
-        let superseded: BTreeSet<&str> = self.entries.iter().filter_map(|e| e.supersedes.as_deref()).collect();
+        let superseded: BTreeSet<(&str, Arch)> = self
+            .entries
+            .iter()
+            .filter_map(|e| Some((e.supersedes.as_deref()?, e.arch)))
+            .collect();
         self.entries
             .iter()
-            .filter(move |e| !superseded.contains(e.digest.as_str()))
+            .filter(move |e| !superseded.contains(&(e.digest.as_str(), e.arch)))
     }
 
+    /// The entry of `digest` on `arch`.
+    pub fn by_digest_on(&self, digest: &str, arch: Arch) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.digest == digest && e.arch == arch)
+    }
+
+    /// An entry of `digest`, on any architecture: entries that share a digest differ only in
+    /// `arch`, `executor`, `supersedes` and `fixes`.
     pub fn by_digest(&self, digest: &str) -> Option<&Entry> {
         self.entries.iter().find(|e| e.digest == digest)
+    }
+}
+
+impl Entry {
+    /// Whether `other` says the same about the layer: everything but what belongs to the entry
+    /// (`arch`, `executor`, `supersedes` and `fixes`).
+    fn same_layer(&self, other: &Entry) -> bool {
+        let layer = |e: &Entry| Entry {
+            arch: Arch::X86_64,
+            executor: String::new(),
+            supersedes: None,
+            fixes: vec![],
+            ..e.clone()
+        };
+        layer(self) == layer(other)
     }
 }
 
@@ -221,6 +251,49 @@ mod tests {
     fn duplicate_digest_is_hostile() {
         let err = Index::parse(&bytes(&index(vec![entry(1), entry(1)]))).unwrap_err();
         assert!(matches!(err, CatalogError::Hostile(m) if m.contains("duplicate")));
+    }
+
+    #[test]
+    fn one_layer_may_be_listed_once_per_arch() {
+        let x86 = entry(1);
+        let mut arm = entry(1);
+        arm.arch = Arch::Aarch64;
+        arm.executor = "vm".into();
+        arm.fixes = vec!["CVE-2026-1".into()];
+        let i = Index::parse(&bytes(&index(vec![x86.clone(), arm.clone()]))).unwrap();
+        assert_eq!(i.by_digest_on(&d(1), Arch::X86_64), Some(&x86));
+        assert_eq!(i.by_digest_on(&d(1), Arch::Aarch64), Some(&arm));
+
+        // Twice on one arch, or two entries that disagree about the layer.
+        let twice = index(vec![x86.clone(), arm.clone(), arm.clone()]);
+        assert!(matches!(Index::parse(&bytes(&twice)), Err(CatalogError::Hostile(m)) if m.contains("duplicate")));
+        for change in [
+            (|e: &mut Entry| e.name = "go".into()) as fn(&mut Entry),
+            |e| e.version = "9".into(),
+            |e| e.diff_id = d(9),
+            |e| e.size += 1,
+            |e| e.abi.clear(),
+            |e| e.requires.clear(),
+        ] {
+            let mut other = arm.clone();
+            change(&mut other);
+            let err = Index::parse(&bytes(&index(vec![x86.clone(), other]))).unwrap_err();
+            assert!(
+                matches!(&err, CatalogError::Hostile(m) if m.contains("duplicate")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn superseding_a_shared_layer_on_one_arch_keeps_it_on_the_other() {
+        let x86 = entry(1);
+        let mut arm = entry(1);
+        arm.arch = Arch::Aarch64;
+        let mut new = entry(2);
+        new.supersedes = Some(d(1));
+        let i = index(vec![x86, arm.clone(), new.clone()]);
+        assert_eq!(i.current().collect::<Vec<_>>(), [&arm, &new]);
     }
 
     #[test]

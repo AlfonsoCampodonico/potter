@@ -551,6 +551,74 @@ fn merge_makes_one_index_from_both_architectures() {
     assert_eq!(code, 2);
 }
 
+/// A layer both architectures build byte for byte the same (pipenv) is listed for each, stored
+/// once, and superseded on one architecture without leaving the other.
+#[test]
+fn merge_lists_a_shared_layer_for_each_architecture() {
+    use potter_catalog::Arch;
+    let mut l = Layouts::new();
+    let (key, public) = l.key("catalog");
+    let on = |l: &mut Layouts, arch, text: &str| l.entry("pipenv", arch, text);
+    let (x86, arm) = (
+        on(&mut l, Arch::X86_64, "shared"),
+        on(&mut l, Arch::Aarch64, "arm-first"),
+    );
+    let mut new_x86 = on(&mut l, Arch::X86_64, "x86-next");
+    new_x86.supersedes = Some(x86.digest.clone());
+    // aarch64 now builds the layer x86_64 had, while x86_64 moves on from it.
+    let mut new_arm = on(&mut l, Arch::Aarch64, "shared");
+    new_arm.supersedes = Some(arm.digest.clone());
+    assert_eq!(new_arm.digest, x86.digest);
+
+    let trust = [("POTTER_CATALOG_KEY", public.as_path())];
+    let home = l.dir.path().join("home");
+    let merge = |layouts: [&Path; 2], out: &Path, previous: Option<&Path>| {
+        let mut a = vec!["catalog".to_string(), "build".into(), "--out".into()];
+        a.push(out.display().to_string());
+        a.extend(["--sign-key".into(), key.display().to_string()]);
+        a.extend(["--merge-key".into(), public.display().to_string()]);
+        for d in layouts {
+            a.extend(["--merge".into(), d.display().to_string()]);
+        }
+        if let Some(p) = previous {
+            a.extend(["--previous".into(), format!("oci-layout:{}", p.display())]);
+        }
+        potter_env(&home, &a.iter().map(String::as_str).collect::<Vec<_>>(), &trust)
+    };
+    let verify = |at: &Path, home: &str| {
+        let at = PathBuf::from(format!("oci-layout:{}", at.display()));
+        let env = [("POTTER_CATALOG", at.as_path()), trust[0]];
+        potter_env(&l.dir.path().join(home), &["catalog", "verify"], &env)
+    };
+
+    let mut shared_arm = x86.clone();
+    shared_arm.arch = Arch::Aarch64;
+    let a = l.write("a", 1, vec![x86.clone()], &key);
+    let b = l.write("b", 1, vec![shared_arm.clone()], &key);
+    let first = l.dir.path().join("first");
+    let (code, _, stderr) = merge([&a, &b], &first, None);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(layout_index(&first).entries, [x86.clone(), shared_arm]);
+    let names = std::fs::read_to_string(first.join("index.json")).unwrap();
+    assert_eq!(
+        names.matches("\"layer-").count(),
+        1,
+        "one name for the one layer: {names}"
+    );
+    let (code, stdout, stderr) = verify(&first, "reader");
+    assert_eq!((code, stdout.trim()), (0, "ok 2 layers"), "{stderr}");
+
+    let before = vec![x86, arm];
+    let previous = l.write("previous", 4, before.clone(), &key);
+    let a = l.write("a2", 5, [before.clone(), vec![new_x86]].concat(), &key);
+    let b = l.write("b2", 5, [before, vec![new_arm]].concat(), &key);
+    let next = l.dir.path().join("next");
+    let (code, _, stderr) = merge([&a, &b], &next, Some(&previous));
+    assert_eq!(code, 0, "{stderr}");
+    let (code, stdout, stderr) = verify(&next, "reader2");
+    assert_eq!((code, stdout.trim()), (0, "ok 2 layers"), "{stderr}");
+}
+
 /// `potter key generate --ed25519` makes the directory it writes into.
 #[test]
 fn key_generate_makes_its_directory() {
