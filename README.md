@@ -26,6 +26,7 @@ image was made. Detection only parses files; it never runs your code.
 | PHP layers the stopgap cannot map (for example Octane's RoadRunner and FrankenPHP servers) | Refused, naming the catalog milestone (P3) |
 | Dockerfile frontend (`potter plan -f`, `potter build -f`) | Works on `ns` and `vm`, with refusals named by line (exit 2). `ADD` of a local archive is not supported yet (P5b), and `RUN --mount=type=bind` is refused on `vm` |
 | `potter catalog ls`, `resolve`, `verify`, `affected` | Works. The catalog is built and published by CI (`.github/workflows/catalog.yml`) |
+| Builds in Kubernetes | Works in an unprivileged pod with its own user namespace: `deploy/Dockerfile`, `deploy/job.yaml` and [docs/kubernetes.md](docs/kubernetes.md) |
 | PHP in the catalog, build daemon (P7) | Not started |
 
 `potter build` refuses unsupported parts of a plan by name, with the milestone that ships them

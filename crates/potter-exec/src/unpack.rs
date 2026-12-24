@@ -100,7 +100,7 @@ mod linux {
     use super::{UnpackLimits, UnpackSummary};
     use crate::error::{BuildError, io};
     use crate::merge::normalise;
-    use crate::sandboxed::IDS;
+    use crate::sandboxed::ids as mapped_ids;
 
     fn hostile(what: impl std::fmt::Display) -> BuildError {
         BuildError::Hostile(what.to_string())
@@ -167,9 +167,10 @@ mod linux {
         let (Ok(u), Ok(g)) = (u32::try_from(uid), u32::try_from(gid)) else {
             return Err(hostile(format!("{path}: ids {uid}:{gid} are out of range")));
         };
-        if u > IDS || g > IDS {
+        let mapped = mapped_ids();
+        if u > mapped || g > mapped {
             return Err(hostile(format!(
-                "{path}: ids {uid}:{gid} are beyond the {IDS} mapped ids"
+                "{path}: ids {uid}:{gid} are beyond the {mapped} mapped ids"
             )));
         }
         Ok((Uid::from_raw(u), Gid::from_raw(g)))

@@ -13,7 +13,6 @@ use potter_plan::Command as StepCommand;
 use vmkit::sandbox::{self, Command, Ids, Mount, Network, Program, Root, Spec, User};
 
 use crate::error::{BuildError, io};
-use crate::sandboxed::IDS;
 
 /// Lines of output kept for a failure report (spec §12).
 pub const TAIL: usize = 200;
@@ -382,7 +381,9 @@ pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
             work: r.work.clone(),
         },
         mounts,
-        ids: Ids::Subordinate { count: IDS },
+        ids: Ids::Subordinate {
+            count: crate::sandboxed::ids(),
+        },
         network: if r.network {
             Network::Egress(vmkit::NetSpec::default())
         } else {
