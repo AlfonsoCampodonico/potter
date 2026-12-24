@@ -12,7 +12,7 @@ use potter_cache::{CacheKey, Entry, ExecutorClass, Index, PotterHome, StepInput,
 use potter_catalog::{Arch, Location, Resolution, Verified, fetch_layer, is_php_only, resolve};
 use potter_plan::{Base, CacheMount, CatalogRef, Chain, CopySource, InputsLayout, Step, Target};
 
-use crate::base::{BaseImage, layer_reader, resolve_base};
+use crate::base::{BaseImage, KnownBases, resolve_base_known};
 use crate::error::{BuildError, io};
 use crate::inputs::{InputsSpec, build_inputs};
 use crate::merge::{Below, LayerOpen, read_file};
@@ -244,16 +244,21 @@ fn now() -> u64 {
 }
 
 /// Opens each layer of `layers` (bottom first) for the merged view.
-pub(crate) fn openers<'a>(store: &'a Store, layers: &'a [LayerRef]) -> Vec<LayerOpen<'a>> {
+pub(crate) fn openers<'a>(store: &'a Store, home: &PotterHome, layers: &'a [LayerRef]) -> Vec<LayerOpen<'a>> {
+    let listings = home.listings();
     layers
         .iter()
-        .map(|l| Box::new(move || layer_reader(store, &l.descriptor)) as LayerOpen<'a>)
+        .map(|l| LayerOpen::stored(store, &l.descriptor, &listings))
         .collect()
 }
 
 /// `/etc/passwd` and `/etc/group` of the merged view, when they exist.
-fn accounts(store: &Store, layers: &[LayerRef]) -> Result<(Option<String>, Option<String>), BuildError> {
-    let open = openers(store, layers);
+fn accounts(
+    store: &Store,
+    home: &PotterHome,
+    layers: &[LayerRef],
+) -> Result<(Option<String>, Option<String>), BuildError> {
+    let open = openers(store, home, layers);
     let read = |p: &str| -> Result<Option<String>, BuildError> {
         Ok(read_file(&open, p, 1 << 20)?.map(|b| String::from_utf8_lossy(&b).into_owned()))
     };
@@ -261,12 +266,18 @@ fn accounts(store: &Store, layers: &[LayerRef]) -> Result<(Option<String>, Optio
 }
 
 /// Numeric ids for `spec`, looking names up in the image only when needed.
-fn ids(spec: &str, store: &Store, layers: &[LayerRef], what: &str) -> Result<(u64, u64, Option<String>), BuildError> {
+fn ids(
+    spec: &str,
+    store: &Store,
+    home: &PotterHome,
+    layers: &[LayerRef],
+    what: &str,
+) -> Result<(u64, u64, Option<String>), BuildError> {
     let numeric = owner_is_numeric(spec);
     let (passwd, group) = if numeric {
         (None, None)
     } else {
-        accounts(store, layers)?
+        accounts(store, home, layers)?
     };
     let (uid, gid) =
         owner(spec, passwd.as_deref(), group.as_deref()).map_err(|e| BuildError::Plan(format!("{what}: {e}")))?;
@@ -278,13 +289,14 @@ fn ids(spec: &str, store: &Store, layers: &[LayerRef], what: &str) -> Result<(u6
 fn run_ids(
     user: &str,
     store: &Store,
+    home: &PotterHome,
     layers: &[LayerRef],
     what: &str,
 ) -> Result<(u64, u64, Option<String>), BuildError> {
     if user.parse::<u64>().is_err() {
-        return ids(user, store, layers, what);
+        return ids(user, store, home, layers, what);
     }
-    let (passwd, group) = accounts(store, layers)?;
+    let (passwd, group) = accounts(store, home, layers)?;
     let (uid, gid) =
         run_user(user, passwd.as_deref(), group.as_deref()).map_err(|e| BuildError::Plan(format!("{what}: {e}")))?;
     Ok((uid, gid, passwd))
@@ -428,7 +440,15 @@ fn layer_refs(base: &BaseImage) -> Vec<LayerRef> {
 /// The layers of the image `reference` (pinned to `digest`), resolved like an OCI base and
 /// fetched into the store: the source of a `COPY --from=<image>` or a bind from an image.
 pub(crate) fn image_layers(ctx: &BuildCtx, reference: &str, digest: Option<&str>) -> Result<Vec<LayerRef>, BuildError> {
-    let image = resolve_base(ctx.store, reference, digest, &ctx.platform, ctx.auth.clone())?;
+    let known = KnownBases::of(ctx.home, ctx.tenant);
+    let image = resolve_base_known(
+        ctx.store,
+        reference,
+        digest,
+        &ctx.platform,
+        ctx.auth.clone(),
+        Some(&known),
+    )?;
     Ok(layer_refs(&image))
 }
 
@@ -456,12 +476,13 @@ pub fn run_steps(
     let (lowered, steps) = lower_base(chain, role)?;
     let mut state = match lowered {
         LoweredBase::Oci { reference, digest } => {
-            let base = resolve_base(
+            let base = resolve_base_known(
                 ctx.store,
                 &reference,
                 digest.as_deref(),
                 &ctx.platform,
                 ctx.auth.clone(),
+                Some(&KnownBases::of(ctx.home, ctx.tenant)),
             )?;
             ChainState::on(base, reference, None)
         }
@@ -699,7 +720,8 @@ pub fn run_steps(
                     check_mount_targets(ctx, &sname, &state.layers, &targets)?;
                     let started = Instant::now();
                     let (d, size, upper) = if ctx.executor == ExecutorClass::Vm {
-                        let (uid, gid, passwd) = run_ids(user, ctx.store, &state.layers, &format!("step {sname}"))?;
+                        let (uid, gid, passwd) =
+                            run_ids(user, ctx.store, ctx.home, &state.layers, &format!("step {sname}"))?;
                         if let Some(home) = home_of(passwd.as_deref(), uid) {
                             step_env.entry("HOME".into()).or_insert(home);
                         }
@@ -877,7 +899,8 @@ pub fn run_steps(
                             .rev()
                             .map(|l| l.clone().expect("unpacked above"))
                             .collect();
-                        let (uid, gid, passwd) = run_ids(user, ctx.store, &state.layers, &format!("step {sname}"))?;
+                        let (uid, gid, passwd) =
+                            run_ids(user, ctx.store, ctx.home, &state.layers, &format!("step {sname}"))?;
                         if let Some(home) = home_of(passwd.as_deref(), uid) {
                             step_env.entry("HOME".into()).or_insert(home);
                         }
@@ -1078,7 +1101,7 @@ fn check_mount_targets(
     if targets.is_empty() {
         return Ok(());
     }
-    let below = Below::of(&openers(ctx.store, layers))?;
+    let below = Below::of(&openers(ctx.store, ctx.home, layers))?;
     for (what, target) in targets {
         if let Some(link) = below.symlink_on(target) {
             return Err(BuildError::Plan(format!(
@@ -1168,10 +1191,10 @@ fn host_layer(
             mode,
             ..
         } => {
-            let (uid, gid, _) = ids(who, ctx.store, layers, &format!("step {sname}"))?;
+            let (uid, gid, _) = ids(who, ctx.store, ctx.home, layers, &format!("step {sname}"))?;
             // Only the docker layout looks at the filesystem below.
             let below = match layout {
-                InputsLayout::Docker => Below::of(&openers(ctx.store, layers))?,
+                InputsLayout::Docker => Below::of(&openers(ctx.store, ctx.home, layers))?,
                 InputsLayout::Tree => Below::empty(),
             };
             let spec = InputsSpec {
@@ -1195,8 +1218,8 @@ fn host_layer(
             owner: who,
             ..
         } => {
-            let (uid, gid, _) = ids(who, ctx.store, layers, &format!("step {sname}"))?;
-            let below = Below::of(&openers(ctx.store, layers))?;
+            let (uid, gid, _) = ids(who, ctx.store, ctx.home, layers, &format!("step {sname}"))?;
+            let below = Below::of(&openers(ctx.store, ctx.home, layers))?;
             crate::write::build_write(dirs, files, (uid, gid), epoch(), &below, file).map_err(in_step(sname))?
         }
         Step::CopyFrom {
@@ -1222,7 +1245,7 @@ fn host_layer(
                     })?,
                 CopySource::Image { reference, digest } => image_layers(ctx, reference, digest.as_deref())?,
             };
-            let (uid, gid, _) = ids(who, ctx.store, layers, &format!("step {sname}"))?;
+            let (uid, gid, _) = ids(who, ctx.store, ctx.home, layers, &format!("step {sname}"))?;
             // A Dockerfile's copy is placed over the filesystem below, its globs expanded and the
             // directories it makes the step's, as BuildKit's `mkdir -p` makes them. A copy between
             // targets (potter.toml) keeps its own placement: blind to what is below, its paths
@@ -1230,7 +1253,7 @@ fn host_layer(
             let (below, made_dirs, globs) = match from {
                 CopySource::Target(_) => (Below::empty(), ((0, 0), 0o755), false),
                 _ => (
-                    Below::of(&openers(ctx.store, layers))?,
+                    Below::of(&openers(ctx.store, ctx.home, layers))?,
                     ((uid, gid), mode.map_or(0o755, |m| m & 0o777)),
                     true,
                 ),
@@ -1247,7 +1270,7 @@ fn host_layer(
                 spill_dir: &spill,
                 below: &below,
             };
-            crate::merge::copy_layer(&openers(ctx.store, &source_layers), &spec, file)
+            crate::merge::copy_layer(&openers(ctx.store, ctx.home, &source_layers), &spec, file)
                 .map_err(in_step(sname))?
                 .0
         }
@@ -1437,17 +1460,18 @@ mod tests {
         let layer = b.into_inner().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = kiln_store::Store::open(dir.path().join("kiln")).unwrap();
+        let home = PotterHome::open(dir.path().join("potter")).unwrap();
         let d = store.put_bytes(&layer).unwrap();
         let layers = [LayerRef {
             descriptor: Descriptor::new(media::OCI_LAYER_TAR, d.clone(), layer.len() as u64),
             diff_id: d,
         }];
-        let (uid, gid, passwd) = run_ids("1001", &store, &layers, "x").unwrap();
+        let (uid, gid, passwd) = run_ids("1001", &store, &home, &layers, "x").unwrap();
         assert_eq!((uid, gid), (1001, 50));
         assert_eq!(home_of(passwd.as_deref(), uid).as_deref(), Some("/app"));
-        assert_eq!(run_ids("4242", &store, &layers, "x").unwrap().1, 0);
-        assert_eq!(run_ids("4242", &store, &[], "x").unwrap().1, 0);
-        assert_eq!(run_ids("1001:7", &store, &layers, "x").unwrap().1, 7);
+        assert_eq!(run_ids("4242", &store, &home, &layers, "x").unwrap().1, 0);
+        assert_eq!(run_ids("4242", &store, &home, &[], "x").unwrap().1, 0);
+        assert_eq!(run_ids("1001:7", &store, &home, &layers, "x").unwrap().1, 7);
     }
 
     #[test]
@@ -2164,7 +2188,7 @@ mod tests {
             digest,
         };
         let digest = with_ctx(dir.path(), &host(), None, |ctx| {
-            resolve_base(ctx.store, &reference, None, &ctx.platform, ctx.auth.clone())
+            crate::base::resolve_base(ctx.store, &reference, None, &ctx.platform, ctx.auth.clone())
                 .unwrap()
                 .key_digest()
         });
@@ -2394,7 +2418,8 @@ pub(crate) mod tests_support {
         let Base::Oci { reference, .. } = &t.build.base else {
             panic!("an OCI base")
         };
-        let base = resolve_base(store, reference, None, &Platform::host(), DockerConfig::anonymous()).unwrap();
+        let base =
+            crate::base::resolve_base(store, reference, None, &Platform::host(), DockerConfig::anonymous()).unwrap();
         let step = crate::stopgap::lower_step(&t.build.steps[0]);
         let Step::Run { env, .. } = &step else {
             panic!("a run step")

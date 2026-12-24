@@ -279,6 +279,19 @@ fn a_tag_without_one_target_is_a_usage_error_before_any_home_opens() {
 #[test]
 fn output_flags_are_checked_before_anything_runs() {
     build_fails(&["--output", "oci=x"], 2, "--output: expected registry=<ref>");
+    for empty in ["oci-archive=", "oci-layout="] {
+        build_fails(&["--output", empty], 2, "--output: expected registry=<ref>");
+    }
+    build_fails(
+        &["--output", "oci-archive=-", "--progress", "json", "--target", "app"],
+        2,
+        "both write to stdout",
+    );
+    build_fails(
+        &["--output", "oci-archive=x.tar"],
+        2,
+        "--output needs exactly one --target",
+    );
     build_fails(&["--output", "registry=Bad Ref"], 2, "--output");
     build_fails(
         &["--output", "registry=r.example/app:1"],
@@ -747,10 +760,10 @@ fn unsupported_image_config_fields_warn() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "warning: EXPOSE is not written to the image config yet",
+            "warning: EXPOSE is not written to the kiln image's config yet",
         ))
         .stderr(predicate::str::contains(
-            "warning: VOLUME is not written to the image config yet",
+            "warning: VOLUME is not written to the kiln image's config yet",
         ))
         .stderr(predicate::str::contains("HEALTHCHECK").not());
 }

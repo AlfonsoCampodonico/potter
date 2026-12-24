@@ -134,6 +134,7 @@ One JSON object per line on stdout, with `event` set to one of:
 | `unchanged` | `target` | `--affected` skipped the target. |
 | `target_built` | `target`, `reference`, `digest`, `executed`, `cached`, `layers`, `max_layers`, `composite`, `app_composite` | `layers` is the kiln image's layer count; `composite` is how many bottom run base layers were merged into one, and `app_composite` how many of the lowest layers above the run base (0: none). |
 | `error`, `hostile` | `target`, `message`, `exit` | The build failed. `hostile` is a sandbox violation (exit 3). |
+| `written` | `target`, `to`, `digest` | `--output oci-archive=` or `oci-layout=` wrote the image to the path `to` (`digest` is its OCI manifest). |
 | `published` | `target`, `reference`, `digest`, `referrers` | `--output` pushed the image (`digest` is its OCI manifest) and attached the attestations. |
 
 A run base's steps report under the target name `<target>:run`.

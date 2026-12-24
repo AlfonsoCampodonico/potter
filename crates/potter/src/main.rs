@@ -78,9 +78,14 @@ enum Cmd {
         /// plain: lines on stderr; json: one event per line on stdout (spec §11)
         #[arg(long, value_enum, default_value = "auto")]
         progress: ProgressMode,
-        /// Also push the image, with its SBOM and provenance attached: registry=<ref>
+        /// Also write the image as standard OCI, compressed (repeatable): registry=<ref> pushes it with
+        /// its SBOM and provenance, oci-archive=<file> writes a tar for `docker load` (`-` is stdout),
+        /// oci-layout=<dir> writes a layout directory
         #[arg(long)]
-        output: Option<String>,
+        output: Vec<String>,
+        /// How --output compresses the layers potter built
+        #[arg(long, value_enum, default_value = "zstd")]
+        compression: CompressionArg,
         /// Sign the pushed image and its attestations with this PKCS#8 PEM key (spec §17)
         #[arg(long)]
         sign_key: Option<PathBuf>,
@@ -308,12 +313,14 @@ impl DockerfileFlags {
 fn plan_dockerfile(
     args: &DockerfileArgs,
     store: &kiln_store::Store,
+    known: Option<&potter_exec::base::KnownBases>,
 ) -> Result<potter_config::PlannedRepo, (String, u8)> {
     let (plan, warnings) = dockerfile::plan_dockerfile(
         args,
         store,
         &kiln_oci::Platform::host(),
         kiln_registry::DockerConfig::from_env(),
+        known,
     )
     .map_err(|CliError { message, code }| (message, code))?;
     for w in warnings {
@@ -446,6 +453,7 @@ fn main() -> ExitCode {
             cache_to,
             affected,
             output,
+            compression,
             sign_key,
             builder_id,
             source_revision,
@@ -463,7 +471,16 @@ fn main() -> ExitCode {
                 Some(d) => vec![d.target.clone().unwrap_or_else(|| dockerfile::DEFAULT_TARGET.into())],
                 None => target,
             };
-            let publish = match Publish::check(output.as_deref(), sign_key, builder_id, source_revision, &target) {
+            let json = progress == ProgressMode::Json;
+            let outputs = match Outputs::check(
+                &output,
+                compression,
+                sign_key,
+                builder_id,
+                source_revision,
+                &target,
+                json,
+            ) {
                 Ok(p) => p,
                 Err((e, code)) => return fail(&e, code),
             };
@@ -482,10 +499,10 @@ fn main() -> ExitCode {
                 no_cache,
                 &tags,
                 &secrets,
-                progress == ProgressMode::Json,
+                json,
                 remotes,
                 affected.as_deref(),
-                publish.as_ref(),
+                &outputs,
                 tenant_key,
                 max_layers,
                 catalog_index.as_deref(),
@@ -582,6 +599,129 @@ fn changed_since(
     potter_exec::affected::affected(plan, path, &then, &then_root).map_err(|e| (e.to_string(), e.exit_code()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CompressionArg {
+    /// Smaller and faster to unpack; needs containerd 1.5, Docker 23 or Podman 3
+    Zstd,
+    /// For older runtimes and registries
+    Gzip,
+}
+
+/// Where a build writes its image besides the kiln store: the `--output` flags.
+#[derive(Default)]
+struct Outputs {
+    registry: Option<Publish>,
+    archives: Vec<PathBuf>,
+    layouts: Vec<PathBuf>,
+    compression: potter_exec::oci_output::LayerCompression,
+}
+
+impl Outputs {
+    /// Checks the output flags before anything runs.
+    fn check(
+        flags: &[String],
+        compression: CompressionArg,
+        sign_key: Option<PathBuf>,
+        builder_id: String,
+        source_revision: Option<String>,
+        targets: &[String],
+        json: bool,
+    ) -> Result<Outputs, (String, u8)> {
+        let mut out = Outputs {
+            compression: match compression {
+                CompressionArg::Zstd => potter_exec::oci_output::LayerCompression::Zstd,
+                CompressionArg::Gzip => potter_exec::oci_output::LayerCompression::Gzip,
+            },
+            ..Default::default()
+        };
+        let mut registry: Option<&str> = None;
+        for flag in flags {
+            match flag.split_once('=') {
+                Some(("registry", _)) if registry.is_some() => {
+                    return Err(("--output: give at most one registry=<ref>".into(), 2));
+                }
+                Some(("registry", _)) => registry = Some(flag),
+                Some(("oci-archive", f)) if !f.is_empty() => out.archives.push(f.into()),
+                Some(("oci-layout", d)) if !d.is_empty() => out.layouts.push(d.into()),
+                _ => {
+                    return Err((
+                        format!(
+                            "--output: expected registry=<ref>, oci-archive=<file> or oci-layout=<dir>, not {flag:?}"
+                        ),
+                        2,
+                    ));
+                }
+            }
+        }
+        if out.to_stdout() {
+            use std::io::IsTerminal;
+            if json {
+                return Err((
+                    "--output oci-archive=- and --progress json both write to stdout".into(),
+                    2,
+                ));
+            }
+            if std::io::stdout().is_terminal() {
+                return Err((
+                    "--output oci-archive=-: refusing to write an archive to a terminal; pipe it, or name a file"
+                        .into(),
+                    2,
+                ));
+            }
+        }
+        if !flags.is_empty() && targets.len() != 1 {
+            return Err(("--output needs exactly one --target".into(), 2));
+        }
+        out.registry = Publish::check(registry, sign_key, builder_id, source_revision, targets)?;
+        Ok(out)
+    }
+
+    /// Whether an archive takes stdout, so that nothing else may be printed there.
+    fn to_stdout(&self) -> bool {
+        self.archives.iter().any(|a| a.as_os_str() == "-")
+    }
+
+    fn any(&self) -> bool {
+        self.registry.is_some() || !self.archives.is_empty() || !self.layouts.is_empty()
+    }
+
+    /// Writes the archives and layouts of the standard image `manifest`, named `name`; returns where.
+    fn write_files(
+        &self,
+        store: &kiln_store::Store,
+        manifest: &kiln_store::Digest,
+        name: &str,
+    ) -> Result<Vec<String>, potter_exec::BuildError> {
+        use potter_exec::oci_output::{write_archive, write_layout};
+        let mut written = Vec::new();
+        for dir in &self.layouts {
+            write_layout(store, manifest, name, dir)?;
+            written.push(dir.display().to_string());
+        }
+        for file in &self.archives {
+            if file.as_os_str() == "-" {
+                write_archive(store, manifest, name, std::io::BufWriter::new(std::io::stdout().lock()))?;
+                written.push("stdout".into());
+                continue;
+            }
+            let failed = |e: std::io::Error| potter_exec::BuildError::Infra(format!("writing {}: {e}", file.display()));
+            // Complete or not there: a failure never leaves half an archive under the name asked for.
+            let dir = file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let tmp = tempfile::Builder::new()
+                .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))
+                .tempfile_in(dir)
+                .map_err(failed)?;
+            write_archive(store, manifest, name, std::io::BufWriter::new(tmp.as_file()))?;
+            tmp.persist(file).map_err(|e| failed(e.error))?;
+            written.push(file.display().to_string());
+        }
+        Ok(written)
+    }
+}
+
 /// Where a build publishes (spec §17, §18).
 struct Publish {
     reference: kiln_registry::Reference,
@@ -601,7 +741,7 @@ impl Publish {
     ) -> Result<Option<Publish>, (String, u8)> {
         let Some(output) = output else {
             return match sign_key {
-                Some(_) => Err(("--sign-key needs --output".into(), 2)),
+                Some(_) => Err(("--sign-key needs --output registry=<ref>".into(), 2)),
                 None => Ok(None),
             };
         };
@@ -1169,7 +1309,7 @@ fn build(
     json: bool,
     remotes: (Option<String>, Option<String>),
     affected_ref: Option<&str>,
-    publish: Option<&Publish>,
+    outputs: &Outputs,
     tenant_key_flag: Option<[u8; 32]>,
     max_layers: Option<u32>,
     catalog_index: Option<&str>,
@@ -1181,6 +1321,10 @@ fn build(
     if !tags.is_empty() && only.len() != 1 {
         return fail("--tag needs exactly one --target", 2);
     }
+    let tenant = match potter_cache::Tenant::new(tenant) {
+        Ok(t) => t,
+        Err(e) => return fail(&e.to_string(), 2),
+    };
     let vm_cfg = match check_executor(executor, vm) {
         Ok(c) => c,
         Err(code) => return code,
@@ -1195,7 +1339,7 @@ fn build(
         Err(code) => return code,
     };
     let planned = match dockerfile {
-        Some(df) => plan_dockerfile(df, &store),
+        Some(df) => plan_dockerfile(df, &store, Some(&potter_exec::base::KnownBases::of(&home, &tenant))),
         None => {
             potter_config::plan_repo(path, None).map_err(|e| (e.to_string(), if e.is_infrastructure() { 4 } else { 2 }))
         }
@@ -1223,6 +1367,8 @@ fn build(
                 selected.push(name);
             } else if json {
                 emit(json!({"event": "unchanged", "target": name}));
+            } else if outputs.to_stdout() {
+                eprintln!("{}: unchanged", sanitize(&name));
             } else {
                 println!("{}: unchanged", sanitize(&name));
             }
@@ -1238,10 +1384,6 @@ fn build(
         Err(e) => return fail(&e.to_string(), e.exit_code()),
     };
     let targets: Vec<&potter_plan::Target> = order.iter().map(|&i| &planned.plan.targets[i]).collect();
-    let tenant = match potter_cache::Tenant::new(tenant) {
-        Ok(t) => t,
-        Err(e) => return fail(&e.to_string(), 2),
-    };
     let secrets = match read_secrets(secret_flags) {
         Ok(s) => s,
         Err((e, code)) => return fail(&e, code),
@@ -1343,19 +1485,51 @@ fn build(
         catalog: catalog.as_ref(),
         progress: &mut progress,
     };
-    let sign_key = match publish
-        .and_then(|p| p.sign_key.as_deref())
-        .map(|k| potter_supply::sign::SigningKey::load(&k.to_string_lossy()).map_err(|e| format!("--sign-key: {e}")))
-    {
-        Some(Err(e)) => return fail(&e, 2),
-        Some(Ok(k)) => Some(k),
-        None => None,
-    };
+    let sign_key =
+        match outputs.registry.as_ref().and_then(|p| p.sign_key.as_deref()).map(|k| {
+            potter_supply::sign::SigningKey::load(&k.to_string_lossy()).map_err(|e| format!("--sign-key: {e}"))
+        }) {
+            Some(Err(e)) => return fail(&e, 2),
+            Some(Ok(k)) => Some(k),
+            None => None,
+        };
     let started = now_rfc3339();
     for t in targets {
         let built =
             potter_exec::assemble::build_target(&mut ctx, t, path, if only.contains(&t.name) { tags } else { &[] });
-        let built = match (built, publish) {
+        // The standard form of the image, for every --output.
+        let built = match built {
+            Ok(b) if outputs.any() && only.contains(&t.name) => potter_exec::oci_output::standard_image(
+                &store,
+                &home,
+                &b.manifest_digest,
+                &t.image.config,
+                outputs.compression,
+            )
+            .and_then(|manifest_digest| {
+                for to in outputs.write_files(&store, &manifest_digest, &b.reference)? {
+                    if json {
+                        emit(json!({
+                            "event": "written",
+                            "target": b.target,
+                            "to": to,
+                            "digest": manifest_digest.to_string(),
+                        }));
+                    } else {
+                        eprintln!(
+                            "[{}] wrote {}@{manifest_digest} to {}",
+                            sanitize(&b.target),
+                            sanitize(&b.reference),
+                            sanitize(&to)
+                        );
+                    }
+                }
+                // What is pushed, attested and signed is this image.
+                Ok(potter_exec::assemble::Built { manifest_digest, ..b })
+            }),
+            r => r,
+        };
+        let built = match (built, &outputs.registry) {
             (Ok(b), Some(p)) if only.contains(&t.name) => {
                 let mut warn = |w: String| (ctx.progress)(Progress::Warning(w));
                 match publish_target(
@@ -1379,12 +1553,17 @@ fn build(
                                 "referrers": referrers.iter().map(|d| d.to_string()).collect::<Vec<_>>(),
                             }));
                         } else {
-                            println!(
+                            let line = format!(
                                 "pushed {}@{} ({} attestations)",
                                 sanitize(&p.reference.to_string()),
                                 b.manifest_digest,
                                 referrers.len()
                             );
+                            if outputs.to_stdout() {
+                                eprintln!("{line}");
+                            } else {
+                                println!("{line}");
+                            }
                         }
                         Ok(b)
                     }
@@ -1410,13 +1589,18 @@ fn build(
                 if let Some(m) = render::layer_merges(&b.layers) {
                     eprintln!("[{}] layers: {m}", sanitize(&b.target));
                 }
-                println!(
+                let line = format!(
                     "{} {} (executed {}, cached {})",
                     sanitize(&b.reference),
                     b.digest,
                     b.executed,
                     b.cached
-                )
+                );
+                if outputs.to_stdout() {
+                    eprintln!("{line}");
+                } else {
+                    println!("{line}");
+                }
             }
             Err(e) => {
                 if json {
@@ -1442,7 +1626,7 @@ fn plan(
         Some(df) => kiln_store::Store::default_root()
             .and_then(kiln_store::Store::open)
             .map_err(|e| (e.to_string(), 4))
-            .and_then(|store| plan_dockerfile(df, &store)),
+            .and_then(|store| plan_dockerfile(df, &store, None)),
         None => potter_config::plan_repo(path, target)
             .map_err(|e| (e.to_string(), if e.is_infrastructure() { 4 } else { 2 })),
     };

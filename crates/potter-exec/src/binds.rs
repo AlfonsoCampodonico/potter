@@ -122,7 +122,7 @@ fn layers_tar(
         spill_dir: spill,
         below: &below,
     };
-    Ok(copy_layer(&openers(ctx.store, layers), &spec, out)?.0)
+    Ok(copy_layer(&openers(ctx.store, ctx.home, layers), &spec, out)?.0)
 }
 
 fn hostile(e: std::io::Error) -> BuildError {

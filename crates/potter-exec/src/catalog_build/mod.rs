@@ -623,9 +623,9 @@ fn extract(
     let top = top.finish().map_err(io(format!("writing the metadata of {name}")))?;
     let mut open: Vec<LayerOpen> = layers
         .iter()
-        .map(|l| Box::new(move || layer_reader(store, &l.descriptor)) as LayerOpen)
+        .map(|l| LayerOpen::new(move || layer_reader(store, &l.descriptor)))
         .collect();
-    open.push(Box::new(move || {
+    open.push(LayerOpen::new(move || {
         Ok(Box::new(io::Cursor::new(top.clone())) as Box<dyn io::Read + Send>)
     }));
     // The recipe's sources are copied to /app for its steps; they are not the layer's.
@@ -693,7 +693,7 @@ fn extract(
 fn read_os_abi(store: &Store, layers: &[LayerRef]) -> Result<[(String, String); 2], BuildError> {
     let open: Vec<LayerOpen> = layers
         .iter()
-        .map(|l| Box::new(move || layer_reader(store, &l.descriptor)) as LayerOpen)
+        .map(|l| LayerOpen::new(move || layer_reader(store, &l.descriptor)))
         .collect();
     let text = |p: &str, cap: u64| -> Result<Option<String>, BuildError> {
         match file_size(&open, p)? {

@@ -664,7 +664,7 @@ Image assembly runs entirely on the host:
 3. **Image:** the run base (catalog composite or OCI layers), then the export layer, then the kiln init layer. The kiln config is built from `ImageConfig` and `processes`, and committed to `$KILN_HOME` through kiln-image's commit path.
 4. **Output:**
    - `--output kiln` (the default; tagged `potter/<target>:<git-short-sha>` and `:latest`)
-   - `--output oci-layout=<dir>` (not built yet)
+   - `--output oci-layout=<dir>` and `--output oci-archive=<file>` (a standard, compressed OCI image)
    - `--output registry=<ref>` (push through kiln)
 
 ---

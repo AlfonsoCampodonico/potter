@@ -136,6 +136,82 @@ fn scratch(store: &Store, platform: &Platform) -> Result<BaseImage, BuildError> 
     })
 }
 
+/// The base images a registry has served to one tenant, by repository and digest. A pinned base
+/// among them that the store still holds is used without asking the registry again. A store may be
+/// shared by tenants, so holding an image's blobs is not enough: nothing would check that the
+/// tenant may read it.
+#[derive(Debug, Clone)]
+pub struct KnownBases {
+    dir: std::path::PathBuf,
+}
+
+impl KnownBases {
+    pub fn of(home: &potter_cache::PotterHome, tenant: &potter_cache::Tenant) -> Self {
+        KnownBases {
+            dir: home.bases(tenant),
+        }
+    }
+
+    fn path(&self, r: &Reference, digest: &Digest) -> std::path::PathBuf {
+        let name = format!("{}/{}@{digest}", r.registry(), r.repository());
+        self.dir.join(Digest::of(name.as_bytes()).hex())
+    }
+
+    /// Records that the registry served `digest` of `r`'s repository. Best effort: a base that is
+    /// not recorded is asked for again.
+    fn add(&self, r: &Reference, digest: &Digest) {
+        let _ = std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::write(self.path(r, digest), b""));
+    }
+
+    /// The image `r` pins, when the registry served it to this tenant before and the store holds
+    /// its manifest and config. Anything out of order is a miss: the registry decides.
+    fn resolve(&self, store: &Store, r: &Reference, platform: &Platform) -> Option<ResolvedImage> {
+        let pinned = Digest::parse(&r.digest()?.to_string()).ok()?;
+        if !self.path(r, &pinned).exists() {
+            return None;
+        }
+        let bytes = store.read_metadata(&pinned).ok()?;
+        let kind: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let (manifest_digest, bytes) = if kind.get("manifests").is_some() {
+            let index: kiln_oci::ImageIndex = serde_json::from_slice(&bytes).ok()?;
+            let d = index
+                .manifests
+                .iter()
+                .filter(|m| m.annotation("vnd.docker.reference.type").is_none())
+                .find(|m| m.platform.as_ref().is_some_and(|p| platform.matches(p)))?;
+            (d.digest.clone(), store.read_metadata(&d.digest).ok()?)
+        } else {
+            (pinned, bytes)
+        };
+        let manifest: ImageManifest = serde_json::from_slice(&bytes).ok()?;
+        let config: ImageConfig = serde_json::from_slice(&store.read_metadata(&manifest.config.digest).ok()?).ok()?;
+        let found = Platform {
+            architecture: config.architecture.clone(),
+            os: config.os.clone(),
+            variant: config.variant.clone(),
+        };
+        if !platform.matches(&found) || config.rootfs.diff_ids.len() != manifest.layers.len() {
+            return None;
+        }
+        Some(ResolvedImage {
+            platform: found,
+            manifest_digest,
+            config_digest: manifest.config.digest.clone(),
+            manifest,
+            config,
+            ref_name: Some(r.to_string()),
+        })
+    }
+
+    /// Records what `r` resolved to: the image, and the index it was pinned by, if any.
+    fn served(&self, r: &Reference, image: &ResolvedImage) {
+        self.add(r, &image.manifest_digest);
+        if let Some(d) = r.digest().and_then(|d| Digest::parse(&d.to_string()).ok()) {
+            self.add(r, &d);
+        }
+    }
+}
+
 /// Resolves `reference` (pinned to `digest` when given) for `platform` and fetches its layers
 /// into `store`; [`SCRATCH`] is the empty base, with no registry asked. Plan mistakes (a bad reference, a pinned digest the registry does not have,
 /// no image for the platform) exit 2; everything else about the registry exits 4.
@@ -145,6 +221,19 @@ pub fn resolve_base(
     digest: Option<&str>,
     platform: &Platform,
     auth: DockerConfig,
+) -> Result<BaseImage, BuildError> {
+    resolve_base_known(store, reference, digest, platform, auth, None)
+}
+
+/// [`resolve_base`], which asks no registry for a pinned base that is among `known` and whole in
+/// the store.
+pub fn resolve_base_known(
+    store: &Store,
+    reference: &str,
+    digest: Option<&str>,
+    platform: &Platform,
+    auth: DockerConfig,
+    known: Option<&KnownBases>,
 ) -> Result<BaseImage, BuildError> {
     let plan = |e: &dyn std::fmt::Display| BuildError::Plan(format!("the base {reference}: {e}"));
     let infra = |e: &dyn std::fmt::Display| BuildError::Infra(format!("the base {reference}: {e}"));
@@ -159,6 +248,14 @@ pub fn resolve_base(
         Digest::parse(d).map_err(|e| plan(&e))?;
         let pinned = format!("{}/{}@{d}", r.registry(), r.repository());
         r = Reference::parse(&pinned).map_err(|e| plan(&e))?;
+    }
+    if let Some(resolved) = known.and_then(|k| k.resolve(store, &r, platform))
+        && resolved.manifest.layers.iter().all(|l| store.has_blob(&l.digest))
+    {
+        return Ok(BaseImage {
+            resolved,
+            repository: r.repository().to_string(),
+        });
     }
     let client = Client::new(r.registry(), auth).map_err(|e| infra(&e))?;
     let images =
@@ -180,6 +277,9 @@ pub fn resolve_base(
             .fetch_blob(&repository, &layer.digest, layer.size, store)
             .map_err(|e| infra(&e))?;
     }
+    if let Some(k) = known {
+        k.served(&r, &resolved);
+    }
     Ok(BaseImage { resolved, repository })
 }
 
@@ -192,6 +292,17 @@ pub fn resolve_config(
     platform: &Platform,
     auth: DockerConfig,
 ) -> Result<(String, ImageConfig), BuildError> {
+    resolve_config_known(store, reference, platform, auth, None)
+}
+
+/// [`resolve_config`], which asks no registry for a pinned base that is among `known`.
+pub fn resolve_config_known(
+    store: &Store,
+    reference: &str,
+    platform: &Platform,
+    auth: DockerConfig,
+    known: Option<&KnownBases>,
+) -> Result<(String, ImageConfig), BuildError> {
     let plan = |e: &dyn std::fmt::Display| BuildError::Plan(format!("the base {reference}: {e}"));
     let infra = |e: &dyn std::fmt::Display| BuildError::Infra(format!("the base {reference}: {e}"));
     if reference == SCRATCH {
@@ -199,6 +310,9 @@ pub fn resolve_config(
         return Ok((base.key_digest(), base.resolved.config));
     }
     let r = Reference::parse(reference).map_err(|e| plan(&e))?;
+    if let Some(resolved) = known.and_then(|k| k.resolve(store, &r, platform)) {
+        return Ok((resolved.manifest_digest.to_string(), resolved.config));
+    }
     let client = Client::new(r.registry(), auth).map_err(|e| infra(&e))?;
     let images =
         kiln_oci::resolve_registry(store, &client, &r, std::slice::from_ref(platform)).map_err(|e| match &e {
@@ -209,6 +323,9 @@ pub fn resolve_config(
         .into_iter()
         .next()
         .ok_or_else(|| plan(&format!("no image for {platform}")))?;
+    if let Some(k) = known {
+        k.served(&r, &resolved);
+    }
     Ok((resolved.manifest_digest.to_string(), resolved.config))
 }
 
@@ -292,6 +409,59 @@ mod tests {
         let wrong = format!("sha256:{}", "0".repeat(64));
         let err = resolve_base(&store, &r, Some(&wrong), &Platform::host(), DockerConfig::anonymous()).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
+    }
+
+    #[test]
+    fn a_known_pinned_base_asks_no_registry_and_only_for_its_tenant() {
+        let (reg, _dir) = registry_with_image("1", &[("x", b"x")], &["A=1"], "/");
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("kiln")).unwrap();
+        let home = potter_cache::PotterHome::open(dir.path().join("potter")).unwrap();
+        let known = |t: &str| KnownBases::of(&home, &potter_cache::Tenant::new(t).unwrap());
+        let host = Platform::host();
+        let r = format!("{}/lib/busybox:1", reg.host());
+        let resolve = |r: &str, digest: Option<&str>, tenant: &str| {
+            resolve_base_known(
+                &store,
+                r,
+                digest,
+                &host,
+                DockerConfig::anonymous(),
+                Some(&known(tenant)),
+            )
+        };
+        let base = resolve(&r, None, "a").unwrap();
+        let digest = base.key_digest();
+        let elsewhere = format!("{}/lib/other:1", reg.host());
+        drop(reg);
+        // The registry is gone: only what it served this tenant, from this repository, resolves.
+        let again = resolve(&r, Some(&digest), "a").unwrap();
+        assert_eq!((again.key_digest(), again.env()), (digest.clone(), base.env()));
+        let pinned = format!("{r}@{digest}");
+        let (d, _) =
+            resolve_config_known(&store, &pinned, &host, DockerConfig::anonymous(), Some(&known("a"))).unwrap();
+        assert_eq!(d, digest);
+        assert_eq!(
+            resolve(&r, None, "a").unwrap_err().exit_code(),
+            4,
+            "a tag is resolved again"
+        );
+        assert_eq!(
+            resolve(&r, Some(&digest), "b").unwrap_err().exit_code(),
+            4,
+            "another tenant"
+        );
+        assert_eq!(
+            resolve(&elsewhere, Some(&digest), "a").unwrap_err().exit_code(),
+            4,
+            "another repository"
+        );
+        std::fs::remove_file(store.blob_path(&base.layers()[0].digest)).unwrap();
+        assert_eq!(
+            resolve(&r, Some(&digest), "a").unwrap_err().exit_code(),
+            4,
+            "a layer is gone"
+        );
     }
 
     #[test]

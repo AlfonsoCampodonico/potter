@@ -325,7 +325,7 @@ pub fn default_process(processes: &BTreeMap<String, Process>) -> Option<&Process
 }
 
 /// The Docker config fields kiln-oci's `ContainerConfig` cannot carry yet; `image_config` drops
-/// them, and a comparison against buildx's config must leave them out.
+/// them (`oci_output` writes them), and a comparison against buildx's config must leave them out.
 pub const UNSUPPORTED_CONFIG_FIELDS: &[&str] = &["ArgsEscaped", "ExposedPorts", "Healthcheck", "Volumes"];
 
 /// The OCI config of `image` on `platform`, over a base with `base_env` and `base_labels`. The
@@ -607,10 +607,11 @@ pub fn build_target(
             });
         }
         let store = ctx.store;
+        let listings = ctx.home.listings();
         let open: Vec<crate::merge::LayerOpen> = chain
             .layers
             .iter()
-            .map(|l| Box::new(move || crate::base::layer_reader(store, &l.descriptor)) as crate::merge::LayerOpen)
+            .map(|l| crate::merge::LayerOpen::stored(store, &l.descriptor, &listings))
             .collect();
         let spill = ctx.home.runs();
         let spec = ExportSpec {

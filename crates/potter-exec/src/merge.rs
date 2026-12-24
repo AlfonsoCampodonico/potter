@@ -7,16 +7,57 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
+use kiln_oci::Descriptor;
+use kiln_store::Store;
 use potter_plan::Export;
 
 use crate::error::{BuildError, io};
+use crate::listing::{self, Listed, What};
 use crate::tarball::{Meta, TarWriter};
 
-/// Opens one layer's uncompressed tar stream; it may be called more than once.
-pub type LayerOpen<'a> = Box<dyn Fn() -> Result<Box<dyn Read + Send>, BuildError> + 'a>;
+type Open<'a> = Box<dyn Fn() -> Result<Box<dyn Read + Send>, BuildError> + 'a>;
+
+/// One layer of a merged view: its uncompressed tar stream, which may be opened more than once.
+pub struct LayerOpen<'a> {
+    open: Open<'a>,
+    /// Where its listing is kept, if it is.
+    listing: Option<PathBuf>,
+}
+
+impl<'a> LayerOpen<'a> {
+    pub fn new(open: impl Fn() -> Result<Box<dyn Read + Send>, BuildError> + 'a) -> Self {
+        LayerOpen {
+            open: Box::new(open),
+            listing: None,
+        }
+    }
+
+    /// The layer `d` in `store`, its listing kept in `listings`.
+    pub fn stored(store: &'a Store, d: &'a Descriptor, listings: &Path) -> Self {
+        LayerOpen {
+            open: Box::new(move || crate::base::layer_reader(store, d)),
+            listing: listing::kept_at(listings, &d.digest, d.size),
+        }
+    }
+
+    fn open(&self) -> Result<Box<dyn Read + Send>, BuildError> {
+        (self.open)()
+    }
+
+    fn listing(&self) -> Result<Vec<Listed>, BuildError> {
+        if let Some(l) = self.listing.as_deref().and_then(listing::load) {
+            return Ok(l);
+        }
+        let l = listing::list(self.open()?)?;
+        if let Some(path) = &self.listing {
+            listing::save(path, &l);
+        }
+        Ok(l)
+    }
+}
 
 pub struct ExportSpec<'a> {
     pub exports: &'a [Export],
@@ -89,21 +130,25 @@ fn remove_tree(map: &mut BTreeMap<String, Node>, path: &str, below: Option<usize
     }
 }
 
-fn hostile(e: std::io::Error) -> BuildError {
+pub(crate) fn hostile(e: std::io::Error) -> BuildError {
     BuildError::Hostile(format!("a layer is not a valid tar stream: {e}"))
 }
 
 /// Pass 1: the merged metadata of `layers`, bottom first.
 fn merged(layers: &[LayerOpen]) -> Result<BTreeMap<String, Node>, BuildError> {
     let mut map: BTreeMap<String, Node> = BTreeMap::new();
-    for (li, open) in layers.iter().enumerate() {
-        let mut archive = tar::Archive::new(open()?);
+    for (li, layer) in layers.iter().enumerate() {
         let mut opaque = Vec::new();
-        for (index, entry) in archive.entries().map_err(hostile)?.enumerate() {
-            let mut entry = entry.map_err(hostile)?;
-            let Some(path) = normalise(&entry.path_bytes())? else {
-                continue;
-            };
+        for Listed {
+            index,
+            path,
+            what,
+            mode,
+            uid,
+            gid,
+            xattrs,
+        } in layer.listing()?
+        {
             let (dir, name) = match path.rsplit_once('/') {
                 Some((d, n)) => (Some(d), n),
                 None => (None, path.as_str()),
@@ -117,50 +162,23 @@ fn merged(layers: &[LayerOpen]) -> Result<BTreeMap<String, Node>, BuildError> {
                 remove_tree(&mut map, &target, None);
                 continue;
             }
-            let h = entry.header();
-            let (mode, uid, gid) = (
-                h.mode().map_err(hostile)?,
-                h.uid().map_err(hostile)?,
-                h.gid().map_err(hostile)?,
-            );
-            let mut xattrs = Vec::new();
-            if let Some(pax) = entry.pax_extensions().map_err(hostile)? {
-                for ext in pax {
-                    let ext = ext.map_err(hostile)?;
-                    if let Some(name) = ext.key().ok().and_then(|k| k.strip_prefix("SCHILY.xattr.")) {
-                        xattrs.push((name.to_string(), ext.value_bytes().to_vec()));
-                    }
-                }
-            }
             // A hardlink shares its target's inode: its metadata, not the link header's.
             let mut shared: Option<Node> = None;
-            let kind = match entry.header().entry_type() {
-                tar::EntryType::Directory => Kind::Dir,
-                tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => Kind::File {
-                    layer: li,
-                    index,
-                    size: entry.size(),
-                },
-                tar::EntryType::Symlink => {
-                    let target = entry.link_name_bytes().unwrap_or_default();
-                    Kind::Symlink(String::from_utf8_lossy(&target).into_owned())
-                }
-                tar::EntryType::Link => {
-                    let target = entry.link_name_bytes().unwrap_or_default();
-                    let Some(target) = normalise(&target)? else { continue };
-                    // The inode as the target holds it now: a later replacement of the target
-                    // does not change what this link holds.
-                    match map.get(&target) {
-                        Some(n) if matches!(n.kind, Kind::File { .. }) => {
-                            shared = Some(n.clone());
-                            n.kind.clone()
-                        }
-                        _ => continue,
+            let kind = match what {
+                What::Dir => Kind::Dir,
+                What::File(size) => Kind::File { layer: li, index, size },
+                What::Symlink(target) => Kind::Symlink(target),
+                // The inode as the target holds it now: a later replacement of the target does
+                // not change what this link holds.
+                What::Link(target) => match map.get(&target) {
+                    Some(n) if matches!(n.kind, Kind::File { .. }) => {
+                        shared = Some(n.clone());
+                        n.kind.clone()
                     }
-                }
-                tar::EntryType::Fifo => Kind::Fifo,
-                // Devices cannot be made in a user namespace and are never exported.
-                _ => continue,
+                    _ => continue,
+                },
+                What::Fifo => Kind::Fifo,
+                What::Whiteout => continue,
             };
             if kind != Kind::Dir {
                 remove_tree(&mut map, &path, None);
@@ -201,10 +219,11 @@ fn spill(
 ) -> Result<BTreeMap<(usize, usize), u64>, BuildError> {
     let mut offsets = BTreeMap::new();
     let mut at = 0u64;
-    let by_layer: BTreeSet<usize> = needed.iter().map(|(l, _)| *l).collect();
-    for li in by_layer {
-        let mut archive = tar::Archive::new(layers[li]()?);
-        for (index, entry) in archive.entries().map_err(hostile)?.enumerate() {
+    // Each layer with the last entry needed of it, past which nothing is read.
+    let by_layer: BTreeMap<usize, usize> = needed.iter().copied().collect();
+    for (li, last) in by_layer {
+        let mut archive = tar::Archive::new(layers[li].open()?);
+        for (index, entry) in archive.entries().map_err(hostile)?.enumerate().take(last + 1) {
             if !needed.contains(&(li, index)) {
                 continue;
             }
@@ -596,7 +615,7 @@ pub fn read_file(layers: &[LayerOpen], path: &str, cap: u64) -> Result<Option<Ve
     if *size > cap {
         return Ok(None);
     }
-    let mut archive = tar::Archive::new(layers[*layer]()?);
+    let mut archive = tar::Archive::new(layers[*layer].open()?);
     for (i, entry) in archive.entries().map_err(hostile)?.enumerate() {
         if i == *index {
             let mut data = Vec::new();
@@ -769,7 +788,7 @@ mod tests {
     }
 
     fn layer(bytes: Vec<u8>) -> LayerOpen<'static> {
-        Box::new(move || Ok(Box::new(std::io::Cursor::new(bytes.clone())) as Box<dyn Read + Send>))
+        LayerOpen::new(move || Ok(Box::new(std::io::Cursor::new(bytes.clone())) as Box<dyn Read + Send>))
     }
 
     /// (path, type, mode, uid, data)
@@ -1292,6 +1311,29 @@ mod tests {
                 .exit_code(),
             2
         );
+    }
+
+    #[test]
+    fn a_layer_with_a_kept_listing_is_not_read_again_for_its_metadata() {
+        let o = Opts::default();
+        let mut t = TarBuilder::new();
+        t.dir("etc", &o)
+            .file("etc/hosts", b"h", &o)
+            .hardlink("etc/link", "etc/hosts")
+            .symlink("lib", "etc", &o);
+        let bytes = t.finish();
+        let dir = tempfile::tempdir().unwrap();
+        let kept = |open: LayerOpen<'static>| LayerOpen {
+            listing: Some(dir.path().join("layer")),
+            ..open
+        };
+        let first = Below::of(&[kept(layer(bytes.clone()))]).unwrap();
+        let unread = kept(LayerOpen::new(|| panic!("the layer was opened")));
+        let second = Below::of(&[unread]).unwrap();
+        assert_eq!(format!("{:?}", first.map), format!("{:?}", second.map));
+        assert_eq!(second.find("lib/link"), Found::Other);
+        // Data still comes from the layer.
+        assert_eq!(read_file(&[kept(layer(bytes))], "etc/link", 9).unwrap().unwrap(), b"h");
     }
 
     #[test]

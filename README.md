@@ -19,6 +19,7 @@ image was made. Detection only parses files; it never runs your code.
 | Remote cache, target graph and `copy`, `--affected`, build secrets, `--progress json` | Works |
 | Layer budget and composite base | Works for every executor |
 | `potter rebase` (a patched base without a rebuild) | Works, Linux only (runtime steps re-run with `--executor ns` or `--executor vm`). Local store only: a rebased image isn't pushed with attestations yet |
+| `--output oci-archive=` and `oci-layout=` | Works. Standard, compressed OCI images for `docker load`, containerd and Kubernetes; needs one target, like `registry=` |
 | `--output registry=`, SBOM, provenance, signing, `potter verify` | Works. KMS keys (`kms://`) are refused; there is no transparency log or keyless signing |
 | `--executor vm` (one microVM per target chain) | Works on Linux with KVM: `--kernel`, `--kiln-init`, Firecracker or Cloud Hypervisor |
 | PHP web images (nginx + php-fpm as kiln-init `services`) | Planned and refused at build time (exit 2) until kiln-init starts services. Laravel with Octane on Swoole has no services and is not affected |
@@ -58,6 +59,13 @@ Building an image needs Linux, vmkit's sandbox helper and the prerequisites list
 export VMKIT_SANDBOX=/usr/local/bin/vmkit-sandbox
 ./target/release/potter build fixtures/go-api --executor ns
 kiln run potter/app:latest
+```
+
+Or build a standard container image, with no kiln or microVM needed to run it:
+
+```sh
+./target/release/potter build fixtures/go-api --executor ns --target app --output oci-archive=- | docker load
+docker run potter/app:latest
 ```
 
 The image is written to the kiln store (`$KILN_HOME`) and tagged `potter/<target>:latest`
@@ -213,7 +221,9 @@ A step runs under kiln's step isolation, which is stricter than `docker build`:
 - exit 125 with a `kiln-init:` line means the step's own setup failed (a secret, cache or `/etc`
   target the image makes impossible), not the command.
 
-`$POTTER_HOME` (default `~/.local/share/potter`) holds the cache index (`cache/<tenant>/index/`),
+`$POTTER_HOME` (default `~/.local/share/potter`) holds the cache index (`cache/<tenant>/index/`), the
+pinned bases a registry has served each tenant (`cache/<tenant>/bases/`: these are not asked for again),
+what each large layer holds (`listings/`), compressed layers' digests (`compressed/`),
 unpacked layers (`unpacked/`), cache mounts (`mounts/<tenant>/`), VM cache disks (`vm-mounts/<tenant>/`) and tenant keys. Layer
 blobs live in `$KILN_HOME`.
 
@@ -274,6 +284,12 @@ flowchart LR
 - **Secrets:** `--secret id=<id>,src=<file>`, used by steps that list `secrets = ["<id>"]`. Each is
   mounted read-only at `/run/secrets/<id>` for that step only, never reaches a layer, enters the cache
   key as a tenant-keyed HMAC, and is redacted from logs (best effort).
+- **Standard OCI output:** every `--output` writes an ordinary OCI image. The layers potter built are
+  compressed (`--compression zstd`, or `gzip` for runtimes older than containerd 1.5, Docker 23 or
+  Podman 3), a base's layers stay as they were published, and the config has the fields the kiln image
+  cannot carry (`ExposedPorts`, `Healthcheck`, `Volumes`). `oci-archive=<file>` is a tar for
+  `docker load`, `podman load` and `ctr image import` (`-` is stdout); `oci-layout=<dir>` is a layout
+  directory, where the other images already in it are kept.
 - **Publishing:** `--output registry=<ref>` (with exactly one `--target`) pushes the image and
   attaches an SPDX 2.3 SBOM, SLSA v1 provenance and, with `--sign-key`, a signature. The SBOM lists the
   base images, catalog layers and the packages of the lockfiles in the target's declared inputs
@@ -330,6 +346,8 @@ flowchart LR
 | `--max-layers N` | Layer budget for every target (3-128), over `potter.toml` |
 | `--progress auto\|plain\|json` | `json`: one event per line on stdout ([event schema](docs/plan-format.md#progress-events---progress-json-spec-11)) |
 | `--output registry=REF` | Push the image with its attestations; needs exactly one `--target` |
+| `--output oci-archive=FILE`, `--output oci-layout=DIR` | Write a standard OCI image to a tar (`-` is stdout) or a layout directory; `--output` is repeatable and needs exactly one `--target` |
+| `--compression zstd\|gzip` | How `--output` compresses the layers potter built (default `zstd`) |
 | `--sign-key PEM` | Sign the pushed image and attestations; needs `--output` |
 | `--builder-id ID`, `--source-revision REV` | Recorded in provenance (defaults: `https://potter.dev/builder/local`, the checkout's `HEAD`) |
 
