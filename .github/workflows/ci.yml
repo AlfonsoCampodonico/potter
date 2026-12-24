@@ -86,16 +86,6 @@ jobs:
         run: |
           cargo build --locked --manifest-path "${{ steps.vmkit.outputs.dir }}/Cargo.toml" --bin vmkit-sandbox --target-dir target
           "${{ steps.vmkit.outputs.dir }}/scripts/install-apparmor.sh" "$PWD/target/debug/vmkit-sandbox"
-      # The control for the egress test: what the runner itself gets from candidate hosts.
-      - name: Plain HTTP hosts, from the runner
-        run: |
-          grep ^nameserver /etc/resolv.conf
-          for host in captive.apple.com example.com detectportal.firefox.com 1.1.1.1; do
-            echo "== $host"
-            getent ahosts "$host" || true
-            curl -sS -m 20 -o /dev/null -w 'http=%{http_code} ip=%{remote_ip} connect=%{time_connect}s total=%{time_total}s\n' "http://$host/" || true
-            busybox wget -T 20 -O /dev/null "http://$host/" 2>&1 | head -5 || true
-          done
       - name: VM builds end to end
         # About half the CPUs: every test boots its own VMs. The egress test is opt-in and needs a
         # host that serves plain HTTP. KILN_KEEP_RUN_DIR keeps every kiln run directory (console,

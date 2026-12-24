@@ -182,7 +182,7 @@ Deferred minors:
   - Coming in real M3e: a minimal `/dev` without block devices in steps (potter still hashes each diff before the next step), and per-step egress via vmkit `Vm::set_egress`. Order: kiln M3b-2, then M3d (services), then M3e.
 
 **P4b (2026-11-21):** the VM executor on kiln's merged build mode, on branch `p4b-kiln-build`. Plan: `docs/superpowers/plans/2026-11-21-potter-p4b-kiln-backend.md`; ledger in `.superpowers/sdd/2026-11-21-potter-p4b-kiln-backend/`. Spec rev 1.8 (§9.3).
-- **Pins:** every kiln crate at 72c8257 (`72c82570e6306c9ec2d60ae0473065110a8889d2`, kiln-proto version 3), every vmkit dependency at 924ae24 (the rev kiln pins). `Cargo.lock` holds one `vmkit`.
+- **Pins:** every kiln crate at 9b041dd (`9b041dd00e09d4be6de7330bfd08d14451736354`, kiln-proto version 3), every vmkit dependency at ca9bf09 (the rev kiln pins). `Cargo.lock` holds one `vmkit`.
 - **Code:** `potter-exec/src/vm/kiln_map.rs` (the mapping and error classes, cross-platform), `kiln_backend.rs` (`KilnBackend` over `kiln_run::BuildVm`, Linux), `caches.rs` (ext4 cache disks), the fake following kiln's rules; CLI `--executor vm` with `--kernel`, `--kiln-init`, `--vmm` (`POTTER_KERNEL`, `POTTER_KILN_INIT`, `POTTER_VMM`).
 - **Decisions** (full text in the plan):
   - D1: one VM per chain segment, egress opened and closed per step (`RunStep.egress`); the NIC exists only when a step in the segment needs it.
