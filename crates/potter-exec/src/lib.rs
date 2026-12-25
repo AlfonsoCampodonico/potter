@@ -11,6 +11,7 @@ mod binds;
 pub mod catalog_build;
 pub mod chain;
 pub mod composite;
+pub mod egress;
 mod error;
 pub mod graph;
 pub mod ingest;

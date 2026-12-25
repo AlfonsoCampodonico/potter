@@ -154,6 +154,7 @@ fn run_in(ctx: &Ctx, image: &str, process: &[String], script: &str) -> (bool, Ve
             groups: vec![],
         },
         network: false,
+        allow: vec![],
         cache_mounts: vec![],
         secrets: vec![],
         binds: vec![],

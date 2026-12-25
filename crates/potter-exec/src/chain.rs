@@ -1207,6 +1207,7 @@ pub fn run_steps(
                                 groups: vec![],
                             },
                             network: *network,
+                            allow: ctx.sandbox.allow.clone(),
                             cache_mounts: mounts,
                             secrets: secret_mounts.clone(),
                             binds: bound.mounts.clone(),
@@ -1700,6 +1701,7 @@ mod tests {
         let sandbox = crate::sandboxed::SandboxCtx {
             potter: "/nonexistent/potter".into(),
             runs: home.runs(),
+            allow: vec![],
         };
         let mut progress = |_: Progress| {};
         let mut ctx = BuildCtx {
@@ -2636,6 +2638,7 @@ pub(crate) mod tests_support {
         let sandbox = crate::sandboxed::SandboxCtx {
             potter: "/nonexistent/potter".into(),
             runs: home.runs(),
+            allow: vec![],
         };
         let mut progress = |_: Progress| {};
         let mut ctx = BuildCtx {

@@ -59,12 +59,37 @@ out DNS and the package registries.
   the node (mode 0666, udev's default).
 - **Names** are looked up at the pod's first IPv4 nameserver, normally the cluster's DNS. A pod with only
   IPv6 has no network in its steps.
-- **Private addresses are refused**, which covers services, pods and the metadata service: a package mirror
-  inside the cluster does not work. Connections to them are dropped, so a client waits for its timeout.
+- **Private addresses are refused**, which covers services, pods and the metadata service. Connections to
+  them are dropped, so a client waits for its timeout. A package mirror needs an exception, see below.
 - **Public addresses are not**, and that includes the nodes' and the API server's when they have one. The
   pod has no service account token, but a NetworkPolicy is what keeps steps away from them.
 
-`scripts/kubernetes-test.sh` builds a Node and a Python project this way; CI runs it on k3s.
+`scripts/kubernetes-test.sh` builds a Node and a Python project this way, and one from a mirror in the
+cluster; CI runs it on k3s.
+
+### A private package mirror
+
+`--allow-egress` opens one private address to the steps, and leaves the others refused:
+
+```yaml
+args:
+  - build
+  - --executor=ns
+  - --allow-egress=npm-mirror.tools.svc.cluster.local
+```
+
+- It takes a host name, an IPv4 address or a CIDR such as `10.20.0.0/24`, and can be repeated. Every port of
+  the address is open. With a CIDR, so is everything else in it: prefer the mirror's name.
+- A name must be the full one (`<service>.<namespace>.svc.cluster.local`), as steps have no search domains. It
+  is looked up once, when the build starts, and stands for the addresses it has then. A Service with a cluster
+  IP keeps its address; a headless one does not.
+- The project still has to use the mirror: an `.npmrc` with `registry=`, an index in `pyproject.toml` or
+  `requirements.txt`, and so on. A project cannot open an address itself, only this flag can.
+- Loopback, link-local (the metadata service) and multicast addresses stay closed, and the flag refuses them.
+  The pod's own address cannot be reached either.
+- A NetworkPolicy on the pod has to let the mirror through too.
+- A mirror's TLS certificate must be from a CA that the build image trusts.
+- It works with `--executor ns` only.
 
 ## The cache
 
