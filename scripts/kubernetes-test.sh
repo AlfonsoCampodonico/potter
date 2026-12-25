@@ -112,9 +112,10 @@ for project in "$@" mirror-allowed mirror-refused; do
     fi
 done
 [ "$failed" = 0 ] || exit 1
-# The refused build failed at its download, and the allowed one used the mirror.
-kubectl logs job/mirror-refused -c build --tail=-1 | grep -q "$mirror"
-kubectl logs pod/npm-mirror | grep -q '/ms/-/ms-2.1.3.tgz'
+# The refused build failed at its download, and the allowed one used the mirror. Not `grep -q`: it stops
+# reading at the first match, and pipefail then reports kubectl's broken pipe.
+kubectl logs job/mirror-refused -c build --tail=-1 | grep "request to http://$mirror" >/dev/null
+kubectl logs pod/npm-mirror | grep '/ms/-/ms-2.1.3.tgz' >/dev/null
 
 docker rm -f potter-test-registry >/dev/null 2>&1 || true
 docker run -d --name potter-test-registry -p "127.0.0.1:$port:5000" -v "$data:/var/lib/registry" registry:2 >/dev/null
