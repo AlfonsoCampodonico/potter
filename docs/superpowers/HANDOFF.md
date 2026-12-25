@@ -93,7 +93,7 @@
   - Omega's `/up` skips global middleware and stays 200 while real routes fail. Health checks should hit a real route.
 - **kiln M3b-2:** adds `kiln run --net -p [IP:]HOST:GUEST` (default bind 127.0.0.1). Without a network, resolv.conf gets `nameserver 127.0.0.1`.
 - **kiln spec rev 2.8:** the guest sends `Hello` first. potter §9.3 build mode must follow that order (fix in P4).
-- **kiln M3c:** owns `kiln build --builder potter` dispatch. potter P5a supplies the Dockerfile frontend; P5b hands kiln the CLI contract.
+- **kiln M3c:** owns `kiln build --builder potter` dispatch. potter P5a supplies the Dockerfile frontend; the CLI contract is `docs/kiln-build.md`.
 
 **P2a final review (2026-10-06):** 2 Critical and 7 Important findings, all fixed with regression tests. The Critical ones were seal hardlink order and link-header metadata. The Important ones included export hardlinks, kiln ingest before caching, exclusive cache mounts, stale-run sweeping and unpack caps. CI is green on ubuntu, macOS and the sandbox job.
 
@@ -236,7 +236,6 @@ Deferred minors:
   - `--affected` with `-f` is exit 2.
   - A plan-validation error from a Dockerfile plan is exit 2 prefixed `Dockerfile: `, with no line number yet.
   - `RUN` as `USER <uid>` (no group) runs with that uid's primary gid from the image's `/etc/passwd`, else gid 0, as runc does. A `COPY --chown=<uid>` owner keeps gid = uid (BuildKit's).
-  - `ADD` refuses local sources named as archives (`.tar`, `.tgz`, `.tbz2`, `.txz`, `.tzst`, `.tar.Z` and the like) and warns on every other local source that extraction is not implemented, since Docker decides by content.
   - `.dockerignore`: `<Dockerfile>.dockerignore` beside the Dockerfile wins over `<context>/.dockerignore`. Both must be regular files, and a symlink must stay inside the context (or the Dockerfile's directory). A Dockerfile inside the context must resolve inside it; it is inside when its path as written lies under the context as written or under the canonical context, or when its canonical directory lies under the canonical context, so a symlinked spelling of either path can't loosen that. A `-f` outside the context is allowed, as in Docker.
   - Image config: ENTRYPOINT, CMD and LABEL are written. `ExposedPorts`, `Healthcheck`, `Volumes` and `ArgsEscaped` are not, because kiln-oci's `ContainerConfig` lacks them (`assemble::UNSUPPORTED_CONFIG_FIELDS`); the CLI warns for EXPOSE, HEALTHCHECK and VOLUME. Dockerfile images (provider `dockerfile`) omit an empty `User` and empty `Labels`, as buildx does; detected and `potter.toml` images are unchanged.
   - Steps run with umask 0022 on every target (BuildKit's). Cache entries built earlier under a caller umask other than 022 are reused as they are, so a user with another umask can get a stale-mode hit. To clear them, build once with `potter build --no-cache` (it reruns every step and overwrites each step's entry), or delete `$POTTER_HOME/cache/<tenant>/index/` (tenant `local` by default). A remote cache (`--cache-from`) can still serve old entries.
@@ -262,7 +261,6 @@ Deferred minors:
   - uid and gid of stage and image bind sources on `ns`.
   - Deferred minors from the P5a reviews:
     - Exec-form `RUN ["/bin/tool"]` goes through `/bin/sh`, so it fails (exit 1) on scratch or distroless stages that buildx runs.
-    - `expand.rs` recursion and pattern backtracking are unbounded; add a depth cap with the P5b fuzzing.
     - A base whose `StopSignal` is `SIGRTMIN+3`, or with odd inherited env keys, fails plan validation with no `FROM` line.
     - Multi-source `COPY` to a destination without a trailing `/` is accepted (buildx errors); "several sources" is counted after wildcard expansion.
     - `--mount` fields are split on `,`, not as CSV, and `required` handling depends on field order.
@@ -277,12 +275,17 @@ Deferred minors:
     - Sockets and FIFOs under `COPY .` are hard errors (buildx skips them).
     - `sources()` has no `..` guard of its own for hand-written plans (validation and `clean` guard it today).
     - `Bind.exclude` is accepted on stage and image binds; a healthcheck's shape is checked on its first element only.
-    - Parser gaps for the P5b corpus: an unbalanced apostrophe before `<<EOF`, the `3<<EOF` form, trailing whitespace in `Shell`, HEALTHCHECK CMD-ness not in the AST.
     - Unknown `UNSUPPORTED_CONFIG_FIELDS` entries always warn; secret logic is duplicated between the CLI and lowering; `stored_config` re-reads the manifest.
     - `Base::Stage` is stored in the rebase run chain for a catalog base under a stage (rebase of Dockerfile images is not promised).
     - Refactors: COPY source resolution written twice, `heredoc_name` duplicated.
     - Test hygiene: rename `cmd_only_keeps_base_entrypoint_rule`, add an entrypoint-only test, `render`'s write summary is untested, the dockerfile e2e test does not compare the root `/` entry, `dump_bases` uses `#[path]`.
     - CI: Lima boot timeouts, Docker Hub anonymous rate limits (consider a pull-through mirror), the 60-minute job limit, amd64 snapshots first checked in CI.
-- **P5b scope** (from the design doc): a live buildx oracle job in CI, the BuildKit parser corpus, `cargo-fuzz` on the lexer and parser, `ADD <local archive>` (refused with exit 2 naming P5b until then), and the CLI contract handed to the kiln session for `kiln build --builder potter`.
 - **Regenerating snapshots:** `scripts/dockerfile-snapshot.sh fixtures/dockerfile/<name>` writes `expected.linux-{amd64,arm64}.fs` and `.config.json`. It needs Docker with buildx, an OCI-exporting builder (the docker-container driver, or Docker Desktop's containerd store) and binfmt emulation for the platform that isn't the host's. `cargo run -p potter --example dump_bases -- fixtures/dockerfile/<name>/Dockerfile [os/arch]` rewrites `bases.json`, the offline lowering input, from the registry. Bases are pinned by digest in the Dockerfiles; re-pin them and regenerate both together. Anonymous Docker Hub pulls are rate limited, which can fail the network-dependent tests in CI.
-- **Next:** P5b, then P7 (the daemon).
+
+**P5b (2026-12-25):** the Dockerfile proof. Spec rev 1.10 says what shipped.
+- **Code:** `crates/potter-exec/src/archive.rs` reads an archive's entries and places them, with BuildKit's rules, below `ADD`'s destination; `crates/potter-dockerfile/src/syntax.rs` is a port of BuildKit v0.35.2's parser.
+- **Tests:** `crates/potter-dockerfile/tests/corpus.rs` runs BuildKit's parser test files. `POTTER_TEST_BUILDX=1` makes `crates/potter/tests/dockerfile.rs` build each fixture with buildx in the same run. `scripts/fuzz.sh [seconds] [target…]` fuzzes; a crash becomes a unit test.
+- **Moving to another BuildKit release:** change the image in `ci.yml` and copy its test files (`crates/potter-dockerfile/tests/buildkit/README.md`) together.
+- **Follow-ups:**
+  - Docker's own embedded BuildKit refuses archives whose entries leave the destination; BuildKit v0.35.2 in a container clamps them to it, and so does potter. The fixture avoids those cases; unit tests cover them.
+  - `unpack.rs` fails on an image layer whose `security.capability` value holds a newline byte, because the `tar` crate splits pax records at newlines.

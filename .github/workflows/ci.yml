@@ -46,13 +46,33 @@ jobs:
         env:
           VMKIT_SANDBOX: /usr/local/bin/vmkit-sandbox
           POTTER_REQUIRE_SANDBOX_TESTS: "1"
-      # The Dockerfile fixtures against their buildx snapshots; the bases come from Docker Hub.
+      # The Dockerfile fixtures against what buildx builds from them in the same run, on the BuildKit release
+      # the parser's test files are from; the bases come from Docker Hub.
+      - run: docker buildx create --name potter --driver docker-container --driver-opt image=moby/buildkit:v0.35.2 --use --bootstrap
       - run: cargo test -p potter --test dockerfile
         env:
+          POTTER_TEST_BUILDX: "1"
           VMKIT_SANDBOX: /usr/local/bin/vmkit-sandbox
           POTTER_REQUIRE_SANDBOX_TESTS: "1"
           POTTER_REQUIRE_DOCKERFILE_TESTS: "1"
           POTTER_TEST_NETWORK: "1"
+  # A short run of each fuzz target; run scripts/fuzz.sh longer by hand after a change to the parser.
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-20
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: scripts/fuzz.sh 60
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
   # deploy/ on a real cluster: the image, the Job's pod settings, and steps that download packages.
   kubernetes:
     runs-on: ubuntu-24.04

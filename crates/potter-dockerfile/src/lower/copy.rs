@@ -6,7 +6,7 @@ use super::util::{self, Flags};
 use super::{Lowerer, Source, StageCx, step_name};
 use crate::error::LowerError;
 use crate::expand;
-use crate::syntax::{Args, Heredoc, Instruction, Keyword};
+use crate::syntax::{Args, Heredoc, Instruction, Keyword, parse_heredoc};
 
 /// The `.dockerignore` patterns, read as `ignorefile.ReadAll` does: `#` lines and blank lines dropped, each
 /// pattern trimmed and cleaned, one leading `/` removed, `!` kept.
@@ -50,15 +50,9 @@ fn is_remote(src: &str) -> bool {
         || src.starts_with("git@")
 }
 
-/// `<<NAME`, `<<-NAME`, `<<"NAME"` → `NAME`.
-fn heredoc_name(word: &str) -> Option<&str> {
-    let body = word.strip_prefix("<<")?;
-    let body = body.strip_prefix('-').unwrap_or(body);
-    let body = match body.chars().next()? {
-        q @ ('"' | '\'') => body.strip_prefix(q)?.strip_suffix(q)?,
-        _ => body,
-    };
-    (!body.is_empty()).then_some(body)
+/// The heredoc a word opens, as BuildKit's `MustParseHeredoc` reads it.
+fn heredoc_name(word: &str) -> Option<String> {
+    parse_heredoc(word).ok().flatten().map(|h| h.delimiter)
 }
 
 impl Lowerer<'_> {
@@ -66,7 +60,7 @@ impl Lowerer<'_> {
         let add = ins.keyword == Keyword::Add;
         let what = if add { "ADD" } else { "COPY" };
         let line = ins.line;
-        let mut flags = Flags::new(ins, self.escape);
+        let mut flags = Flags::new(ins);
         let chown = flags.string("chown")?;
         let chmod = flags.string("chmod")?;
         flags.bool("link")?; // Every potter layer is already independent of the ones below.
@@ -102,7 +96,7 @@ impl Lowerer<'_> {
 
         let words = match &ins.args {
             Args::Json(w) | Args::Words(w) => w,
-            Args::Shell(_) => return Err(LowerError::at(line, format!("internal error: {what} arguments"))),
+            _ => return Err(LowerError::at(line, format!("internal error: {what} arguments"))),
         };
         if words.len() < 2 {
             return Err(LowerError::at(
@@ -144,7 +138,7 @@ impl Lowerer<'_> {
         let mut inline: Vec<&Heredoc> = Vec::new();
         for word in sources {
             if heredoc_words && let Some(name) = heredoc_name(word) {
-                match ins.heredocs.iter().find(|h| h.delimiter == name) {
+                match ins.heredocs.iter().rev().find(|h| h.delimiter == name) {
                     Some(h) => inline.push(h),
                     None => return Err(LowerError::at(line, format!("heredoc <<{name} has no body"))),
                 }
@@ -210,9 +204,9 @@ impl Lowerer<'_> {
             let mut files = Vec::new();
             for h in inline {
                 let content = if h.expand {
-                    expand::expand_heredoc(&h.content, &sx.state.expand_vars()).map_err(|m| LowerError::at(line, m))?
+                    expand::expand_heredoc(&h.text(), &sx.state.expand_vars()).map_err(|m| LowerError::at(line, m))?
                 } else {
-                    h.content.clone()
+                    h.text()
                 };
                 let path = if into_dir {
                     util::join_abs(&dest, &h.delimiter)

@@ -746,3 +746,80 @@ fn a_failing_stage_stops_the_others_and_is_the_error() {
     assert!(failed[0].1.contains('b'), "{events:?}");
     assert_eq!(of_kind(&events, "step_start").len(), 2, "{events:?}");
 }
+
+/// The command line, output and exit codes `kiln build` relies on (docs/kiln-build.md): change none of them
+/// without a change to kiln.
+#[test]
+fn the_command_line_kiln_build_uses() {
+    let Some(ctx) = Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let context = tempfile::tempdir().unwrap();
+    // The Dockerfile need not be in the context.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let file = elsewhere.path().join("app.Dockerfile");
+    let secret = elsewhere.path().join("token");
+    std::fs::write(&secret, "s3cret").unwrap();
+    std::fs::write(context.path().join("f"), "f\n").unwrap();
+    std::fs::write(
+        &file,
+        format!(
+            "FROM {base} AS built\nARG V\nCOPY f /f\n\
+             RUN --mount=type=secret,id=token,required=true test \"$V\" = 1 && test -s /run/secrets/token\n\
+             FROM {base} AS broken\nRUN exit 7\n"
+        ),
+    )
+    .unwrap();
+    let secret = format!("id=token,src={}", secret.display());
+    let build = |stage: &str, extra: &[&str]| {
+        let out = Command::cargo_bin("potter")
+            .unwrap()
+            .args(["build", "--progress", "json", "--executor", "ns", "--file"])
+            .arg(&file)
+            .args(["--tag", "shop/api:2", "--stage", stage, "--build-arg", "V=1"])
+            // Without a value, it is taken from the environment.
+            .args(["--build-arg", "UNSET_IN_THE_ENVIRONMENT", "--secret", &secret])
+            .args(["--no-cache", "--max-layers", "12"])
+            .args(extra)
+            .arg("--")
+            .arg(context.path())
+            .env("KILN_HOME", ctx.store.root())
+            .env("POTTER_HOME", ctx.home.root())
+            .output()
+            .unwrap();
+        let events: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), events, stderr)
+    };
+    let tagged = || kiln_image::resolve_name(&ctx.store, "shop/api:2").map(|d| d.to_string());
+
+    // A failed build leaves no name, and says which step failed.
+    let (code, events, stderr) = build("broken", &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(of_kind(&events, "target_built").is_empty(), "{events:?}");
+    assert_eq!(of_kind(&events, "failed").len(), 1, "{events:?}");
+    assert!(tagged().is_err());
+
+    // A build that succeeds says so once, and the name is that image.
+    let (code, events, stderr) = build("built", &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let built: Vec<_> = events.iter().filter(|e| e["event"] == "target_built").collect();
+    assert_eq!(built.len(), 1, "{events:?}");
+    assert_eq!(built[0]["reference"], "shop/api:2");
+    let digest = tagged().unwrap();
+    assert_eq!(built[0]["digest"], digest.as_str());
+
+    // A later failure leaves the name on it. What is refused before any step runs is on stderr only.
+    let (code, _, stderr) = build("broken", &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    let (code, events, stderr) = build("no-such-stage", &[]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        events.is_empty() && stderr.contains("no-such-stage"),
+        "{events:?} {stderr}"
+    );
+    assert_eq!(tagged().unwrap(), digest);
+}
