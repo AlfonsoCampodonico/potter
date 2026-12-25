@@ -50,6 +50,7 @@ Make tokens with `openssl rand -hex 32`. The file holds only their hashes. It is
 | `--max-builds` | 2 | Builds at once, over all tenants |
 | `--max-queue` | 64 | Builds waiting or running before new ones get `429` |
 | `--max-context` | 2048 | The largest context, in MiB |
+| `--warm-vms` | 0 | VMs kept booted for the next builds (below) |
 
 - **Isolation.** Each build is a `potter build` process of its own. Each tenant has a directory under
   `--state`, so tenants share no cache, base, image or cache key, and one tenant's login is never used
@@ -69,6 +70,28 @@ Make tokens with `openssl rand -hex 32`. The file holds only their hashes. It is
   what is pushed, so a daemon with that flag refuses a build that has no `registry=` output.
 - **Stopping.** On SIGTERM it takes no new build and finishes the ones it has.
 - **Disk.** Nothing removes old cache entries by itself.
+
+## Warm VMs
+
+With `--executor vm` on Firecracker, `--warm-vms <n>` keeps `n` VMs booted, so that a build's first step
+does not wait for a boot:
+
+```sh
+potter serve --tenants tenants.toml --state /var/lib/potter --warm-vms 2 -- --executor vm
+```
+
+- **One build each.** A waiting VM holds empty disks and nothing of any tenant. A build takes one, gets its
+  own disks swapped in, and the VM and its process end with it. The daemon then boots the next one.
+- **Never in the way.** A build that finds no VM waiting boots its own, as without the flag. So does one
+  with more than three cache mounts. When VMs fail to boot the daemon says why and tries again, first after
+  5 seconds and then less often.
+- **What it does not speed up.** Only a build's first VM is a warm one: stages that run at the same time
+  boot their own. A build that finds every step in the cache needs no VM, but still uses one up.
+- **Memory.** A waiting VM may use up to 4 GiB, though it holds far less until its build runs. At most
+  `--max-builds` times `--jobs`, plus `n`, VMs exist at once.
+- On x86_64 a warm VM has room for nine layer disks where a build's own has twelve. A longer chain gets its
+  lowest layers merged into one disk, once, and kept in the tenant's cache.
+- With `--executor ns` there is nothing to boot, and the daemon refuses the flag.
 
 ## In Kubernetes
 

@@ -12,6 +12,12 @@ pub const CODE: u8 = 130;
 /// From now on the first signal stops the build and everything it started; a second one, or
 /// [`GRACE`], ends potter at once.
 pub fn watch() {
+    // A warm VM's process watches before it knows its build.
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(start);
+}
+
+fn start() {
     use signal_hook::consts::{SIGINT, SIGTERM};
     let mut signals = match signal_hook::iterator::Signals::new([SIGINT, SIGTERM]) {
         Ok(s) => s,

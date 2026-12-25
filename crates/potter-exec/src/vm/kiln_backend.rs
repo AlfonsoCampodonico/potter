@@ -1,21 +1,87 @@
 //! potter's build VM over kiln's build mode (`kiln_run::BuildVm`, Linux only). The mapping and
 //! the error classes live in [`super::kiln_map`]; this file only wires them to kiln.
 
+use std::sync::{Arc, Mutex};
+
 use kiln_image::artifacts::RegistryFetcher;
 use kiln_run::VmmKind;
 use kiln_run::build as kb;
 use kiln_store::Store;
 
-use super::backend::{BuildBackend, BuildSpec, BuildVm, RunStep, StepOutcome, Stream};
+use super::backend::{BuildBackend, BuildSpec, BuildVm, RunStep, StepOutcome, Stream, fixed_devices};
 use super::boot_files::{BootFile, is_file};
-use super::kiln_map::{Mirror, VmConfig, device_cap, kiln_spec, kiln_step, outcome, start_error, stream, vm_error};
+use super::caches::CACHE_DISK_BYTES;
+use super::kiln_map::{
+    Mirror, VmConfig, boot_timeout, device_cap, kiln_spec, kiln_step, outcome, start_error, stream, vm_error,
+    warm_build,
+};
+use super::{CPUS, MEMORY_MIB, OUTPUT_SIZE};
 use crate::error::BuildError;
+
+/// The cache disks a warm VM has room for.
+const WARM_CACHES: usize = 3;
+/// The most layer disks a warm VM has room for: Firecracker allows fewer on x86_64, and far more
+/// on aarch64, where every one of them would cost boot time.
+const WARM_LAYERS: usize = 24;
+
+/// A VM that booted before its build was known, for the first VM the build needs. It holds
+/// nothing of any build until then, and serves one build only.
+pub struct WarmBuildVm {
+    vm: Mutex<Option<kiln_run::WarmVm>>,
+    layers: usize,
+}
+
+impl WarmBuildVm {
+    /// Boots it with `cfg`. The builds' files must be on `store`'s filesystem.
+    pub fn boot(store: &Store, cfg: &VmConfig) -> Result<Self, BuildError> {
+        let layers = devices(cfg.vmm)?
+            .saturating_sub(fixed_devices(true) + WARM_CACHES)
+            .min(WARM_LAYERS);
+        let warm = kb::WarmSpec {
+            vmm: cfg.vmm,
+            kernel: cfg.kernel.clone(),
+            init: cfg.init.clone(),
+            layer_slots: layers,
+            cache_slots: WARM_CACHES,
+            cache_disk_bytes: CACHE_DISK_BYTES,
+            output_size: OUTPUT_SIZE,
+            memory_mib: MEMORY_MIB,
+            cpus: CPUS as u8,
+            scratch_bytes: cfg.scratch_bytes,
+            boot_timeout: cfg.boot_timeout.unwrap_or_else(|| boot_timeout(MEMORY_MIB)),
+        };
+        let vm = kiln_run::WarmVm::boot(store, &warm).map_err(start_error)?;
+        Ok(Self {
+            vm: Mutex::new(Some(vm)),
+            layers,
+        })
+    }
+
+    /// Whether the VM is there and no build has taken it.
+    pub fn alive(&self) -> bool {
+        let mut vm = self.vm.lock().unwrap_or_else(|e| e.into_inner());
+        vm.as_mut().is_some_and(|vm| vm.alive())
+    }
+
+    /// The VM, if it is still there and can be what `spec` asks for.
+    fn take(&self, spec: &BuildSpec) -> Option<kiln_run::WarmVm> {
+        let fits = spec.layers.len() <= self.layers
+            && spec.cache_disks.len() <= WARM_CACHES
+            && (spec.memory_mib, spec.cpus, spec.output_size) == (MEMORY_MIB, CPUS, OUTPUT_SIZE);
+        if !fits {
+            return None;
+        }
+        let mut vm = self.vm.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        vm.alive().then_some(vm)
+    }
+}
 
 /// Boots build VMs from `cfg`'s kernel, kiln-init and VMM over `store`.
 pub struct KilnBackend {
     store: Store,
     cfg: VmConfig,
     devices: usize,
+    warm: Option<Arc<WarmBuildVm>>,
 }
 
 impl KilnBackend {
@@ -29,7 +95,18 @@ impl KilnBackend {
             store: store.clone(),
             cfg,
             devices,
+            warm: None,
         })
+    }
+
+    /// Takes `warm` for the first VM that it fits; the others boot as they are needed.
+    pub fn with_warm(mut self, warm: Option<Arc<WarmBuildVm>>) -> Self {
+        self.warm = warm;
+        self
+    }
+
+    pub fn config(&self) -> &VmConfig {
+        &self.cfg
     }
 
     /// Like [`KilnBackend::new`], with the pinned files fetched when they are needed: last, so
@@ -51,6 +128,7 @@ impl KilnBackend {
             store: store.clone(),
             cfg: VmConfig::new(vmm, kernel, init),
             devices,
+            warm: None,
         })
     }
 }
@@ -68,9 +146,25 @@ impl BuildBackend for KilnBackend {
         self.devices
     }
 
+    fn layer_room(&self, mounts: usize) -> Option<usize> {
+        let warm = self.warm.as_ref().filter(|w| mounts <= WARM_CACHES && w.alive())?;
+        Some(warm.layers)
+    }
+
     fn start(&self, spec: BuildSpec) -> Result<Box<dyn BuildVm>, BuildError> {
         let kspec = kiln_spec(&spec, &self.cfg)?;
-        let vm = kiln_run::BuildVm::start(&self.store, kspec.clone()).map_err(start_error)?;
+        let warm = self.warm.as_ref().and_then(|w| w.take(&spec));
+        let given = warm.and_then(|vm| match vm.start(&warm_build(&kspec)) {
+            Ok(vm) => Some(vm),
+            Err(e) => {
+                eprintln!("warning: the warm VM could not take the build, booting another: {e}");
+                None
+            }
+        });
+        let vm = match given {
+            Some(vm) => vm,
+            None => kiln_run::BuildVm::start(&self.store, kspec.clone()).map_err(start_error)?,
+        };
         Ok(Box::new(KilnVm {
             vm,
             spec: kspec,

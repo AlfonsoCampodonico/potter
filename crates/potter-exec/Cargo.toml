@@ -9,13 +9,13 @@ description = "potter's build engine: inputs layers, bases, the namespace execut
 flate2 = "1.1.10"
 globset = "0.4.16"
 goblin = { version = "0.10.7", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
-kiln-erofs = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
-kiln-image = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
-kiln-proto = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
-kiln-run = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
-kiln-oci = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
-kiln-registry = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
-kiln-store = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
+kiln-erofs = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "5c967f956ae5e4731f01ad19314ab10754935ae4" }
+kiln-image = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "5c967f956ae5e4731f01ad19314ab10754935ae4" }
+kiln-proto = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "5c967f956ae5e4731f01ad19314ab10754935ae4" }
+kiln-run = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "5c967f956ae5e4731f01ad19314ab10754935ae4" }
+kiln-oci = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "5c967f956ae5e4731f01ad19314ab10754935ae4" }
+kiln-registry = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "5c967f956ae5e4731f01ad19314ab10754935ae4" }
+kiln-store = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "5c967f956ae5e4731f01ad19314ab10754935ae4" }
 potter-cache = { path = "../potter-cache" }
 potter-catalog = { path = "../potter-catalog" }
 potter-config = { path = "../potter-config" }
@@ -29,7 +29,7 @@ tar = "0.4.44"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml = "0.9"
-vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "ca9bf0993d5ed7c9fda86f43acb95dc5813a7af4" }
+vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "c196f908df0bb3edfb7caf4e75f0a99ccc9cee8e" }
 zstd = "0.14.0"
 
 [dev-dependencies]
