@@ -15,6 +15,7 @@ mod error;
 pub mod graph;
 pub mod ingest;
 pub mod inputs;
+pub mod launcher;
 mod listing;
 pub mod merge;
 pub mod ns;

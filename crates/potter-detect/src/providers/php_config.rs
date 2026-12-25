@@ -1,15 +1,16 @@
 //! Generated nginx and php-fpm configuration (spec §6.1.1). Paths are potter-owned so they don't
-//! depend on how a catalog layer lays out /etc.
+//! depend on how a catalog layer lays out /etc. Both run as the image's user, so they write only to
+//! /tmp. When that is root (a port below 1024), nginx's workers run as its built-in unprivileged user
+//! and php-fpm's as www-data, which php-fpm ignores otherwise.
 
 pub(crate) const NGINX_PATH: &str = "/etc/potter/nginx.conf";
 pub(crate) const FPM_PATH: &str = "/etc/potter/php-fpm.conf";
-pub(crate) const FPM_SOCKET: &str = "/run/php-fpm.sock";
+pub(crate) const FPM_SOCKET: &str = "/tmp/php-fpm.sock";
 
 const NGINX_TEMPLATE: &str = r#"worker_processes auto;
-pid /run/nginx.pid;
+pid /tmp/nginx.pid;
 error_log /dev/stderr warn;
 daemon off;
-user www-data;
 
 events {
     worker_connections 1024;
@@ -22,6 +23,11 @@ http {
     server_tokens off;
     sendfile on;
     client_max_body_size 100m;
+    client_body_temp_path /tmp/nginx-body;
+    proxy_temp_path /tmp/nginx-proxy;
+    fastcgi_temp_path /tmp/nginx-fastcgi;
+    uwsgi_temp_path /tmp/nginx-uwsgi;
+    scgi_temp_path /tmp/nginx-scgi;
     gzip on;
     gzip_types text/plain text/css text/xml application/json application/javascript application/xml image/svg+xml;
 
@@ -58,9 +64,7 @@ daemonize = no
 user = www-data
 group = www-data
 listen = @SOCKET@
-listen.owner = www-data
-listen.group = www-data
-listen.mode = 0660
+listen.mode = 0666
 pm = dynamic
 pm.max_children = ${PHP_FPM_MAX_CHILDREN}
 pm.start_servers = 2

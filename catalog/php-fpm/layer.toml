@@ -1,0 +1,24 @@
+name = "php-fpm"
+line = "8.4"
+version = "8.4.29"
+kind = "tool"
+requires = ["os-min", "php@8.4"]
+abi = { php-api = "20240924" }
+source = "https://snapshot.debian.org/package/php8.4/"
+license = "PHP-3.01"
+smoke = '''
+set -eu
+php-fpm -v | grep -q '^PHP 8.4.29 '
+test -z "$(php-fpm -m 2>&1 > /tmp/modules)"
+grep -qx pdo_mysql /tmp/modules && grep -qx 'Zend OPcache' /tmp/modules
+printf '[global]\nerror_log = /tmp/fpm.log\n[www]\nuser = www-data\nlisten = /tmp/fpm.sock\npm = static\npm.max_children = 1\n' > /tmp/fpm.conf
+php-fpm --nodaemonize --fpm-config /tmp/fpm.conf &
+pid=$!
+i=0
+until test -S /tmp/fpm.sock; do
+  i=$((i + 1)); test "$i" -lt 100 || { cat /tmp/fpm.log; exit 1; }
+  sleep 0.1
+done
+kill -QUIT "$pid"
+wait "$pid"
+'''

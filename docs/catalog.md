@@ -1,10 +1,10 @@
 # The runtime catalog
 
-Detected Node, Bun, Deno, Python, Ruby, Go, Rust and static targets build on potter's own
+Detected PHP, Laravel, Node, Bun, Deno, Python, Ruby, Go, Rust and static targets build on potter's own
 runtime layers instead of upstream Docker Hub images. Each layer is built by potter from a recipe
 under [`catalog/`](../catalog/README.md), listed in a signed index, resolved to digests at build
-time and merged into one composite base. PHP and Laravel targets still build through the
-stopgap (`crates/potter-exec/src/stopgap.rs`).
+time and merged into one composite base. A PHP target that needs something the catalog does not have
+builds through the stopgap (`crates/potter-exec/src/stopgap.rs`) instead, on the official PHP image.
 
 ## Contents
 
@@ -24,15 +24,28 @@ One line per runtime, on x86_64 and aarch64:
 | `go` | 1.27 | runtime | |
 | `rust` | 1.99 | runtime | |
 | `static-server` | 1 | tool | busybox httpd |
+| `php` | 8.4 | runtime | the command line, with the extensions most apps use |
+| `php-fpm` | 8.4 | tool | requires `php` |
+| `php-ext-intl`, `php-ext-gd`, `php-ext-redis` | 8.4 | extension | the extensions that are large or not PHP's own |
+| `composer` | 2 | tool | requires `php` |
+| `nginx` | pinned in the recipe | tool | |
 
 `os-min` is what an app needs to run, 11 MB compressed. `os-min` and `os-full` together are the whole
 Debian base, 27 MB. `build-tools` requires `os-full`, and potter adds it to any chain with an `apt`
 step, so `[apt] runtime` packages bring it into the image. A rebase of an image built before the split,
 when `os-min` was all of Debian, adds it too, since a rebase takes nothing away.
 
-Not in the catalog: PHP and everything only PHP uses (`php`, `php-fpm`, `php-ext-*`, `composer`,
-`nginx`, swoole, RoadRunner, FrankenPHP). A base that names any of those goes through the
-stopgap whole; a ref that is neither a catalog layer nor PHP-only is a plan error (exit 2).
+The `php` layer holds the extensions that are small: bcmath, exif, gmp, opcache, pcntl, pdo_mysql,
+pdo_pgsql, soap, sockets, zip and others (`BUNDLED` in `crates/potter-catalog/src/php.rs`). A plan still names
+each one it needs as `php-ext-<name>`; potter drops those the `php` layer has.
+
+The PHP layers are Debian's own packages, unpacked and not installed, from a snapshot date of their
+own. That is where their security fixes come from, and why there is one line, Debian's.
+
+Not in the catalog: PHP's other lines, other extensions (imagick, memcached, swoole) and Octane's other
+servers. A base that names one of them goes through the stopgap whole, on the official PHP image, and
+`potter build` prints a note that names it. The stopgap knows no RoadRunner or FrankenPHP: those are
+refused (exit 2). Any other ref the catalog does not have is a plan error (exit 2).
 
 The detector's version table (`crates/potter-detect/src/catalog.rs`) carries the same lines. A
 constraint none of them satisfies (`engines.node: "22"`, `.python-version` 3.12) fails at plan
@@ -263,9 +276,8 @@ done, two things fail, by design:
 - The `catalog` workflow's push run on that merge (and on any later push to `main` touching
   `catalog/**`) fails with exit 4: it builds with `--previous` on an `index` tag that does not
   exist yet. Step 4 is what creates it.
-- Every non-PHP `potter build` from `main` fails closed: there is no trusted catalog key
-  compiled in (step 3) and no published catalog to fetch (steps 4 and 5). PHP projects do not use
-  the catalog and build as before.
+- Every `potter build` on catalog layers from `main` fails closed: there is no trusted catalog key
+  compiled in (step 3) and no published catalog to fetch (steps 4 and 5).
 
 `scripts/catalog-setup.sh` does steps 1 to 3, up to committing the public key.
 

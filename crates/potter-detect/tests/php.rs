@@ -11,7 +11,7 @@ fn composer_project() {
     assert_eq!(t.provider, "php");
     assert_eq!(
         layers(&t.build.base),
-        ["os-min", "php@8.4", "php-ext-intl@8.4", "composer@2"]
+        ["os-min", "build-tools", "php@8.4", "php-ext-intl@8.4", "composer@2"]
     );
     assert_eq!(step_names(t), ["deps-inputs", "deps", "source", "autoload"]);
     assert_eq!(includes(t, "deps-inputs"), ["composer.json", "composer.lock"]);
@@ -23,7 +23,8 @@ fn composer_project() {
     assert_eq!(process(t, "web"), "nginx -c /etc/potter/nginx.conf");
     let fpm = &t.image.services["web"][0];
     assert_eq!(fpm.name, "php-fpm");
-    assert_eq!(fpm.ready, Ready::Unix("/run/php-fpm.sock".into()));
+    assert_eq!(fpm.ready, Ready::Unix("/tmp/php-fpm.sock".into()));
+    assert_eq!(t.image.config.user, "65532:65532");
     assert_eq!(t.image.config.port, Some(8080));
     assert_eq!(t.image.config.stop_signal.as_deref(), Some("SIGQUIT"));
     let nginx = &t
@@ -36,7 +37,7 @@ fn composer_project() {
     assert!(
         nginx.contains("listen 8080;")
             && nginx.contains("root /app/public;")
-            && nginx.contains("unix:/run/php-fpm.sock")
+            && nginx.contains("unix:/tmp/php-fpm.sock")
     );
     let fpm_conf = &t
         .image

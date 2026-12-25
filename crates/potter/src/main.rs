@@ -1192,8 +1192,8 @@ fn open_homes() -> Result<(kiln_store::Store, potter_cache::PotterHome, PathBuf)
     Ok((store, home, potter))
 }
 
-/// The catalog, loaded only when one of `bases` is built from it: PHP and OCI bases never
-/// fetch it (spec §7.2). With `prepare`, every catalog base is resolved and its layers fetched
+/// The catalog, loaded only when one of `bases` is built from it: OCI bases, and PHP ones
+/// it does not hold, never fetch it (spec §7.2). With `prepare`, every catalog base is resolved and its layers fetched
 /// now, before any step runs, so that a base the catalog cannot satisfy or a bad layer fails the
 /// build early.
 fn load_catalog<'b>(
@@ -1204,6 +1204,26 @@ fn load_catalog<'b>(
     prepare: bool,
 ) -> Result<Option<potter_exec::chain::CatalogCtx>, (String, u8)> {
     let bases: Vec<&potter_plan::Base> = bases.into_iter().collect();
+    if prepare {
+        // A target's bases mostly miss the same layers: each is named once.
+        let mut missing: Vec<String> = Vec::new();
+        for base in &bases {
+            let potter_plan::Base::Catalog { layers } = base else {
+                continue;
+            };
+            for r in potter_catalog::php_missing(layers).iter().map(ToString::to_string) {
+                if !missing.contains(&r) {
+                    missing.push(r);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            eprintln!(
+                "note: the catalog has no {}: building on the official PHP image from Docker Hub",
+                missing.join(", ")
+            );
+        }
+    }
     if !bases.iter().any(|b| potter_exec::chain::needs_catalog(b)) {
         if pin.is_some() {
             eprintln!("warning: --catalog-index is ignored: nothing here builds on the catalog");

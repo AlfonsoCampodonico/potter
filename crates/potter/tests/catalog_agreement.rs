@@ -1,13 +1,13 @@
-//! The detector's version tables and the catalog's recipes agree (P3 design §7.1): every non-PHP
-//! line the detector can pick has a recipe under `catalog/` with that name and line, every
+//! The detector's version tables and the catalog's recipes agree (P3 design §7.1): every line the detector can pick has a recipe under `catalog/` with that name and line, every
 //! runtime recipe is a line the detector knows, and every catalog layer a detected plan names
 //! exists. A drift here would plan builds the catalog cannot serve, or ship layers no detection
-//! picks. No sandbox, no network.
+//! picks. PHP has lines the catalog leaves to the official images: there, the catalog's own list
+//! (`potter_catalog::PHP_LAYERS`) and the recipes agree. No sandbox, no network.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use potter_catalog::{Kind, is_php_only};
+use potter_catalog::{Kind, PHP_LAYERS, PHP_LINE, is_php_only, php_missing, without_bundled};
 use potter_detect::catalog::RUNTIMES;
 use potter_exec::catalog_build::recipe::{self, Recipe};
 use potter_plan::{Base, CatalogRef};
@@ -58,17 +58,11 @@ fn every_runtime_recipe_is_a_table_line() {
     let mut extra = Vec::new();
     for r in &recipes {
         let l = &r.layer;
-        assert!(
-            !is_php_only(&l.name),
-            "catalog/{} is PHP-only, which the catalog does not carry",
-            l.name
-        );
         if l.kind != Kind::Runtime {
             continue;
         }
         let known = RUNTIMES
             .iter()
-            .filter(|rt| !is_php_only(rt.name))
             .any(|rt| rt.name == l.name && rt.lines.iter().any(|x| x.version == l.line));
         if !known {
             extra.push(format!("{}@{}", l.name, l.line));
@@ -79,6 +73,29 @@ fn every_runtime_recipe_is_a_table_line() {
         "catalog/ builds runtime lines the detector's tables do not have: {}",
         extra.join(", ")
     );
+}
+
+#[test]
+fn the_php_recipes_are_the_layers_potter_expects() {
+    let recipes = recipes();
+    let php: Vec<&Recipe> = recipes.iter().filter(|r| is_php_only(&r.layer.name)).collect();
+    let names: BTreeSet<&str> = php.iter().map(|r| r.layer.name.as_str()).collect();
+    assert_eq!(names, PHP_LAYERS.iter().copied().collect());
+    let shared = |r: &Recipe| std::fs::read_to_string(r.dir.join("debian.sh")).ok();
+    let one = php.iter().find_map(|r| shared(r)).expect("a recipe with debian.sh");
+    for r in php {
+        let l = &r.layer;
+        if l.name.starts_with("php") {
+            assert_eq!(l.line, PHP_LINE, "{}", l.name);
+        }
+        if let Some(text) = shared(r) {
+            assert!(
+                text == one,
+                "catalog/{}/debian.sh differs from the other copies",
+                l.name
+            );
+        }
+    }
 }
 
 /// The project directories under `dir`.
@@ -133,11 +150,11 @@ fn every_layer_a_detected_plan_names_has_a_recipe() {
         for t in planned.plan.targets.iter().filter(|t| t.provider != "none") {
             for base in [&t.build.base, &t.image.base] {
                 let Base::Catalog { layers } = base else { continue };
-                // A base naming anything PHP-only goes through the stopgap whole.
-                if layers.iter().any(|l| is_php_only(&l.name)) {
+                // A base naming PHP layers the catalog lacks goes through the stopgap whole.
+                if !php_missing(layers).is_empty() {
                     continue;
                 }
-                for CatalogRef { name, version } in layers {
+                for CatalogRef { name, version } in &without_bundled(layers) {
                     seen.insert(name.clone());
                     if !has(&recipes, name, version.as_deref()) {
                         let r = match version {
@@ -170,6 +187,13 @@ fn every_layer_a_detected_plan_names_has_a_recipe() {
         "go",
         "rust",
         "ruby",
+        "php",
+        "php-fpm",
+        "php-ext-gd",
+        "php-ext-intl",
+        "php-ext-redis",
+        "composer",
+        "nginx",
     ] {
         assert!(seen.contains(name), "no fixture plans a base with {name}: {seen:?}");
     }

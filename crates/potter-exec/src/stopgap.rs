@@ -1,5 +1,6 @@
-//! The stopgap catalog (spec §15, P2): until P3's signed catalog exists, a catalog base is
-//! lowered onto an upstream Debian trixie image and `Run` steps that install the rest.
+//! The stopgap catalog (spec §15, P2): a PHP base the signed catalog cannot build (another PHP line,
+//! an extension without a layer) is lowered onto an upstream Debian trixie image and `Run` steps that
+//! install the rest.
 
 use std::collections::BTreeMap;
 
@@ -184,7 +185,8 @@ pub fn lower(layers: &[CatalogRef], role: Role) -> Result<Lowered, BuildError> {
                     extensions.push(ext.to_string());
                 }
             }
-            "composer" if php => {}
+            // The upstream build images hold compilers.
+            "composer" | "build-tools" if php => {}
             _ if secondary(host, name) => {}
             _ if PYTHON_TOOLS.contains(&name) && host == "python" => {}
             "nginx" | "static-server" => {}

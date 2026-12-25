@@ -264,6 +264,90 @@ fn static_serves_on_the_catalog() {
     serves("static");
 }
 
+/// Starts the image as an ordinary container runtime does, through its launcher, and asks the
+/// Laravel fixture for its page twice in one session; then stops it.
+const LARAVEL: &str = r#"
+/etc/potter/launch "$@" > /tmp/web.log 2>&1 &
+pid=$!
+cat > /tmp/client.php <<'EOF'
+<?php
+$cookies = '';
+foreach ([1, 2] as $visit) {
+    for ($i = 0; ; $i++) {
+        $page = @file_get_contents('http://127.0.0.1:' . $argv[1] . '/', false, stream_context_create(
+            ['http' => ['header' => "Cookie: $cookies", 'ignore_errors' => true]]));
+        if ($page !== false) break;
+        if ($i === 600) { echo "nothing answered on $argv[1]\n"; exit(1); }
+        usleep(100000);
+    }
+    echo $http_response_header[0], "\n", $page;
+    $cookies = implode('; ', array_map(fn ($h) => explode(';', substr($h, 12))[0],
+        preg_grep('/^set-cookie: /i', $http_response_header)));
+}
+echo file_get_contents('http://127.0.0.1:' . $argv[1] . '/hello.txt');
+EOF
+php /tmp/client.php "$POTTER_E2E_PORT" || { cat /tmp/web.log; kill "$pid"; exit 1; }
+php artisan queue:work --once || exit 1
+kill "$pid"
+wait "$pid"
+echo "stopped with $?"
+cat /tmp/web.log
+"#;
+
+/// Builds the Laravel fixture, with `config` as its potter.toml, and checks that nginx and php-fpm
+/// serve it. Returns the build's messages.
+fn laravel_serves(config: &str, nonroot: &str) -> Option<String> {
+    let catalog = real_catalog()?;
+    let ctx = Ctx::new()?;
+    let repo = fixture("laravel");
+    std::fs::write(repo.path().join("potter.toml"), config).unwrap();
+    let (code, _, stderr) = potter(
+        &ctx,
+        &["build", "--executor", "ns", repo.path().to_str().unwrap()],
+        &catalog,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let (manifest, process) = source_manifest(&ctx, "potter/app:latest");
+    assert_eq!(process.user.as_deref(), Some("65532:65532"));
+    let size: u64 = manifest.layers.iter().map(|l| l.size).sum();
+    println!("laravel: {:.1} MB compressed", size as f64 / 1e6);
+    let web: Vec<String> = serde_json::from_str(&annotation(&manifest, "dev.potter.process.web")).unwrap();
+    let port = annotation(&manifest, "dev.potter.port");
+    let key = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let script = format!("export POTTER_E2E_PORT={port} APP_KEY={key} QUEUE_CONNECTION=sync\n{nonroot}\n{LARAVEL}");
+    let (ok, lines) = run_in(&ctx, "potter/app:latest", &web, &script);
+    let out = lines.join("\n");
+    assert!(ok, "{out}");
+    for want in [
+        "HTTP/1.1 200 OK",
+        "as 65532",
+        "visits 1",
+        "visits 2",
+        "extensions bcmath intl pdo_mysql pdo_pgsql redis Zend OPcache",
+        "1 de janeiro de 1970",
+        "a static file",
+        "stopped with 0",
+    ] {
+        assert!(out.contains(want), "no `{want}` in:\n{out}");
+    }
+    Some(stderr)
+}
+
+#[test]
+fn laravel_serves_on_the_catalog() {
+    if let Some(stderr) = laravel_serves("", NONROOT) {
+        assert!(!stderr.contains("Docker Hub"), "all of it is in the catalog: {stderr}");
+    }
+}
+
+/// A PHP line the catalog does not have.
+#[test]
+fn laravel_serves_on_the_official_php_image() {
+    if let Some(stderr) = laravel_serves("[target.app.runtime]\nphp = \"8.3\"\n", "") {
+        assert!(stderr.contains("Docker Hub"), "{stderr}");
+    }
+}
+
 /// An explicit plan on the catalog that installs libpq-dev with an `apt` build step, compiles a
 /// program against it, and runs it on os-min + static-server with libpq5 from an `apt` runtime
 /// step: the program's `libpq.so.5` comes only from that runtime step's layer.

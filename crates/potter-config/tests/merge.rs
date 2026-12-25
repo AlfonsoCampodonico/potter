@@ -35,7 +35,8 @@ fn overrides_apply_in_order() {
             "warm",
             "assets-inputs",
             "assets",
-            "user-build-1"
+            "user-build-1",
+            "image-permissions"
         ]
     );
     assert_eq!(cmd(t, "assets"), "npm run build:prod");
@@ -394,7 +395,15 @@ fn new_steps_with_the_same_anchor_keep_file_order() {
     let p = plan_repo(d.path(), None).unwrap();
     assert_eq!(
         names(&p.plan.targets[0]),
-        ["deps-inputs", "deps", "first", "second", "source", "autoload"]
+        [
+            "deps-inputs",
+            "deps",
+            "first",
+            "second",
+            "source",
+            "autoload",
+            "image-permissions"
+        ]
     );
 }
 
