@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use dockerfile::{CliError, DockerfileArgs};
 use potter_detect::{DetectOptions, RepoError, RepoView};
+use potter_exec::vm::boot_files::BootFile;
 use potter_plan::sanitize;
 
 #[derive(Parser)]
@@ -376,10 +377,10 @@ struct VmArgs {
     /// The VMM for `--executor vm`: firecracker or cloud-hypervisor
     #[arg(long, env = "POTTER_VMM", default_value = "firecracker", value_parser = parse_vmm)]
     vmm: kiln_run::VmmKind,
-    /// A vmkit kernel for `--executor vm`
+    /// A vmkit kernel for `--executor vm` (default: the one kiln pins, fetched by digest)
     #[arg(long, env = "POTTER_KERNEL")]
     kernel: Option<PathBuf>,
-    /// A static kiln-init for `--executor vm`
+    /// A static kiln-init for `--executor vm` (default: the one kiln pins, fetched by digest)
     #[arg(long = "kiln-init", env = "POTTER_KILN_INIT")]
     kiln_init: Option<PathBuf>,
 }
@@ -1112,15 +1113,19 @@ fn read_secrets(flags: &[String]) -> Result<std::collections::BTreeMap<String, V
     Ok(out)
 }
 
-/// Refuses what cannot run, with the reason; a VM build returns the config to boot it with.
-fn executor_config(
-    executor: Option<Executor>,
-    vm: &VmArgs,
-) -> Result<Option<potter_exec::vm::kiln_map::VmConfig>, String> {
-    let arch = std::env::consts::ARCH;
+/// What a `--executor vm` build boots: the user's files, or the ones kiln pins.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct VmBoot {
+    vmm: kiln_run::VmmKind,
+    kernel: BootFile,
+    init: BootFile,
+}
+
+/// Refuses what cannot run, with the reason; a VM build returns what to boot it with.
+fn executor_config(executor: Option<Executor>, vm: &VmArgs) -> Result<Option<VmBoot>, String> {
     match executor {
         None => Err(String::from(
-            "choose an executor: --executor vm builds in a microVM (Linux with KVM, --kernel and --kiln-init), \
+            "choose an executor: --executor vm builds in a microVM (Linux with KVM), \
              --executor ns in Linux namespaces, which isolate less than a VM",
         )),
         Some(Executor::Vm) => {
@@ -1130,17 +1135,12 @@ fn executor_config(
                         .into(),
                 );
             }
-            let Some(kernel) = vm.kernel.clone() else {
-                return Err(format!(
-                    "VM builds need a vmkit kernel: pass --kernel <path> or set POTTER_KERNEL (oras pull ghcr.io/alfonsocampodonico/vmkit-kernels/base:6.18.54-{arch}), or pass --executor ns"
-                ));
-            };
-            let Some(init) = vm.kiln_init.clone() else {
-                return Err(format!(
-                    "VM builds need a static kiln-init speaking protocol version 3 (kiln 72c8257 or later, built for {arch}-unknown-linux-musl): pass --kiln-init <path> or set POTTER_KILN_INIT, or pass --executor ns"
-                ));
-            };
-            Ok(Some(potter_exec::vm::kiln_map::VmConfig::new(vm.vmm, kernel, init)))
+            let refused = |e: potter_exec::BuildError| e.to_string();
+            Ok(Some(VmBoot {
+                vmm: vm.vmm,
+                kernel: BootFile::kernel(vm.kernel.clone()).map_err(refused)?,
+                init: BootFile::init(vm.kiln_init.clone()).map_err(refused)?,
+            }))
         }
         Some(Executor::Ns) => {
             if !cfg!(target_os = "linux") {
@@ -1152,10 +1152,7 @@ fn executor_config(
 }
 
 /// `executor_config`, reporting a refusal as exit 4.
-fn check_executor(
-    executor: Option<Executor>,
-    vm: &VmArgs,
-) -> Result<Option<potter_exec::vm::kiln_map::VmConfig>, ExitCode> {
+fn check_executor(executor: Option<Executor>, vm: &VmArgs) -> Result<Option<VmBoot>, ExitCode> {
     executor_config(executor, vm).map_err(|e| fail(&e, 4))
 }
 
@@ -1163,21 +1160,24 @@ fn check_executor(
 #[cfg(target_os = "linux")]
 fn kiln_backend(
     store: &kiln_store::Store,
-    cfg: Option<potter_exec::vm::kiln_map::VmConfig>,
+    cfg: Option<VmBoot>,
 ) -> Result<Option<Box<dyn potter_exec::vm::backend::BuildBackend>>, ExitCode> {
     match cfg {
         None => Ok(None),
-        Some(cfg) => match potter_exec::vm::kiln_backend::KilnBackend::new(store, cfg) {
-            Ok(b) => Ok(Some(Box::new(b))),
-            Err(e) => Err(fail(&e.to_string(), e.exit_code())),
-        },
+        Some(VmBoot { vmm, kernel, init }) => {
+            let note = |s: &str| eprintln!("{s}");
+            match potter_exec::vm::kiln_backend::KilnBackend::with_boot_files(store, vmm, &kernel, &init, &note) {
+                Ok(b) => Ok(Some(Box::new(b))),
+                Err(e) => Err(fail(&e.to_string(), e.exit_code())),
+            }
+        }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn kiln_backend(
     _store: &kiln_store::Store,
-    _cfg: Option<potter_exec::vm::kiln_map::VmConfig>,
+    _cfg: Option<VmBoot>,
 ) -> Result<Option<Box<dyn potter_exec::vm::backend::BuildBackend>>, ExitCode> {
     Ok(None)
 }

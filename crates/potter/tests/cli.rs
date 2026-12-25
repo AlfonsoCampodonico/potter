@@ -212,33 +212,24 @@ fn a_vm_build_off_linux_exits_4_and_says_why() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_vm_build_without_a_kernel_or_kiln_init_exits_4_naming_the_flag() {
-    bare()
-        .args(["build", "--executor", "vm"])
-        .arg(fixture("explicit-go"))
-        .assert()
-        .code(4)
-        .stderr(predicate::str::contains("--kernel <path> or set POTTER_KERNEL"));
-    bare()
-        .args(["build", "--executor", "vm", "--kernel", "/nonexistent"])
-        .arg(fixture("explicit-go"))
-        .assert()
-        .code(4)
-        .stderr(predicate::str::contains("--kiln-init <path> or set POTTER_KILN_INIT"));
-    bare()
-        .args([
-            "build",
-            "--executor",
-            "vm",
-            "--kernel",
-            "/nonexistent",
-            "--kiln-init",
-            "/nonexistent",
-        ])
-        .arg(fixture("explicit-go"))
-        .assert()
-        .code(4)
-        .stderr(predicate::str::contains("the kernel /nonexistent is not a file"));
+fn a_vm_build_checks_given_paths_and_the_vmm_before_it_downloads_anything() {
+    let home = tempfile::tempdir().unwrap();
+    let vm = |extra: &[&str]| {
+        let mut c = bare();
+        c.env("KILN_HOME", home.path().join("kiln"))
+            .env("POTTER_HOME", home.path().join("potter"))
+            .env("VMKIT_FIRECRACKER", "/nonexistent")
+            .args(["build", "--executor", "vm"])
+            .args(extra)
+            .arg(fixture("explicit-go"));
+        c.assert()
+            .code(4)
+            .stderr(predicate::str::contains("fetching the pinned").not())
+    };
+    // Neither flag is required: without them, the first thing missing is the VMM.
+    vm(&[]).stderr(predicate::str::contains("VM builds need firecracker"));
+    vm(&["--kernel", "/nonexistent"]).stderr(predicate::str::contains("the kernel /nonexistent is not a file"));
+    vm(&["--kiln-init", "/nonexistent"]).stderr(predicate::str::contains("kiln-init /nonexistent is not a file"));
 }
 
 #[test]
