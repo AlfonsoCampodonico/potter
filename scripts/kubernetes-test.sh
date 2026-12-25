@@ -21,7 +21,7 @@ namespace=potter-test
 
 kubectl create namespace "$namespace" --dry-run=client -o yaml | kubectl apply -f -
 kubectl label --overwrite namespace "$namespace" pod-security.kubernetes.io/enforce=privileged
-kubectl config set-context --current --namespace="$namespace"
+kubectl() { command kubectl -n "$namespace" "$@"; }
 
 # What differs from deploy/job.yaml: names, the image, the source and where the result goes.
 job() {
@@ -62,6 +62,7 @@ for project in "$@"; do
     echo "== $project"
     kubectl logs "job/$project" -c build --tail=-1 || true
     if [ "$state" != 1/ ]; then
+        kubectl logs "job/$project" -c source --tail=-1 || true
         kubectl describe pod -l "job-name=$project"
         failed=1
     fi
