@@ -176,7 +176,9 @@ flowchart LR
 `potter build --executor ns` runs `run` steps in rootless Linux namespaces through vmkit's sandbox.
 Each step gets an overlay of its base and earlier layers, a nested user namespace with no capability
 over its network namespace, and seccomp. A step has no network unless the plan gives it one
-(`network = true`), and then only through vmkit's egress policy. Each step's diff is sealed into a
+(`network = true`), and then only through vmkit's egress policy, which refuses private addresses;
+`--allow-egress <host|CIDR>` opens one, such as a package mirror's
+([docs/kubernetes.md](docs/kubernetes.md#a-private-package-mirror)). Each step's diff is sealed into a
 layer and recorded in the cache.
 
 The image is the run base, the `export` paths, and the generated files, converted by kiln. Every

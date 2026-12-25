@@ -113,11 +113,15 @@ enum Cmd {
         /// Resolve catalog bases against this index (sha256:<hex>) instead of the catalog's current one
         #[arg(long)]
         catalog_index: Option<String>,
+        /// Let networked steps reach this private address, network or host (repeatable), such as a package
+        /// mirror's: an IPv4 address, a CIDR or a full host name. Only with --executor ns
+        #[arg(long, value_name = "HOST|CIDR")]
+        allow_egress: Vec<String>,
         /// Build on this `potter serve` instead of here, with the token in $POTTER_TOKEN; needs an
         /// --output
         #[arg(long, value_name = "URL", conflicts_with_all = [
             "executor", "tenant", "jobs", "cache_from", "cache_to", "affected",
-            "sign_key", "builder_id", "tenant_key_file", "catalog_index",
+            "sign_key", "builder_id", "tenant_key_file", "catalog_index", "allow_egress",
         ])]
         remote: Option<String>,
         /// The CA certificates (PEM) that --remote's must come from, instead of the system's
@@ -152,6 +156,10 @@ enum Cmd {
         /// Resolve a catalog run base against this index (sha256:<hex>) instead of the catalog's current one
         #[arg(long)]
         catalog_index: Option<String>,
+        /// Let networked steps reach this private address, network or host (repeatable), such as a package
+        /// mirror's: an IPv4 address, a CIDR or a full host name. Only with --executor ns
+        #[arg(long, value_name = "HOST|CIDR")]
+        allow_egress: Vec<String>,
         /// Print the catalog layers a rebase would replace and every gate's verdict, writing nothing
         #[arg(long)]
         dry_run: bool,
@@ -437,6 +445,7 @@ fn main() -> ExitCode {
             tenant,
             json,
             catalog_index,
+            allow_egress,
             dry_run,
         } => rebase(
             &image,
@@ -447,6 +456,7 @@ fn main() -> ExitCode {
             &tenant,
             json,
             catalog_index.as_deref(),
+            &allow_egress,
             dry_run,
         ),
         Cmd::Verify {
@@ -480,6 +490,7 @@ fn main() -> ExitCode {
             tenant_key_file,
             max_layers,
             catalog_index,
+            allow_egress,
             remote,
             remote_ca,
             df,
@@ -548,6 +559,7 @@ fn main() -> ExitCode {
                 tenant_key,
                 max_layers,
                 catalog_index.as_deref(),
+                &allow_egress,
                 df.as_ref(),
                 jobs,
             );
@@ -1151,6 +1163,14 @@ fn executor_config(executor: Option<Executor>, vm: &VmArgs) -> Result<Option<VmB
     }
 }
 
+/// What `--allow-egress` opens. A VM's policy has no exceptions, so there the flag is refused, not ignored.
+fn check_egress(entries: &[String], executor: Option<Executor>) -> Result<Vec<potter_exec::egress::Cidr>, String> {
+    if !entries.is_empty() && executor == Some(Executor::Vm) {
+        return Err("--allow-egress needs --executor ns: VM builds cannot open private addresses yet".into());
+    }
+    potter_exec::egress::parse_allow(entries)
+}
+
 /// `executor_config`, reporting a refusal as exit 4.
 fn check_executor(executor: Option<Executor>, vm: &VmArgs) -> Result<Option<VmBoot>, ExitCode> {
     executor_config(executor, vm).map_err(|e| fail(&e, 4))
@@ -1231,9 +1251,14 @@ fn rebase(
     tenant: &str,
     json: bool,
     catalog_index: Option<&str>,
+    allow_egress: &[String],
     dry_run: bool,
 ) -> ExitCode {
     use potter_exec::chain::{BuildCtx, Progress, StepState};
+    let allow = match check_egress(allow_egress, executor) {
+        Ok(a) => a,
+        Err(e) => return fail(&e, 2),
+    };
     // A dry run runs nothing, so it needs no executor.
     let vm_cfg = match executor_config(executor, vm) {
         Ok(c) => c,
@@ -1270,6 +1295,7 @@ fn rebase(
     let sandbox = potter_exec::sandboxed::SandboxCtx {
         potter,
         runs: home.runs(),
+        allow,
     };
     // The run chain the rebase re-runs decides whether the catalog is loaded: an image built
     // through the stopgap before P3 goes through it again, never the catalog. An image that
@@ -1470,6 +1496,7 @@ fn build(
     tenant_key_flag: Option<[u8; 32]>,
     max_layers: Option<u32>,
     catalog_index: Option<&str>,
+    allow_egress: &[String],
     dockerfile: Option<&DockerfileArgs>,
     jobs: Option<u16>,
 ) -> ExitCode {
@@ -1482,6 +1509,10 @@ fn build(
     let tenant = match potter_cache::Tenant::new(tenant) {
         Ok(t) => t,
         Err(e) => return fail(&e.to_string(), 2),
+    };
+    let allow = match check_egress(allow_egress, executor) {
+        Ok(a) => a,
+        Err(e) => return fail(&e, 2),
     };
     let vm_cfg = match check_executor(executor, vm) {
         Ok(c) => c,
@@ -1585,6 +1616,7 @@ fn build(
     let sandbox = potter_exec::sandboxed::SandboxCtx {
         potter,
         runs: home.runs(),
+        allow,
     };
     let _lock = match potter_exec::sandboxed::begin_build(&sandbox, &home) {
         Ok(l) => l,
@@ -2043,6 +2075,7 @@ fn catalog_build(catalog_dir: &Path, out: &Path, sign_key: &Path, previous: Opti
     let sandbox = potter_exec::sandboxed::SandboxCtx {
         potter,
         runs: home.runs(),
+        allow: vec![],
     };
     let _lock = potter_exec::sandboxed::begin_build(&sandbox, &home).map_err(built)?;
     let mut progress = |p: Progress| match p {
