@@ -119,6 +119,19 @@ expression: "render(\"ruby-rails\")"
             "network": true,
             "cache_mounts": [],
             "secrets": []
+          },
+          {
+            "kind": "run",
+            "name": "image-permissions",
+            "command": {
+              "shell": "mkdir -p /app/db /app/log /app/storage /app/tmp && chown -R 65532:65532 /app/db /app/log /app/storage /app/tmp && find /app \\( -type d ! -perm -005 -o -type f ! -perm -004 \\) -exec chmod a+rX {} +"
+            },
+            "env": {},
+            "workdir": "/",
+            "user": "root",
+            "network": false,
+            "cache_mounts": [],
+            "secrets": []
           }
         ]
       },
@@ -156,7 +169,7 @@ expression: "render(\"ruby-rails\")"
             "RAILS_ENV": "production"
           },
           "workdir": "/app",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 3000
         },
@@ -182,3 +195,4 @@ app provider = ruby [detected: Gemfile]
 app runtime.ruby = 4.0 [detected: .ruby-version = ruby-4.0.1]
 app port = 3000 [default]
 app process.web = bin/rails server [detected: Gemfile.lock includes rails]
+app image.user = 65532:65532 [default]

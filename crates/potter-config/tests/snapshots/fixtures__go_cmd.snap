@@ -128,7 +128,7 @@ expression: "render(\"go-cmd\")"
             "PORT": "8080"
           },
           "workdir": "/out",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 8080
         },
@@ -157,3 +157,4 @@ app provider = go [detected: go.mod]
 app runtime.go = 1.27 [detected: go.mod toolchain go1.25.3 isn't in the catalog; go 1.25 (minimum)]
 app process.web = /out/api [detected: ./cmd/api is package main]
 app port = 8080 [default]
+app image.user = 65532:65532 [default]

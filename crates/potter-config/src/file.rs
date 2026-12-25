@@ -62,6 +62,13 @@ pub struct TargetConfig {
 pub struct ImageTableConfig {
     /// The most layers the image may have (3-128, default 10); see `docs/layer-budget.md`.
     pub max_layers: Option<u32>,
+    /// The user the image runs as: a name or an id, optionally with `:group`. Detected targets
+    /// default to 65532:65532 (PHP: root), explicit plans to root.
+    pub user: Option<String>,
+    /// Paths in the image that belong to `user`, relative to the workdir or absolute, on top of
+    /// those the detector knows of. Created when missing; everything else belongs to root.
+    #[serde(default)]
+    pub writable: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]

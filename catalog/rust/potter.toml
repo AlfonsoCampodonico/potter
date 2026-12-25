@@ -9,7 +9,7 @@
 provider = "none"
 
 [target.rust.base]
-catalog = ["os-min"]
+catalog = ["os-min", "os-full"]
 
 [target.rust.steps.install]
 run = '''

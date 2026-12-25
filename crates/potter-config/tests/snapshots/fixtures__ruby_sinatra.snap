@@ -81,6 +81,19 @@ expression: "render(\"ruby-sinatra\")"
             "exclude": [],
             "dest": "/app",
             "owner": "0:0"
+          },
+          {
+            "kind": "run",
+            "name": "image-permissions",
+            "command": {
+              "shell": "find /app \\( -type d ! -perm -005 -o -type f ! -perm -004 \\) -exec chmod a+rX {} +"
+            },
+            "env": {},
+            "workdir": "/",
+            "user": "root",
+            "network": false,
+            "cache_mounts": [],
+            "secrets": []
           }
         ]
       },
@@ -126,7 +139,7 @@ expression: "render(\"ruby-sinatra\")"
             "RACK_ENV": "production"
           },
           "workdir": "/app",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 3000
         },
@@ -165,3 +178,4 @@ app apt.build = libpq-dev [detected: gems that need system libraries]
 app port = 3000 [default]
 app process.web = rackup [detected: config.ru exists]
 app process.worker = bundle exec sidekiq [detected: Gemfile.lock includes sidekiq]
+app image.user = 65532:65532 [default]

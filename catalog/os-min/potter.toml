@@ -1,12 +1,20 @@
-# os-min: debian:trixie-slim (the multi-arch index digest below), upgraded to one
-# snapshot.debian.org date, plus the shared libraries the runtimes link against (and libatomic1,
-# which node needs), flattened to one layer.
+# os-min: what an image needs to run, and no more. debian:trixie-slim (the multi-arch index digest
+# below), upgraded to one snapshot.debian.org date, plus the shared libraries the runtimes link
+# against (and libatomic1, which node needs), then cut down to the packages named in the `slim`
+# step and flattened to one layer. /bin/sh is dash, and the usual commands of a start script are
+# busybox applets.
+#
+# What `slim` drops (apt, dpkg, bash, coreutils, perl, ...) is the os-full layer, whose recipe has
+# the same `packages` step: change both together. The overlap check fails when they drift, since
+# the two layers would then hold different versions of the same files.
+#
+# dpkg's status file stays, for the kept packages only, so image scanners know what is installed.
 #
 # The image's own apt sources are removed: an `apt` step on a catalog chain writes its own
-# snapshot sources, so os-min leaves nothing under /etc/apt/sources.list* for it to replace.
+# snapshot sources, so os-full leaves nothing under /etc/apt/sources.list* for it to replace.
 # apt's and debconf's caches of package state (extended_states, the debconf databases) are
 # removed too: every apt run recreates them, so build-tools' apt run would otherwise rewrite
-# os-min files, and only dpkg's own state may be shared between those two layers.
+# os-full files, and only dpkg's own state may be shared between those layers.
 [target.os-min]
 provider = "none"
 
@@ -35,11 +43,60 @@ apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=3 update
 DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 upgrade -y
 DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
   ca-certificates tzdata libssl3t64 zlib1g libffi8 libyaml-0-2 libgmp10 libreadline8t64 \
-  libsqlite3-0 libbz2-1.0 liblzma5 libncursesw6 libatomic1 debian-archive-keyring
+  libsqlite3-0 libbz2-1.0 liblzma5 libncursesw6 libatomic1 busybox debian-archive-keyring
+# The user potter's images run as. Numeric ids, so Kubernetes' runAsNonRoot can check them.
+echo 'nonroot:x:65532:65532:nonroot:/home/nonroot:/usr/sbin/nologin' >> /etc/passwd
+echo 'nonroot:x:65532:' >> /etc/group
+mkdir -m 700 /home/nonroot
+chown 65532:65532 /home/nonroot
 apt-get clean
 rm -rf /etc/apt/sources.list.d/* /var/lib/apt/lists/* /var/cache/apt/* \
   /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache \
   /var/cache/debconf/* /var/lib/apt/extended_states /var/lib/dpkg/*-old
+'''
+
+[target.os-min.steps.slim]
+run = '''
+set -eu
+packages="base-files libc6 libgcc-s1 libstdc++6 libatomic1 libcrypt1 libssl3t64 libzstd1 zlib1g
+  libffi8 libyaml-0-2 libgmp10 libreadline8t64 libtinfo6 libncursesw6 ncurses-base libsqlite3-0
+  libbz2-1.0 liblzma5 ca-certificates tzdata dash busybox"
+applets="[ awk basename cat chgrp chmod chown clear cmp cp cut date dd df diff dirname du echo env
+  expr false find free grep egrep fgrep gunzip gzip head hostname id kill less ln ls md5sum mkdir
+  mkfifo mktemp more mv nproc od paste pidof printf ps pwd readlink realpath rm rmdir sed seq setsid
+  sha256sum sleep sort stat stty sync tail tar tee test timeout top touch tr true tty uname uniq vi
+  wc which whoami xargs yes zcat"
+
+# The files to keep: the packages' own (without man pages, translations and changelogs), and the
+# configuration that maintainer scripts or packages not kept (openssl, libc-bin) put in place.
+{
+  for p in $packages; do dpkg -L "$p"; done | sed -E 's,^/(bin|sbin|lib|lib64)/,/usr/\1/,'
+  find /etc/ssl /usr/lib/ssl /usr/lib/locale /etc/ld.so.conf.d /home/nonroot
+  printf '%s\n' /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/shells /etc/nsswitch.conf \
+    /etc/ld.so.conf /etc/gai.conf /etc/localtime /etc/environment /etc/hostname /etc/hosts \
+    /etc/resolv.conf /var/lib/dpkg /var/lib/dpkg/status
+} | grep -Ev '^/usr/share/(man|info|locale|lintian|bug|menu)(/|$)|^/usr/share/doc/.*/(NEWS|changelog)|^/usr/lib/ssl/misc|^/usr/sbin/update-ca-certificates$' \
+  | sort -u > /tmp/keep
+
+awk -v names="$packages" 'BEGIN { RS = ""; ORS = "\n\n"; n = split(names, a, /[ \n]+/); for (i = 1; i <= n; i++) keep[a[i]] = 1 }
+  { split($1 " " $2, f, " "); if (f[2] in keep) print }' /var/lib/dpkg/status > /tmp/status
+test "$(grep -c '^Package:' /tmp/status)" = "$(echo $packages | wc -w)"
+
+# From here on only busybox and the shell: everything else goes.
+b=/usr/bin/busybox
+present() {
+  $b find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /app \) -prune -o "$@" -print
+}
+present ! -type d | $b grep -vxFf /tmp/keep | $b grep -vx /usr/sbin/ldconfig | $b tr '\n' '\0' | $b xargs -0 $b rm -f
+$b cat /tmp/status > /var/lib/dpkg/status
+/usr/sbin/ldconfig
+$b rm -rf /usr/sbin/ldconfig /var/cache/ldconfig
+present -type d | $b sort -r | $b grep -vxFf /tmp/keep | while read -r d; do $b rmdir "$d" 2>/dev/null || true; done
+for a in $applets; do
+  $b --list | $b grep -qxF -- "$a"
+  test -e "/usr/bin/$a" || $b ln -s busybox "/usr/bin/$a"
+done
+$b rm -f /tmp/keep /tmp/status
 '''
 
 [target.os-min.process.sh]

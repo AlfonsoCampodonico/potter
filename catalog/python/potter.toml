@@ -7,7 +7,7 @@
 provider = "none"
 
 [target.python.base]
-catalog = ["os-min", "build-tools"]
+catalog = ["os-min", "os-full", "build-tools"]
 
 [target.python.steps.install]
 run = '''

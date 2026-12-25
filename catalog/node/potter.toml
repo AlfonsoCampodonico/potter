@@ -1,9 +1,11 @@
-# node: the official Linux tarball from nodejs.org, unpacked into /usr/local.
+# node: the official Linux tarball from nodejs.org, unpacked into /usr/local, stripped (the binary
+# is 150 MB with its symbol table, 117 MB without) and without the 64 MB of C++ headers: node-gyp
+# downloads the headers it needs. build-tools is there for `strip` alone.
 [target.node]
 provider = "none"
 
 [target.node.base]
-catalog = ["os-min"]
+catalog = ["os-min", "os-full", "build-tools"]
 
 [target.node.steps.install]
 run = '''
@@ -21,7 +23,9 @@ echo "$sha256  /tmp/$file" | sha256sum -c -
 tar -xzf "/tmp/$file" -C /usr/local --strip-components=1 --no-same-owner \
   --exclude="node-v$version-linux-$arch/CHANGELOG.md" \
   --exclude="node-v$version-linux-$arch/LICENSE" \
-  --exclude="node-v$version-linux-$arch/README.md"
+  --exclude="node-v$version-linux-$arch/README.md" \
+  --exclude="node-v$version-linux-$arch/include"
+strip /usr/local/bin/node
 rm -f "/tmp/$file"
 '''
 

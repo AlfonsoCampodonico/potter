@@ -83,6 +83,7 @@ pub fn apply(
     name: &str,
     tc: &TargetConfig,
     apt: &AptConfig,
+    writable: Vec<String>,
     decisions: &mut Vec<Decision>,
 ) -> Result<(), ConfigError> {
     let prefix = format!("target.{name}");
@@ -92,6 +93,7 @@ pub fn apply(
     apply_apt(target, apt, decisions);
     apply_exports(target, &prefix, tc, decisions)?;
     apply_image(target, &prefix, tc, decisions)?;
+    apply_user(target, &prefix, tc, writable, decisions)?;
     Ok(())
 }
 
@@ -111,6 +113,139 @@ pub(crate) fn apply_image(
         decisions.push(Decision::config("image.max_layers", n.to_string(), key));
     }
     Ok(())
+}
+
+/// The user of the image, and the files it can read and write. The app's files belong to root;
+/// `writable` (the detector's, then potter.toml's) belong to the user. Both are set by a step at
+/// the end of the build, so that the files are in the image once, with their final owner.
+pub(crate) fn apply_user(
+    target: &mut Target,
+    prefix: &str,
+    tc: &TargetConfig,
+    mut writable: Vec<String>,
+    decisions: &mut Vec<Decision>,
+) -> Result<(), ConfigError> {
+    let config = &mut target.image.config;
+    if let Some(user) = &tc.image.user {
+        config.user = user.clone();
+        decisions.push(Decision::config(
+            "image.user",
+            user.as_str(),
+            format!("{prefix}.image.user"),
+        ));
+    } else if !is_root(&config.user) {
+        match config.port {
+            Some(port @ 1..1024) => {
+                config.user = "root".into();
+                decisions.push(Decision::detected(
+                    "image.user",
+                    "root",
+                    [format!(
+                        "port {port} is below 1024, which only root can listen on everywhere"
+                    )],
+                ));
+            }
+            _ => decisions.push(Decision::default("image.user", config.user.as_str())),
+        }
+    }
+    let user = config.user.clone();
+    let workdir = config.workdir.trim_end_matches('/').to_string();
+    let key = format!("{prefix}.image.writable");
+    for path in &tc.image.writable {
+        if !path.starts_with('/') && !is_relative_path(path) || path.split('/').any(|c| c == "..") || path == "/" {
+            return Err(ConfigError::invalid(
+                key,
+                format!("`{path}` must be a path under the image's workdir or an absolute path"),
+            ));
+        }
+        decisions.push(Decision::config("image.writable", path.as_str(), key.clone()));
+        if !writable.contains(path) {
+            writable.push(path.clone());
+        }
+    }
+    if is_root(&user) {
+        return Ok(());
+    }
+
+    let mut owned = Vec::new();
+    for path in &writable {
+        let dest = match path.trim_start_matches("./").trim_end_matches('/') {
+            "." | "" => workdir.clone(),
+            p if p.starts_with('/') => p.to_string(),
+            p => format!("{workdir}/{p}"),
+        };
+        owned.push(match exported_from(&target.image.export, &dest) {
+            Some(path) => path,
+            None => {
+                target.image.export.push(Export {
+                    path: dest.clone(),
+                    dest: dest.clone(),
+                    exclude: vec![],
+                });
+                dest
+            }
+        });
+    }
+    // Compilers write what they put in /out for everyone to read; package managers may keep an
+    // archive's stricter modes.
+    let shared: Vec<&str> = target.image.export.iter().map(|e| e.path.as_str()).collect();
+    let read: Vec<String> = shared
+        .iter()
+        .filter(|p| **p != "/out" && !p.starts_with("/out/"))
+        .map(|p| sh_quote(p))
+        .collect();
+    let mut script = Vec::new();
+    if !owned.is_empty() {
+        let owned = owned.iter().map(|p| sh_quote(p)).collect::<Vec<_>>().join(" ");
+        script.push(format!("mkdir -p {owned}"));
+        script.push(format!("chown -R {} {owned}", sh_quote(&user)));
+    }
+    if !read.is_empty() {
+        script.push(format!(
+            r"find {} \( -type d ! -perm -005 -o -type f ! -perm -004 \) -exec chmod a+rX {{}} +",
+            read.join(" ")
+        ));
+    }
+    if script.is_empty() {
+        return Ok(());
+    }
+    target.build.steps.push(Step::Run {
+        name: PERMISSIONS.into(),
+        command: Command::Shell(script.join(" && ")),
+        env: Default::default(),
+        workdir: "/".into(),
+        user: "root".into(),
+        network: false,
+        cache_mounts: vec![],
+        secrets: vec![],
+        binds: vec![],
+        timeout_secs: None,
+    });
+    Ok(())
+}
+
+/// The step that gives the image's user its files.
+const PERMISSIONS: &str = "image-permissions";
+
+fn is_root(user: &str) -> bool {
+    matches!(user.split(':').next(), Some("root" | "0"))
+}
+
+/// The build path that `dest` of the image is exported from: the last export that holds it wins,
+/// as it does in the image.
+fn exported_from(exports: &[Export], dest: &str) -> Option<String> {
+    exports.iter().rev().find_map(|e| {
+        let rest = dest.strip_prefix(e.dest.trim_end_matches('/'))?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| format!("{}{rest}", e.path.trim_end_matches('/')))
+    })
+}
+
+/// `s` as one word of a shell command, quoted only when it has to be.
+fn sh_quote(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-:@+".contains(&b)) {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 fn apply_steps(

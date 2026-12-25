@@ -120,7 +120,7 @@ impl Provider for StaticProvider {
         steps.push(run("build", Command::Argv(pm.run_script("build")), &[], &[]));
 
         let port = port(opts, 8080, &mut d);
-        let mut config = ImageConfig::new("/srv/www", "root");
+        let mut config = ImageConfig::new("/srv/www", NONROOT);
         config.port = Some(port);
         let mut image = empty_image(vec![cref("os-min", None), cref("static-server", None)], config);
         image.export = vec![export(&format!("/app/{out}"), "/srv/www")];
@@ -133,6 +133,7 @@ impl Provider for StaticProvider {
         Ok(Detection {
             target: new_target(target, ProviderId::Static, layers, steps, image),
             decisions: d,
+            writable: vec![],
         })
     }
 }

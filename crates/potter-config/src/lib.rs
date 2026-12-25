@@ -202,7 +202,7 @@ fn plan_target(
     let mut target = detection.target;
     target.root = rel;
     let mut decisions = detection.decisions;
-    merge::apply(&mut target, name, tc, apt, &mut decisions)?;
+    merge::apply(&mut target, name, tc, apt, detection.writable, &mut decisions)?;
     Ok((target, decisions))
 }
 

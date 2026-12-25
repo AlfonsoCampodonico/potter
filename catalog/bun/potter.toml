@@ -4,7 +4,7 @@
 provider = "none"
 
 [target.bun.base]
-catalog = ["os-min", "build-tools"]
+catalog = ["os-min", "os-full", "build-tools"]
 
 [target.bun.steps.install]
 run = '''

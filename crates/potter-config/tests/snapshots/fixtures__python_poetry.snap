@@ -93,6 +93,19 @@ expression: "render(\"python-poetry\")"
               }
             ],
             "secrets": []
+          },
+          {
+            "kind": "run",
+            "name": "image-permissions",
+            "command": {
+              "shell": "find /app \\( -type d ! -perm -005 -o -type f ! -perm -004 \\) -exec chmod a+rX {} +"
+            },
+            "env": {},
+            "workdir": "/",
+            "user": "root",
+            "network": false,
+            "cache_mounts": [],
+            "secrets": []
           }
         ]
       },
@@ -126,7 +139,7 @@ expression: "render(\"python-poetry\")"
             "VIRTUAL_ENV": "/app/.venv"
           },
           "workdir": "/app",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 8000
         },
@@ -153,3 +166,4 @@ app python.package_manager = poetry [detected: poetry.lock is present]
 app runtime.python = 3.15 [detected: pyproject.toml tool.poetry.dependencies.python = ^3.11]
 app port = 8000 [default]
 app process.web = /app/.venv/bin/gunicorn wsgi:app --bind 0.0.0.0:8000 [detected: wsgi.py defines `app`]
+app image.user = 65532:65532 [default]

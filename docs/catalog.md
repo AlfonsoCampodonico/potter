@@ -12,7 +12,8 @@ One line per runtime, on x86_64 and aarch64:
 
 | Layer | Line | Kind | |
 |---|---|---|---|
-| `os-min` | 13 (Debian trixie) | base | shared libraries, CA certificates, tzdata |
+| `os-min` | 13 (Debian trixie) | base | shared libraries, CA certificates, tzdata, dash, busybox, the user `nonroot` |
+| `os-full` | 13 | tool | the rest of Debian: apt, dpkg, bash, coreutils, perl |
 | `build-tools` | 13 | tool | compilers and -dev headers; build chains only |
 | `node` | 26 | runtime | |
 | `bun` | 1 | runtime | 1.4.4 |
@@ -23,6 +24,11 @@ One line per runtime, on x86_64 and aarch64:
 | `go` | 1.27 | runtime | |
 | `rust` | 1.99 | runtime | |
 | `static-server` | 1 | tool | busybox httpd |
+
+`os-min` is what an app needs to run, 11 MB compressed. `os-min` and `os-full` together are the whole
+Debian base, 27 MB. `build-tools` requires `os-full`, and potter adds it to any chain with an `apt`
+step, so `[apt] runtime` packages bring it into the image. A rebase of an image built before the split,
+when `os-min` was all of Debian, adds it too, since a rebase takes nothing away.
 
 Not in the catalog: PHP and everything only PHP uses (`php`, `php-fpm`, `php-ext-*`, `composer`,
 `nginx`, swoole, RoadRunner, FrankenPHP). A base that names any of those goes through the

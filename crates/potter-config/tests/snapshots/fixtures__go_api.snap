@@ -127,7 +127,7 @@ expression: "render(\"go-api\")"
             "PORT": "8080"
           },
           "workdir": "/out",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 8080
         },
@@ -150,3 +150,4 @@ app provider = go [detected: go.mod]
 app runtime.go = 1.27 [detected: go.mod go 1.26 (minimum)]
 app process.web = /out/app [detected: main.go is package main]
 app port = 8080 [default]
+app image.user = 65532:65532 [default]

@@ -66,6 +66,19 @@ expression: "render(\"python-flask\")"
             "exclude": [],
             "dest": "/app",
             "owner": "0:0"
+          },
+          {
+            "kind": "run",
+            "name": "image-permissions",
+            "command": {
+              "shell": "find /app \\( -type d ! -perm -005 -o -type f ! -perm -004 \\) -exec chmod a+rX {} +"
+            },
+            "env": {},
+            "workdir": "/",
+            "user": "root",
+            "network": false,
+            "cache_mounts": [],
+            "secrets": []
           }
         ]
       },
@@ -99,7 +112,7 @@ expression: "render(\"python-flask\")"
             "VIRTUAL_ENV": "/app/.venv"
           },
           "workdir": "/app",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 8000
         },
@@ -126,3 +139,4 @@ app python.package_manager = pip [detected: requirements.txt is present]
 app runtime.python = 3.15 [default]
 app port = 8000 [default]
 app process.web = /app/.venv/bin/gunicorn app.main:app --bind 0.0.0.0:8000 [detected: app/main.py defines `app`]
+app image.user = 65532:65532 [default]

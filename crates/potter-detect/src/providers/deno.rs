@@ -124,7 +124,7 @@ impl Provider for DenoProvider {
                 ),
             });
         };
-        let mut config = ImageConfig::new("/app", "root");
+        let mut config = ImageConfig::new("/app", NONROOT);
         config.port = Some(port);
         config.env.insert("PORT".into(), port.to_string());
         config.env.insert("DENO_DIR".into(), DENO_DIR.into());
@@ -147,6 +147,7 @@ impl Provider for DenoProvider {
         Ok(Detection {
             target: new_target(target, ProviderId::Deno, build_layers, steps, image),
             decisions: d,
+            writable: vec![".deno".into()],
         })
     }
 }

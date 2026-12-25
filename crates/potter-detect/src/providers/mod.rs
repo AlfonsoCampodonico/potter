@@ -25,6 +25,9 @@ use crate::{DetectError, ProviderId};
 pub struct Detection {
     pub target: Target,
     pub decisions: Vec<Decision>,
+    /// Paths in the image, relative to its workdir, that the app writes at run time: they belong
+    /// to the image's user, everything else to root.
+    pub writable: Vec<String>,
 }
 
 pub trait Provider: Sync {

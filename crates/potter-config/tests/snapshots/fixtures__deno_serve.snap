@@ -63,6 +63,19 @@ expression: "render(\"deno-serve\")"
             "exclude": [],
             "dest": "/app",
             "owner": "0:0"
+          },
+          {
+            "kind": "run",
+            "name": "image-permissions",
+            "command": {
+              "shell": "mkdir -p /app/.deno && chown -R 65532:65532 /app/.deno && find /app \\( -type d ! -perm -005 -o -type f ! -perm -004 \\) -exec chmod a+rX {} +"
+            },
+            "env": {},
+            "workdir": "/",
+            "user": "root",
+            "network": false,
+            "cache_mounts": [],
+            "secrets": []
           }
         ]
       },
@@ -94,7 +107,7 @@ expression: "render(\"deno-serve\")"
             "PORT": "3000"
           },
           "workdir": "/app",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 3000
         },
@@ -121,3 +134,4 @@ app provider = deno [detected: deno.json]
 app runtime.deno = 2 [default]
 app port = 3000 [default]
 app process.web = main.ts [detected: main.ts exists]
+app image.user = 65532:65532 [default]

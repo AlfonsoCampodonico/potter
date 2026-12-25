@@ -26,7 +26,7 @@ use sha2::Digest as _;
 use crate::base::layer_reader;
 use crate::chain::{BuildCtx, CatalogCtx, LayerRef, Progress, catalog_arch, run_chain, run_steps};
 use crate::error::{BuildError, io};
-use crate::merge::{ExportSpec, LayerOpen, export_layer, file_size, normalise, read_file};
+use crate::merge::{ExportSpec, LayerOpen, export_layer, export_layer_above, file_size, normalise, read_file};
 use crate::sandboxed::SandboxCtx;
 use crate::sonames::{Caps, provided};
 use crate::tarball::{Meta, TarWriter};
@@ -81,6 +81,16 @@ struct Built {
     files: BTreeSet<String>,
 }
 
+impl Built {
+    fn descriptor(&self) -> Descriptor {
+        Descriptor::new(
+            &self.entry.media_type,
+            Digest::parse(&self.entry.digest).expect("a digest the driver made"),
+            self.entry.size,
+        )
+    }
+}
+
 /// Builds the catalog under `req.catalog_dir` and writes it to `req.out`.
 pub fn build(parts: &mut Parts, req: &Request) -> Result<Report, BuildError> {
     let recipes = recipe::load(req.catalog_dir)?;
@@ -129,8 +139,8 @@ pub fn build(parts: &mut Parts, req: &Request) -> Result<Report, BuildError> {
             };
             run_chain(&mut ctx, &recipe.target, &recipe.dir)?
         };
-        // os-min is its whole root, flattened; any other layer holds what its recipe added above
-        // the layers it was built on.
+        // os-min is its whole root, flattened, and os-full its own without what os-min holds; any
+        // other layer holds what its recipe added above the layers it was built on.
         let above = match recipe.target.build.base {
             Base::Oci { .. } => 0,
             _ => state.base.layers().len(),
@@ -163,7 +173,18 @@ pub fn build(parts: &mut Parts, req: &Request) -> Result<Report, BuildError> {
             supersedes: None,
             fixes: l.fixes.clone(),
         };
-        let layer = extract(parts.store, own, work.path(), recipe.name(), &metadata(&entry))?;
+        let below = built
+            .iter()
+            .find(|b| recipe.is_rest_of_root() && b.entry.name == OS_MIN)
+            .map(|b| b.descriptor());
+        let layer = extract(
+            parts.store,
+            own,
+            below.as_ref(),
+            work.path(),
+            recipe.name(),
+            &metadata(&entry),
+        )?;
         entry.digest = layer.descriptor.digest.to_string();
         entry.diff_id = layer.diff_id.to_string();
         entry.size = layer.descriptor.size;
@@ -415,12 +436,7 @@ impl InProgress {
             entries: built.iter().map(|b| b.entry.clone()).collect(),
         };
         let last = built.last().expect("a layer was built");
-        let layer = Descriptor::new(
-            &last.entry.media_type,
-            Digest::parse(&last.entry.digest).expect("a digest the driver made"),
-            last.entry.size,
-        );
-        write_signed(&self.dir, &index, &self.key, &[(layer, last.blob.clone())])?;
+        write_signed(&self.dir, &index, &self.key, &[(last.descriptor(), last.blob.clone())])?;
         CatalogCtx::load_at(
             parts.store,
             &self.home,
@@ -597,10 +613,11 @@ struct Extracted {
 
 /// `layers` (bottom first) flattened into one deterministic layer, without the recipe's own
 /// `/app` and with `metadata` at `/usr/share/potter-catalog/<name>.json`, stored
-/// zstd-compressed.
+/// zstd-compressed. With `below`, without what that layer already holds.
 fn extract(
     store: &Store,
     layers: &[LayerRef],
+    below: Option<&Descriptor>,
     work: &Path,
     name: &str,
     metadata: &[u8],
@@ -649,7 +666,10 @@ fn extract(
         inner: io::BufWriter::new(tar.reopen().map_err(io(what.clone()))?),
         hasher: Hasher::new(),
     };
-    let (mut out, _) = export_layer(&open, &spec, out)?;
+    let (mut out, _) = match below {
+        None => export_layer(&open, &spec, out)?,
+        Some(d) => export_layer_above(&open, &[LayerOpen::new(move || layer_reader(store, d))], &spec, out)?,
+    };
     out.flush().map_err(io(what.clone()))?;
     let Hashing { inner, hasher } = out;
     drop(inner);

@@ -126,7 +126,7 @@ impl Provider for RubyProvider {
         }
 
         let port = port(opts, 3000, &mut d);
-        let mut config = ImageConfig::new("/app", "root");
+        let mut config = ImageConfig::new("/app", NONROOT);
         config.port = Some(port);
         config.env.insert("PORT".into(), port.to_string());
         for (k, v) in BUNDLE_ENV {
@@ -203,9 +203,15 @@ impl Provider for RubyProvider {
                 ["Gemfile.lock includes sidekiq"],
             ));
         }
+        // As in the Dockerfile Rails generates.
+        let writable = match rails {
+            true => ["db", "log", "storage", "tmp"].map(String::from).to_vec(),
+            false => vec![],
+        };
         Ok(Detection {
             target: new_target(target, ProviderId::Ruby, build_layers, steps, image),
             decisions: d,
+            writable,
         })
     }
 }

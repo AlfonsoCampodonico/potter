@@ -1,15 +1,17 @@
 //! The overlap check (design §6.3): no regular file is in two layers that can be installed
-//! together, except where `build-tools` replaces `os-min`'s dpkg state and docs.
+//! together, except where `os-full` and `build-tools` replace dpkg's state, docs and the linker
+//! cache of the Debian layers below them.
 
 use std::collections::BTreeSet;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
-use super::recipe::OS_MIN;
+use super::recipe::{OS_FULL, OS_MIN};
 
-/// The layer that may replace some of `os-min`'s files.
 pub const BUILD_TOOLS: &str = "build-tools";
-/// The paths `build-tools` may share with `os-min`.
+/// The layers that hold Debian packages, and so dpkg's state.
+const DEBIAN: [&str; 3] = [OS_MIN, OS_FULL, BUILD_TOOLS];
+/// The paths the [`DEBIAN`] layers may share.
 pub const ALLOWED: [&str; 3] = ["var/lib/dpkg/**", "usr/share/doc/**", "etc/ld.so.cache"];
 /// The most shared paths a failure names per pair of layers.
 pub const SHOWN: usize = 20;
@@ -48,7 +50,7 @@ pub fn check(layers: &[Layer]) -> Vec<String> {
             if !co_installable(a, b) {
                 continue;
             }
-            let exempt = [a.name, b.name].contains(&OS_MIN) && [a.name, b.name].contains(&BUILD_TOOLS);
+            let exempt = DEBIAN.contains(&a.name) && DEBIAN.contains(&b.name);
             let shared: Vec<&String> = a
                 .files
                 .intersection(b.files)
@@ -185,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn build_tools_may_replace_os_min_dpkg_state_and_docs_only() {
+    fn debian_layers_may_share_dpkg_state_and_docs_only() {
         let os = files(&[
             "var/lib/dpkg/status",
             "usr/share/doc/libc6/copyright",
@@ -210,7 +212,13 @@ mod tests {
             check(&layers),
             ["os-min and build-tools both hold 1 regular file: /usr/bin/ld"]
         );
-        // The exemption is build-tools' alone.
+        let layers = ["os-min", "os-full", "build-tools"].map(|name| Layer {
+            name,
+            conflicts: &none,
+            files: &os,
+        });
+        assert_eq!(check(&layers).len(), 3, "each pair shares /usr/bin/ld alone");
+        // The exemption is the Debian layers' alone.
         let layers = [
             Layer {
                 name: "os-min",

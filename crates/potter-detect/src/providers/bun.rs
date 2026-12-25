@@ -81,7 +81,7 @@ impl Provider for BunProvider {
             });
         };
         let port = port(opts, 3000, &mut d);
-        let mut config = ImageConfig::new("/app", "root");
+        let mut config = ImageConfig::new("/app", NONROOT);
         config.port = Some(port);
         config.env.insert("PORT".into(), port.to_string());
         config.env.insert("NODE_ENV".into(), "production".into());
@@ -104,6 +104,7 @@ impl Provider for BunProvider {
         Ok(Detection {
             target: new_target(target, ProviderId::Bun, build_layers, steps, image),
             decisions: d,
+            writable: vec![],
         })
     }
 }

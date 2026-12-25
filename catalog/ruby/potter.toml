@@ -6,7 +6,7 @@
 provider = "none"
 
 [target.ruby.base]
-catalog = ["os-min", "build-tools"]
+catalog = ["os-min", "os-full", "build-tools"]
 
 [target.ruby.steps.install]
 run = '''

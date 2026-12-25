@@ -18,11 +18,19 @@ use potter_plan::Export;
 use crate::base::{BaseImage, layer_reader};
 use crate::error::{BuildError, io};
 use crate::merge::{ExportSpec, LayerOpen, export_layer};
+use crate::stopgap::Role;
 
 /// The name composite bases go by.
 pub const REPOSITORY: &str = "potter/composite";
-/// The composite layer's zstd level: fixed, so the blob is too.
-const ZSTD_LEVEL: i32 = 3;
+
+/// The composite layer's zstd level: fixed for each role, so the blob is too. A run base is
+/// uploaded and pulled with every image on it, so it is worth the time; a build base stays here.
+fn zstd_level(role: Role) -> i32 {
+    match role {
+        Role::Build => 3,
+        Role::Run => 9,
+    }
+}
 
 /// The composite base of `r` for `platform`: its layers merged bottom first into one zstd
 /// layer, with the entries' environment, working directory `/` and user `0:0`. Every layer of
@@ -32,13 +40,15 @@ pub fn composite(
     home: &PotterHome,
     r: &Resolution,
     platform: &Platform,
+    role: Role,
 ) -> Result<BaseImage, BuildError> {
     if r.entries.is_empty() {
         return Err(BuildError::Plan("the catalog resolved no layers to build on".into()));
     }
     let dir = home.root().join("composite");
     std::fs::create_dir_all(&dir).map_err(io(format!("creating {}", dir.display())))?;
-    let cache = dir.join(r.composite_key());
+    let level = zstd_level(role);
+    let cache = dir.join(format!("{}.zstd{level}", r.composite_key()));
     let env = environment(&r.entries);
     // Kiln's GC must not collect the blobs between their writing and the cache naming them.
     let _lock = store
@@ -56,7 +66,7 @@ pub fn composite(
         .iter()
         .map(|d| LayerOpen::new(move || layer_reader(store, d)))
         .collect();
-    let (layer, diff_id) = merged_layer(store, &open, &dir)?;
+    let (layer, diff_id) = merged_layer(store, &open, &dir, level)?;
     let config = ImageConfig {
         architecture: platform.architecture.clone(),
         os: platform.os.clone(),
@@ -155,11 +165,16 @@ impl<W: Write> Write for Hashing<W> {
 }
 
 /// `layers` flattened into one zstd layer in `store`, with its diff_id. Data is staged in `spill`.
-fn merged_layer(store: &Store, layers: &[LayerOpen], spill: &Path) -> Result<(Descriptor, Digest), BuildError> {
+fn merged_layer(
+    store: &Store,
+    layers: &[LayerOpen],
+    spill: &Path,
+    level: i32,
+) -> Result<(Descriptor, Digest), BuildError> {
     let infra = |e: &dyn std::fmt::Display| BuildError::Infra(format!("storing the composite layer: {e}"));
     let tmp = store.tmp_blob().map_err(|e| infra(&e))?;
     let file = tmp.reopen().map_err(|e| infra(&e))?;
-    let encoder = zstd::Encoder::new(file, ZSTD_LEVEL).map_err(io("compressing the composite layer"))?;
+    let encoder = zstd::Encoder::new(file, level).map_err(io("compressing the composite layer"))?;
     let out = Hashing {
         inner: encoder,
         hasher: Hasher::new(),
@@ -345,8 +360,8 @@ mod tests {
         let (a, b) = (fixture(), fixture());
         let ra = two_layers(&a.store);
         let rb = two_layers(&b.store);
-        let x = composite(&a.store, &a.home, &ra, &platform()).unwrap();
-        let y = composite(&b.store, &b.home, &rb, &platform()).unwrap();
+        let x = composite(&a.store, &a.home, &ra, &platform(), Role::Run).unwrap();
+        let y = composite(&b.store, &b.home, &rb, &platform(), Role::Run).unwrap();
         assert_eq!(x.key_digest(), y.key_digest());
         assert_eq!(x.layers(), y.layers());
         assert_eq!(x.resolved.config_digest, y.resolved.config_digest);
@@ -378,7 +393,7 @@ mod tests {
     fn upper_layer_wins_and_whiteouts_apply() {
         let f = fixture();
         let r = two_layers(&f.store);
-        let base = composite(&f.store, &f.home, &r, &platform()).unwrap();
+        let base = composite(&f.store, &f.home, &r, &platform(), Role::Run).unwrap();
         let out = listing(&f.store, &base);
         let get = |p: &str| out.iter().find(|e| e.0 == p).map(|e| e.6.clone());
         assert_eq!(get("etc/os-release").as_deref(), Some(&b"debian+node"[..]));
@@ -397,7 +412,7 @@ mod tests {
     fn env_path_is_prepended_bottom_first() {
         let f = fixture();
         let r = two_layers(&f.store);
-        let base = composite(&f.store, &f.home, &r, &platform()).unwrap();
+        let base = composite(&f.store, &f.home, &r, &platform(), Role::Run).unwrap();
         let env = base.env();
         assert_eq!(env["PATH"], "/usr/local/bin:/usr/bin:/bin");
         assert_eq!(env["LANG"], "C", "an upper layer's value overrides");
@@ -408,17 +423,34 @@ mod tests {
     }
 
     #[test]
+    fn a_run_base_is_compressed_apart_from_a_build_base() {
+        let f = fixture();
+        let r = two_layers(&f.store);
+        let run = composite(&f.store, &f.home, &r, &platform(), Role::Run).unwrap();
+        let build = composite(&f.store, &f.home, &r, &platform(), Role::Build).unwrap();
+        assert_eq!(listing(&f.store, &run), listing(&f.store, &build), "the same files");
+        for (role, base) in [(Role::Run, &run), (Role::Build, &build)] {
+            let again = composite(&f.store, &f.home, &r, &platform(), role).unwrap();
+            assert_eq!(again.key_digest(), base.key_digest(), "each has its own cache entry");
+        }
+    }
+
+    #[test]
     fn cached_composite_is_reused() {
         let f = fixture();
         let r = two_layers(&f.store);
-        let first = composite(&f.store, &f.home, &r, &platform()).unwrap();
-        let cache = f.home.root().join("composite").join(r.composite_key());
+        let first = composite(&f.store, &f.home, &r, &platform(), Role::Run).unwrap();
+        let cache = f
+            .home
+            .root()
+            .join("composite")
+            .join(format!("{}.zstd9", r.composite_key()));
         assert_eq!(std::fs::read_to_string(&cache).unwrap().trim(), first.key_digest());
         // The cache answers without the catalog layers: they are not read again.
         for e in &r.entries {
             std::fs::remove_file(f.store.blob_path(&Digest::parse(&e.digest).unwrap())).unwrap();
         }
-        let again = composite(&f.store, &f.home, &r, &platform()).unwrap();
+        let again = composite(&f.store, &f.home, &r, &platform(), Role::Run).unwrap();
         assert_eq!(again.key_digest(), first.key_digest());
         assert_eq!(again.layers(), first.layers());
         assert_eq!(again.env(), first.env());
@@ -426,9 +458,9 @@ mod tests {
         // A cache entry whose image is gone from the store is rebuilt, not trusted.
         let f = fixture();
         let r = two_layers(&f.store);
-        let first = composite(&f.store, &f.home, &r, &platform()).unwrap();
+        let first = composite(&f.store, &f.home, &r, &platform(), Role::Run).unwrap();
         std::fs::remove_file(f.store.blob_path(&first.resolved.manifest_digest)).unwrap();
-        let rebuilt = composite(&f.store, &f.home, &r, &platform()).unwrap();
+        let rebuilt = composite(&f.store, &f.home, &r, &platform(), Role::Run).unwrap();
         assert_eq!(rebuilt.key_digest(), first.key_digest());
         assert!(f.store.has_blob(&first.resolved.manifest_digest));
     }
@@ -439,14 +471,22 @@ mod tests {
         let r = two_layers(&f.store);
         let digests: Vec<String> = std::thread::scope(|s| {
             let threads: Vec<_> = (0..2)
-                .map(|_| s.spawn(|| composite(&f.store, &f.home, &r, &platform()).unwrap().key_digest()))
+                .map(|_| {
+                    s.spawn(|| {
+                        composite(&f.store, &f.home, &r, &platform(), Role::Run)
+                            .unwrap()
+                            .key_digest()
+                    })
+                })
                 .collect();
             threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
         assert_eq!(digests[0], digests[1]);
         let dir = f.home.root().join("composite");
         assert_eq!(
-            std::fs::read_to_string(dir.join(r.composite_key())).unwrap().trim(),
+            std::fs::read_to_string(dir.join(format!("{}.zstd9", r.composite_key())))
+                .unwrap()
+                .trim(),
             digests[0]
         );
         // No temp file is left behind.
@@ -454,7 +494,7 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, [r.composite_key()]);
+        assert_eq!(names, [format!("{}.zstd9", r.composite_key())]);
         let base = BaseImage::local(&f.store, &Digest::parse(&digests[0]).unwrap(), "x").unwrap();
         assert_eq!(base.key_digest(), digests[0]);
     }
@@ -464,10 +504,16 @@ mod tests {
         let f = fixture();
         let r = two_layers(&f.store);
         std::fs::remove_file(f.store.blob_path(&Digest::parse(&r.entries[1].digest).unwrap())).unwrap();
-        let err = composite(&f.store, &f.home, &r, &platform()).unwrap_err();
+        let err = composite(&f.store, &f.home, &r, &platform(), Role::Run).unwrap_err();
         assert_eq!(err.exit_code(), 4, "{err}");
         assert!(err.to_string().contains("node"), "{err}");
-        assert!(!f.home.root().join("composite").join(r.composite_key()).exists());
+        assert!(
+            !f.home
+                .root()
+                .join("composite")
+                .join(format!("{}.zstd9", r.composite_key()))
+                .exists()
+        );
     }
 
     #[test]

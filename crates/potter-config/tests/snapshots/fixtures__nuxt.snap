@@ -106,6 +106,19 @@ expression: "render(\"nuxt\")"
             "network": true,
             "cache_mounts": [],
             "secrets": []
+          },
+          {
+            "kind": "run",
+            "name": "image-permissions",
+            "command": {
+              "shell": "find /app/.output \\( -type d ! -perm -005 -o -type f ! -perm -004 \\) -exec chmod a+rX {} +"
+            },
+            "env": {},
+            "workdir": "/",
+            "user": "root",
+            "network": false,
+            "cache_mounts": [],
+            "secrets": []
           }
         ]
       },
@@ -138,7 +151,7 @@ expression: "render(\"nuxt\")"
             "PORT": "3000"
           },
           "workdir": "/app",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 3000
         },
@@ -163,3 +176,4 @@ app node.package_manager = npm [detected: package-lock.json is present]
 app runtime.node = 26 [default]
 app port = 3000 [default]
 app process.web = nuxt [detected: package.json dependencies.nuxt]
+app image.user = 65532:65532 [default]
