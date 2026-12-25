@@ -400,7 +400,7 @@ cargo test --all
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs fmt, clippy and tests on Ubuntu and
 macOS, plus a sandbox job that builds vmkit's sandbox helper at the pinned revision and runs the
-end-to-end builds.
+end-to-end builds, and a job that builds projects with [deploy/job.yaml](deploy/job.yaml) on k3s.
 
 ## Repository layout
 

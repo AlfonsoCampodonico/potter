@@ -36,7 +36,7 @@ spec:
             - { name: DOCKER_CONFIG, value: /registry }
           resources:
             requests: { cpu: "2", memory: 4Gi }
-            limits: { memory: 8Gi }
+            limits: { memory: 8Gi, devic.es/tun: "1" }
           securityContext:
             procMount: Unmasked
             seccompProfile: { type: Unconfined }
@@ -44,12 +44,10 @@ spec:
           volumeMounts:
             - { name: work, mountPath: /work, readOnly: true }
             - { name: state, mountPath: /var/lib/potter }
-            - { name: tun, mountPath: /dev/net/tun }
             - { name: registry, mountPath: /registry, readOnly: true }
       volumes:
         - { name: work, emptyDir: {} }
         - { name: state, emptyDir: {} }
-        - { name: tun, hostPath: { path: /dev/net/tun, type: CharDevice } }
         - name: registry
           secret:
             secretName: registry

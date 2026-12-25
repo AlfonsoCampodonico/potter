@@ -13,6 +13,7 @@ repository, target and registry; the registry login is a `kubernetes.io/dockerco
 
 ```sh
 kubectl create secret docker-registry registry --docker-server=... --docker-username=... --docker-password=...
+kubectl apply -f deploy/tun-device-plugin.yaml   # once per cluster
 kubectl create -f deploy/job.yaml
 kubectl logs -f job/<name>
 ```
@@ -27,11 +28,15 @@ and makes each step's sandbox inside it.
 | `hostUsers: false` | The pod's root is an unprivileged id on the node, and `procMount: Unmasked` requires it |
 | `procMount: Unmasked` | A step has its own PID namespace, and the kernel refuses a new `/proc` below a masked one |
 | `seccompProfile` and `appArmorProfile`: `Unconfined` | The default profiles refuse `unshare` and `mount`. potter gives every step its own seccomp filter |
-| `/dev/net/tun` as a `hostPath` | `pasta`, the network of steps that may download |
+| `devic.es/tun: "1"` in the limits | `/dev/net/tun`, for `pasta`, the network of steps that may download |
 | `allowPrivilegeEscalation` left unset | `newuidmap` gets its one capability from its file |
 
 - User namespaces need Kubernetes 1.33 (where they are on by default), containerd 2 or CRI-O, and a node
   filesystem with id-mapped mounts (Linux 6.3 or later for all the volume types a pod mounts).
+- **Ubuntu 23.10 and later nodes** restrict user namespaces through AppArmor, also for an `Unconfined` pod,
+  and a build stops with `vmkit-sandbox: unshare: Operation not permitted`. Load
+  [deploy/apparmor-vmkit-sandbox](../deploy/apparmor-vmkit-sandbox) on each such node, for example from its
+  image or cloud-init. It lifts the restriction for potter's sandbox helper only.
 - These settings are outside the `baseline` Pod Security Standard, so builds want a namespace of their
   own, labelled `pod-security.kubernetes.io/enforce: privileged`.
 - A pod with its own user namespace has 65536 ids. potter needs two of them, so a step may use ids up to
@@ -40,8 +45,26 @@ and makes each step's sandbox inside it.
   the isolation from the node.
 - Steps are not limited one by one, as there is no cgroup delegation in a pod; the pod's `resources` bound
   the whole build.
-- Steps with network access reach public addresses only, not the cluster's: a package mirror inside the
-  cluster is refused, as is the metadata service.
+
+## Steps that download
+
+`npm ci`, `pip install` and the like work as they are. A step with network access has a `pasta` of its own
+in the pod, so its connections are the pod's: a NetworkPolicy on the pod holds for them too, and has to let
+out DNS and the package registries.
+
+- **`/dev/net/tun`** comes from a device plugin, `deploy/tun-device-plugin.yaml`, as the resource
+  `devic.es/tun`. A `hostPath` does not work with `hostUsers: false`: the node's `/dev` cannot be id-mapped,
+  and the container fails to start with `failed to set MOUNT_ATTR_IDMAP on /dev/net/tun`. If the cluster has
+  a plugin for the device already, use its resource name instead. The device must be open to every user on
+  the node (mode 0666, udev's default).
+- **Names** are looked up at the pod's first IPv4 nameserver, normally the cluster's DNS. A pod with only
+  IPv6 has no network in its steps.
+- **Private addresses are refused**, which covers services, pods and the metadata service: a package mirror
+  inside the cluster does not work. Connections to them are dropped, so a client waits for its timeout.
+- **Public addresses are not**, and that includes the nodes' and the API server's when they have one. The
+  pod has no service account token, but a NetworkPolicy is what keeps steps away from them.
+
+`scripts/kubernetes-test.sh` builds a Node and a Python project this way; CI runs it on k3s.
 
 ## The cache
 

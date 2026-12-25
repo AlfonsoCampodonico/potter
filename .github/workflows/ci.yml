@@ -49,6 +49,45 @@ jobs:
           POTTER_REQUIRE_SANDBOX_TESTS: "1"
           POTTER_REQUIRE_DOCKERFILE_TESTS: "1"
           POTTER_TEST_NETWORK: "1"
+  # deploy/ on a real cluster: the image, the Job's pod settings, and steps that download packages.
+  kubernetes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      K3S_VERSION: v1.34.2+k3s1
+      K3S_SHA256: 15811d34187e03fe29d0e46108c42cc33e62cec1b3d9d80f50944536ebcad40a
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f deploy/Dockerfile -t potter:test .
+      - name: Start k3s
+        run: |
+          curl -sSfL --retry 5 -o k3s "https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}/k3s"
+          echo "$K3S_SHA256  k3s" | sha256sum -c
+          sudo install -m 0755 k3s /usr/local/bin/k3s
+          sudo systemd-run --unit k3s --collect k3s server --write-kubeconfig-mode 644 \
+            --disable traefik,metrics-server,servicelb,local-storage
+          timeout 120 sh -c 'until k3s kubectl get nodes 2>/dev/null | grep -qw Ready; do sleep 1; done'
+          docker save potter:test | sudo k3s ctr -n k8s.io images import -
+          k3s kubectl apply -f deploy/tun-device-plugin.yaml
+          # The pods need the cluster's DNS from their first step.
+          timeout 60 sh -c 'until k3s kubectl -n kube-system get deployment coredns 2>/dev/null; do sleep 1; done'
+          k3s kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+          k3s kubectl -n kube-system rollout status daemonset/tun-device-plugin --timeout=120s
+      - name: The AppArmor profile an Ubuntu node needs
+        run: |
+          sudo install -m 0644 deploy/apparmor-vmkit-sandbox /etc/apparmor.d/
+          sudo apparmor_parser -r /etc/apparmor.d/apparmor-vmkit-sandbox
+      - run: scripts/kubernetes-test.sh potter:test "$URL" "$BRANCH"
+        env:
+          KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+          URL: ${{ github.event.pull_request.head.repo.clone_url || github.event.repository.clone_url }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+      - name: The cluster's state and k3s's log
+        if: failure()
+        run: |
+          sudo k3s kubectl get pods,events -A || true
+          sudo journalctl -u k3s --no-pager | tail -200
+          sudo dmesg | grep -i apparmor | tail -20 || true
   # VM builds end to end: kiln build mode on Firecracker, x86_64 KVM (hosted arm64 runners have no
   # /dev/kvm; aarch64 runs in the Lima VM). kiln-init and vmkit come from the pinned revs.
   vm-x86_64:

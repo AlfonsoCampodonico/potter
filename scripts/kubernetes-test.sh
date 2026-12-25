@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Builds projects with deploy/job.yaml on a Kubernetes cluster and runs the images: each clones its source and
+# downloads its packages from the internet, inside a pod.
+# Usage: scripts/kubernetes-test.sh <potter image> <git url> <branch> [project...]
+#   project: a directory of crates/potter/tests/fixtures/catalog-e2e (default: node python-uv)
+# Run it on the cluster's only node, with kubectl, jq and docker, after loading the potter image into the
+# cluster and applying deploy/tun-device-plugin.yaml. The pods push to a registry beside potter, since plain
+# HTTP is only for a loopback registry; it keeps its data in a directory of the node, from which docker then
+# serves the images.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [ $# -lt 3 ]; then
+    echo "usage: $0 <potter image> <git url> <branch> [project...]" >&2
+    exit 2
+fi
+image=$1 url=$2 branch=$3
+shift 3
+[ $# -gt 0 ] || set -- node python-uv
+data=${POTTER_TEST_REGISTRY_DIR:-/var/tmp/potter-kubernetes-test}
+port=5055
+namespace=potter-test
+
+kubectl create namespace "$namespace" --dry-run=client -o yaml | kubectl apply -f -
+kubectl label --overwrite namespace "$namespace" pod-security.kubernetes.io/enforce=privileged
+kubectl() { command kubectl -n "$namespace" "$@"; }
+
+# What differs from deploy/job.yaml: names, the image, the source and where the result goes.
+job() {
+    kubectl create --dry-run=client -o json -f deploy/job.yaml | jq \
+        --arg name "$1" --arg image "$image" --arg url "$url" --arg branch "$branch" --arg data "$data" '
+        del(.metadata.generateName) | .metadata.name = $name
+        | .spec.template.spec |= (
+            (.initContainers[0], .containers[0]) |= (.image = $image | .imagePullPolicy = "IfNotPresent")
+            | .initContainers[0].command = ["git", "clone", "--depth=1", "--branch", $branch, $url, "/work/src"]
+            | .initContainers += [{
+                name: "registry", image: "registry:2", restartPolicy: "Always",
+                securityContext: {runAsUser: 0, runAsGroup: 0, runAsNonRoot: false},
+                startupProbe: {tcpSocket: {port: 5000}, periodSeconds: 1},
+                volumeMounts: [{name: "data", mountPath: "/var/lib/registry"}]}]
+            | .containers[0] |= (
+                .args = ["build", "--executor=ns", "--progress=plain", "--target=app",
+                    "--output=registry=localhost:5000/\($name):test",
+                    "/work/src/crates/potter/tests/fixtures/catalog-e2e/\($name)"]
+                | del(.env)
+                # Small enough for all the projects at once on a CI runner.
+                | del(.resources.requests, .resources.limits.memory)
+                | .volumeMounts |= map(select(.name != "registry")))
+            | .volumes |= (map(select(.name != "registry"))
+                + [{name: "data", hostPath: {path: $data, type: "DirectoryOrCreate"}}]))'
+}
+
+for project in "$@"; do
+    kubectl delete job "$project" --ignore-not-found
+    job "$project" | kubectl create -f -
+done
+
+failed=0
+for project in "$@"; do
+    state=
+    for _ in $(seq 300); do
+        state=$(kubectl get job "$project" -o jsonpath='{.status.succeeded}/{.status.failed}')
+        [ "$state" = / ] || break
+        sleep 1
+    done
+    echo "== $project"
+    kubectl logs "job/$project" -c build --tail=-1 || true
+    if [ "$state" != 1/ ]; then
+        kubectl logs "job/$project" -c source --tail=-1 || true
+        kubectl describe pod -l "job-name=$project"
+        failed=1
+    fi
+done
+[ "$failed" = 0 ] || exit 1
+
+docker rm -f potter-test-registry >/dev/null 2>&1 || true
+docker run -d --name potter-test-registry -p "127.0.0.1:$port:5000" -v "$data:/var/lib/registry" registry:2 >/dev/null
+for project in "$@"; do
+    # Host port chosen by docker; the Python image listens on 8000, the others on PORT.
+    docker rm -f "potter-test-$project" >/dev/null 2>&1 || true
+    docker run -d --name "potter-test-$project" -e PORT=8000 -p 127.0.0.1::8000 "localhost:$port/$project:test" >/dev/null
+    address=$(docker port "potter-test-$project" 8000 | head -1)
+    if ! curl -sS --fail --retry 20 --retry-delay 1 --retry-all-errors "http://$address/"; then
+        echo "$project: the image does not answer" >&2
+        docker logs "potter-test-$project" >&2
+        exit 1
+    fi
+    docker rm -f "potter-test-$project" >/dev/null
+done
+docker rm -f potter-test-registry >/dev/null
+echo "built on Kubernetes and served: $*"
