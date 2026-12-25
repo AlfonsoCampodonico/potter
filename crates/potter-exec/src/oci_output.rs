@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 
+use kiln_image::types::LABEL_SERVICES;
 use kiln_oci::media::{self, Compression, OCI_CONFIG, OCI_INDEX, OCI_MANIFEST};
 use kiln_oci::{CONTAINERD_NAME, Descriptor, ImageIndex, ImageManifest, REF_NAME, canonical_json};
 use kiln_registry::Reference;
@@ -21,6 +22,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::assemble::ANN_CHAIN;
 use crate::error::{BuildError, io};
+use crate::launcher;
 
 /// How built layers are compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -164,6 +166,22 @@ fn add_docker_fields(config: &mut Value, image: &ImageConfig) {
     }
 }
 
+/// Has the config JSON start the image's services itself, as no container runtime reads kiln's
+/// label: the entrypoint goes through [`launcher`], and the label goes, so that kiln given this image
+/// runs it as any other container.
+fn launch_services(config: &mut Value) {
+    let Some(container) = config.get_mut("config").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let labels = container.get_mut("Labels").and_then(Value::as_object_mut);
+    if labels.and_then(|l| l.remove(LABEL_SERVICES)).is_none() {
+        return;
+    }
+    if let Some(entrypoint) = container.get_mut("Entrypoint").and_then(Value::as_array_mut) {
+        entrypoint.insert(0, json!(launcher::PATH));
+    }
+}
+
 /// The standard form of the built image whose OCI manifest is `built`, in `store`; returns its
 /// manifest's digest. Layers are compressed side by side.
 pub fn standard_image(
@@ -214,6 +232,7 @@ pub fn standard_image(
     let bytes = store.read_metadata(&manifest.config.digest).map_err(|e| failed(&e))?;
     let mut config: Value = serde_json::from_slice(&bytes).map_err(|e| failed(&e))?;
     add_docker_fields(&mut config, image);
+    launch_services(&mut config);
     let bytes = canonical_json(&config);
     let digest = store.put_bytes(&bytes).map_err(|e| failed(&e))?;
     manifest.config = Descriptor::new(OCI_CONFIG, digest, bytes.len() as u64);
@@ -565,6 +584,18 @@ mod tests {
         assert!(w.store.has_blob(&m.layers[1].digest));
         std::fs::remove_dir_all(w.home.compressed()).unwrap();
         assert_eq!(again(), out);
+    }
+
+    #[test]
+    fn services_start_through_the_launcher() {
+        let mut config =
+            json!({"config": {"Entrypoint": ["nginx", "-c", "x"], "Labels": {"a": "b", "dev.kiln.services": "[]"}}});
+        launch_services(&mut config);
+        let launched =
+            json!({"config": {"Entrypoint": ["/etc/potter/launch", "nginx", "-c", "x"], "Labels": {"a": "b"}}});
+        assert_eq!(config, launched);
+        launch_services(&mut config);
+        assert_eq!(config, launched, "only an image with services");
     }
 
     #[test]

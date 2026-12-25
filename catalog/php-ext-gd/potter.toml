@@ -1,0 +1,20 @@
+# php-ext-gd: Debian's php8.4-gd and the libraries it links against, on the catalog's php.
+[target.php-ext-gd]
+provider = "none"
+
+[target.php-ext-gd.base]
+catalog = ["os-min", "os-full", "php@8.4"]
+
+[target.php-ext-gd.steps.install]
+run = '''
+set -eu
+layer=php-ext-gd
+. /app/debian.sh
+fetch php8.4-gd
+version php8.4-gd 8.4.29
+extensions
+rm -rf "$debs"
+'''
+
+[target.php-ext-gd.process.php]
+cmd = ["/usr/bin/php"]

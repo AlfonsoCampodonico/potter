@@ -1,0 +1,37 @@
+name = "nginx"
+line = "1"
+version = "1.26.3"
+kind = "tool"
+requires = ["os-min"]
+source = "https://snapshot.debian.org/package/nginx/"
+license = "BSD-2-Clause"
+smoke = '''
+set -eu
+nginx -v 2>&1 | grep -q '/1.26.3$'
+mkdir -p /tmp/www && echo served > /tmp/www/index.html
+cat > /tmp/nginx.conf <<'EOF'
+daemon off;
+pid /tmp/nginx.pid;
+events {}
+http {
+  include /etc/nginx/mime.types;
+  access_log off;
+  client_body_temp_path /tmp/body;
+  proxy_temp_path /tmp/proxy;
+  fastcgi_temp_path /tmp/fastcgi;
+  uwsgi_temp_path /tmp/uwsgi;
+  scgi_temp_path /tmp/scgi;
+  server { listen 127.0.0.1:8080; root /tmp/www; location ~ ^/x(?!y) { return 404; } }
+}
+EOF
+nginx -e /tmp/error.log -c /tmp/nginx.conf &
+pid=$!
+ok=
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if (printf 'GET / HTTP/1.0\r\n\r\n'; sleep 1) | busybox nc 127.0.0.1 8080 2>/dev/null | grep -qx served; then ok=1; break; fi
+  sleep 0.5
+done
+kill -QUIT "$pid"
+wait "$pid"
+test -n "$ok"
+'''

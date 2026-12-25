@@ -1,0 +1,41 @@
+# php: Debian's PHP 8.4 for the command line, with the extensions most apps ask for (`BUNDLED` in
+# crates/potter-catalog/src/php.rs lists the ones detectors name). Unpacked, not installed: see
+# debian.sh. Extensions with large libraries of their own (intl, gd) are separate layers.
+[target.php]
+provider = "none"
+
+[target.php.base]
+catalog = ["os-min", "os-full"]
+
+[target.php.steps.install]
+run = '''
+set -eu
+layer=php
+. /app/debian.sh
+fetch php8.4-cli php8.4-opcache php8.4-readline php8.4-bcmath php8.4-bz2 php8.4-curl php8.4-gmp \
+  php8.4-ldap php8.4-mbstring php8.4-mysql php8.4-pgsql php8.4-soap php8.4-sqlite3 php8.4-xml \
+  php8.4-zip php8.4-apcu php8.4-igbinary
+version php8.4-cli 8.4.29
+put 755 "$debs/php8.4-cli/usr/bin/php8.4" /usr/bin/php8.4
+ln -s php8.4 /usr/bin/php
+extensions
+libraries "$libdir" /usr/bin/php8.4
+
+# One set of extensions for the command line and php-fpm.
+mkdir -p /etc/php/8.4/fpm
+ln -s ../cli/conf.d /etc/php/8.4/fpm/conf.d
+# Debian's production settings. It cleans old sessions up from cron, which an image does not run:
+# PHP does it, as upstream's default is.
+ini="$debs/php8.4-common/usr/lib/php/8.4"
+sed 's/^;*session.gc_probability = .*/session.gc_probability = 1/' "$ini/php.ini-production.cli" > "$debs/cli.ini"
+sed 's/^;*session.gc_probability = .*/session.gc_probability = 1/' "$ini/php.ini-production" > "$debs/fpm.ini"
+grep -qx 'session.gc_probability = 1' "$debs/cli.ini"
+grep -qx 'session.gc_probability = 1' "$debs/fpm.ini"
+install -m 644 "$debs/cli.ini" /etc/php/8.4/cli/php.ini
+install -m 644 "$debs/fpm.ini" /etc/php/8.4/fpm/php.ini
+install -d -m 1733 /var/lib/php/sessions
+rm -rf "$debs"
+'''
+
+[target.php.process.php]
+cmd = ["/usr/bin/php"]

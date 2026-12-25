@@ -1,0 +1,24 @@
+name = "php"
+line = "8.4"
+version = "8.4.29"
+kind = "runtime"
+requires = ["os-min"]
+abi = { php-api = "20240924" }
+source = "https://snapshot.debian.org/package/php8.4/"
+license = "PHP-3.01"
+smoke = '''
+set -eu
+test "$(php -r 'echo PHP_VERSION;')" = 8.4.29
+test "$(php -r 'echo PHP_EXTRA_VERSION . ini_get("extension_dir");' | sed 's,.*/,,')" = 20240924
+php -v 2>&1 | grep -q 'with Zend OPcache'
+# A library that is missing is a warning on stderr, not a failure.
+test -z "$(php -r 'exit(0);' 2>&1)"
+for e in apcu bcmath bz2 calendar ctype curl date dom exif ffi fileinfo filter ftp gettext gmp hash \
+  iconv igbinary json ldap libxml mbstring mysqli mysqlnd openssl pcntl pcre pdo pdo_mysql pdo_pgsql \
+  pdo_sqlite pgsql phar posix random readline reflection session shmop simplexml soap sockets sodium \
+  spl sqlite3 standard sysvmsg sysvsem sysvshm tokenizer xml xmlreader xmlwriter xsl zip zlib; do
+  php -r 'exit(extension_loaded($argv[1]) ? 0 : 1);' "$e" || { echo "no $e" >&2; exit 1; }
+done
+php -r 'new DateTimeZone("Europe/Madrid"); iconv("UTF-8", "ISO-8859-1", "ñ") === "\xf1" || exit(1);'
+php -r '$p = new PDO("sqlite::memory:"); $p->query("select 1")->fetchColumn() == 1 || exit(1);'
+'''

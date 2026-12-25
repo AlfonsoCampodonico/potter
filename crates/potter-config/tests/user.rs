@@ -124,3 +124,30 @@ fn explicit_plans_stay_root_until_told_otherwise() {
     assert_eq!(t.image.config.user, "65532:65532");
     assert!(permissions(&t).is_some());
 }
+
+const LARAVEL: &[(&str, &str)] = &[
+    ("composer.json", r#"{"require":{"laravel/framework":"^12.0"}}"#),
+    ("composer.lock", r#"{"packages":[]}"#),
+    ("artisan", "<?php"),
+];
+
+#[test]
+fn laravel_writes_its_storage_as_the_user_php_runs_as() {
+    let t = target(LARAVEL, "");
+    assert_eq!(t.image.config.user, "65532:65532");
+    let script = permissions(&t).unwrap();
+    assert!(
+        script.starts_with(
+            "mkdir -p /app/storage /app/bootstrap/cache && chown -R 65532:65532 /app/storage /app/bootstrap/cache"
+        ),
+        "{script}"
+    );
+    // As root, php-fpm's workers are www-data.
+    let t = target(LARAVEL, "[target.app]\nport = 80\n");
+    assert_eq!(t.image.config.user, "root");
+    assert!(
+        permissions(&t)
+            .unwrap()
+            .contains("chown -R www-data:www-data /app/storage")
+    );
+}
