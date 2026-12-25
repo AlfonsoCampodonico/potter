@@ -1,18 +1,12 @@
 //! `COPY` and `ADD` (BuildKit `dispatchCopy`), and `.dockerignore`.
 
-use potter_plan::{CopySource, GeneratedFile, IgnoreRules, InputsLayout, Step};
+use potter_plan::{CopySource, GeneratedFile, IgnoreRules, InputsLayout, Step, Unpack};
 
 use super::util::{self, Flags};
 use super::{Lowerer, Source, StageCx, step_name};
 use crate::error::LowerError;
 use crate::expand;
 use crate::syntax::{Args, Heredoc, Instruction, Keyword};
-
-/// Local `ADD` sources Docker would unpack; P5a refuses them by name (lower case: names are compared
-/// lower-cased, so `.tar.z` stands for `.tar.Z`).
-const ARCHIVE_SUFFIXES: [&str; 11] = [
-    ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar.z",
-];
 
 /// The `.dockerignore` patterns, read as `ignorefile.ReadAll` does: `#` lines and blank lines dropped, each
 /// pattern trimmed and cleaned, one leading `/` removed, `!` kept.
@@ -96,13 +90,14 @@ impl Lowerer<'_> {
                     "keep-git-dir",
                     "ADD --keep-git-dir is for git sources, which potter does not fetch",
                 ),
-                ("unpack", "ADD --unpack is not supported"),
             ] {
                 if flags.has(flag) {
                     return Err(LowerError::at(line, why));
                 }
             }
         }
+        // A local `ADD` unpacks archives unless told not to.
+        let unpack = add && (!flags.has("unpack") || flags.bool("unpack")?);
         flags.finish()?;
 
         let words = match &ins.args {
@@ -133,6 +128,11 @@ impl Lowerer<'_> {
             Some(c) => self.expand(ins, &c, state)?,
             None => String::new(),
         };
+        let unpack = unpack.then_some(if owner.is_empty() {
+            Unpack::ArchiveOwner
+        } else {
+            Unpack::StepOwner
+        });
         let owner = if owner.is_empty() { "0:0".to_string() } else { owner };
         let mode = match chmod {
             Some(c) => parse_chmod(&self.expand(ins, &c, state)?).map_err(|m| LowerError::at(line, m))?,
@@ -157,20 +157,6 @@ impl Lowerer<'_> {
                     format!(
                         "{what} {src}: remote sources are not supported; a build never fetches URLs or repositories"
                     ),
-                ));
-            }
-            if add && from.is_none() {
-                let lower = src.to_ascii_lowercase();
-                if ARCHIVE_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
-                    return Err(LowerError::at(
-                        line,
-                        format!("ADD {src}: extracting a local archive needs P5b; use COPY to copy it as a file"),
-                    ));
-                }
-                // Docker decides by content; lowering sees names only.
-                self.warnings.push(format!(
-                    "Dockerfile:{line}: ADD {src}: archive extraction is not implemented (P5b); an archive under \
-                     another name is copied as-is"
                 ));
             }
             paths.push(src);
@@ -215,6 +201,7 @@ impl Lowerer<'_> {
                 layout: InputsLayout::Docker,
                 ignore: IgnoreRules::Docker,
                 mode,
+                unpack,
             });
         }
 

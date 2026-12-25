@@ -123,6 +123,11 @@ impl<W: Write> TarWriter<W> {
     }
 
     pub fn symlink(&mut self, path: &str, target: &str, m: &Meta) -> io::Result<()> {
+        // `append_link` rewrites a short target (`/` becomes `//`); a symlink's target is kept as it is.
+        let mut h = header(EntryType::Symlink, m, 0);
+        if h.set_link_name_literal(target).is_ok() {
+            return self.b.append_data(&mut h, path, io::empty());
+        }
         self.b.append_link(&mut header(EntryType::Symlink, m, 0), path, target)
     }
 
@@ -135,6 +140,14 @@ impl<W: Write> TarWriter<W> {
     pub fn fifo(&mut self, path: &str, m: &Meta) -> io::Result<()> {
         self.b
             .append_data(&mut header(EntryType::Fifo, m, 0), path, io::empty())
+    }
+
+    pub fn device(&mut self, path: &str, m: &Meta, block: bool, major: u32, minor: u32) -> io::Result<()> {
+        let kind = if block { EntryType::Block } else { EntryType::Char };
+        let mut h = header(kind, m, 0);
+        h.set_device_major(major)?;
+        h.set_device_minor(minor)?;
+        self.b.append_data(&mut h, path, io::empty())
     }
 
     /// Deletes `path` from lower layers: an empty `.wh.<name>` file.

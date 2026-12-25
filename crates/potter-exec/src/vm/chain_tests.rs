@@ -80,6 +80,7 @@ fn inputs(name: &str, file: &str) -> Step {
         layout: Default::default(),
         ignore: Default::default(),
         mode: None,
+        unpack: None,
     }
 }
 
@@ -428,6 +429,7 @@ fn a_cache_target_through_a_symlink_an_earlier_step_made_is_refused() {
         layout: InputsLayout::Docker,
         ignore: IgnoreRules::Docker,
         mode: None,
+        unpack: None,
     };
     let mut cached = run("cached");
     if let Step::Run { cache_mounts, .. } = &mut cached {
@@ -686,6 +688,7 @@ fn copy_and_write(owner: &str) -> Vec<Step> {
             layout: InputsLayout::Docker,
             ignore: IgnoreRules::Docker,
             mode: None,
+            unpack: None,
         },
         Step::Write {
             name: "conf".into(),

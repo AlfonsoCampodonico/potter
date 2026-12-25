@@ -4,6 +4,7 @@
 
 pub mod affected;
 pub mod apt;
+mod archive;
 pub mod assemble;
 pub mod attest;
 pub mod base;
