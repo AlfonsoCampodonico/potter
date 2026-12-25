@@ -1,10 +1,13 @@
 //! potter's build VM over kiln's build mode (`kiln_run::BuildVm`, Linux only). The mapping and
 //! the error classes live in [`super::kiln_map`]; this file only wires them to kiln.
 
+use kiln_image::artifacts::RegistryFetcher;
+use kiln_run::VmmKind;
 use kiln_run::build as kb;
 use kiln_store::Store;
 
 use super::backend::{BuildBackend, BuildSpec, BuildVm, RunStep, StepOutcome, Stream};
+use super::boot_files::{BootFile, is_file};
 use super::kiln_map::{Mirror, VmConfig, device_cap, kiln_spec, kiln_step, outcome, start_error, stream, vm_error};
 use crate::error::BuildError;
 
@@ -19,20 +22,45 @@ impl KilnBackend {
     /// Checks the kernel and kiln-init are files and the VMM can be found, before any VM.
     pub fn new(store: &Store, cfg: VmConfig) -> Result<Self, BuildError> {
         for (what, path) in [("the kernel", &cfg.kernel), ("kiln-init", &cfg.init)] {
-            if !path.is_file() {
-                return Err(BuildError::Infra(format!("{what} {} is not a file", path.display())));
-            }
+            is_file(what, path)?;
         }
-        let vmm = kiln_run::backend(cfg.vmm)
-            .discover()
-            .map_err(|e| BuildError::Infra(format!("VM builds need {}: {e}", cfg.vmm.name())))?;
-        let devices = device_cap(vmm.capabilities().available_devices());
+        let devices = devices(cfg.vmm)?;
         Ok(Self {
             store: store.clone(),
             cfg,
             devices,
         })
     }
+
+    /// Like [`KilnBackend::new`], with the pinned files fetched when they are needed: last, so
+    /// that a wrong path or a missing VMM costs no download. `note` hears of each download.
+    pub fn with_boot_files(
+        store: &Store,
+        vmm: VmmKind,
+        kernel: &BootFile,
+        init: &BootFile,
+        note: &dyn Fn(&str),
+    ) -> Result<Self, BuildError> {
+        kernel.check("the kernel")?;
+        init.check("kiln-init")?;
+        let devices = devices(vmm)?;
+        let fetcher = RegistryFetcher::from_env();
+        let kernel = kernel.resolve(store, &fetcher, note)?;
+        let init = init.resolve(store, &fetcher, note)?;
+        Ok(Self {
+            store: store.clone(),
+            cfg: VmConfig::new(vmm, kernel, init),
+            devices,
+        })
+    }
+}
+
+/// The devices `vmm` offers a build VM, or why it can't be found.
+fn devices(vmm: VmmKind) -> Result<usize, BuildError> {
+    let found = kiln_run::backend(vmm)
+        .discover()
+        .map_err(|e| BuildError::Infra(format!("VM builds need {}: {e}", vmm.name())))?;
+    Ok(device_cap(found.capabilities().available_devices()))
 }
 
 impl BuildBackend for KilnBackend {
@@ -77,8 +105,6 @@ impl BuildVm for KilnVm {
 
 #[cfg(test)]
 mod tests {
-    use kiln_run::VmmKind;
-
     use super::*;
 
     #[test]

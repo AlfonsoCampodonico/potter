@@ -7,10 +7,10 @@ description = "Build kiln microVM images from source"
 
 [dependencies]
 libc = "0.2.190"
-kiln-run = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
-kiln-oci = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
-kiln-registry = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
-kiln-store = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
+kiln-run = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
+kiln-oci = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
+kiln-registry = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
+kiln-store = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
 potter-cache = { path = "../potter-cache" }
 potter-catalog = { path = "../potter-catalog" }
 clap = { version = "4.6.7", features = ["derive", "env"] }
@@ -38,8 +38,8 @@ tempfile = "3.27.0"
 signal-hook = "0.4.6"
 
 [dev-dependencies]
-kiln-erofs = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
-kiln-image = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
+kiln-erofs = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
+kiln-image = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
 rustix = { version = "1.1.5", features = ["fs", "process", "thread"] }
 vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "ca9bf0993d5ed7c9fda86f43acb95dc5813a7af4" }
 assert_cmd = "2.2.2"

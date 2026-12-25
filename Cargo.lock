@@ -1138,7 +1138,7 @@ dependencies = [
 [[package]]
 name = "kiln-erofs"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=acadc82cc9ff40ca9eac047b5a6e9c896991c77e#acadc82cc9ff40ca9eac047b5a6e9c896991c77e"
 dependencies = [
  "tar",
  "tempfile",
@@ -1148,7 +1148,7 @@ dependencies = [
 [[package]]
 name = "kiln-image"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=acadc82cc9ff40ca9eac047b5a6e9c896991c77e#acadc82cc9ff40ca9eac047b5a6e9c896991c77e"
 dependencies = [
  "flate2",
  "kiln-erofs",
@@ -1166,7 +1166,7 @@ dependencies = [
 [[package]]
 name = "kiln-oci"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=acadc82cc9ff40ca9eac047b5a6e9c896991c77e#acadc82cc9ff40ca9eac047b5a6e9c896991c77e"
 dependencies = [
  "kiln-registry",
  "kiln-store",
@@ -1179,7 +1179,7 @@ dependencies = [
 [[package]]
 name = "kiln-proto"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=acadc82cc9ff40ca9eac047b5a6e9c896991c77e#acadc82cc9ff40ca9eac047b5a6e9c896991c77e"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -1190,7 +1190,7 @@ dependencies = [
 [[package]]
 name = "kiln-registry"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=acadc82cc9ff40ca9eac047b5a6e9c896991c77e#acadc82cc9ff40ca9eac047b5a6e9c896991c77e"
 dependencies = [
  "base64 0.23.1",
  "kiln-store",
@@ -1205,7 +1205,7 @@ dependencies = [
 [[package]]
 name = "kiln-run"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=acadc82cc9ff40ca9eac047b5a6e9c896991c77e#acadc82cc9ff40ca9eac047b5a6e9c896991c77e"
 dependencies = [
  "kiln-image",
  "kiln-proto",
@@ -1222,7 +1222,7 @@ dependencies = [
 [[package]]
 name = "kiln-store"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=9b041dd00e09d4be6de7330bfd08d14451736354#9b041dd00e09d4be6de7330bfd08d14451736354"
+source = "git+https://github.com/AlfonsoCampodonico/kiln?rev=acadc82cc9ff40ca9eac047b5a6e9c896991c77e#acadc82cc9ff40ca9eac047b5a6e9c896991c77e"
 dependencies = [
  "serde",
  "serde_json",

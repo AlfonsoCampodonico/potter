@@ -3,6 +3,7 @@
 //! steps it sends, and the ingest of what comes back, which trusts nothing the guest reports.
 
 pub mod backend;
+pub mod boot_files;
 pub mod caches;
 #[cfg(test)]
 mod chain_tests;
