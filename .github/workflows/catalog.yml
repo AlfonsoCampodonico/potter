@@ -99,7 +99,7 @@ jobs:
           POTTER_CATALOG: oci-layout:${{ runner.temp }}/layout
           POTTER_CATALOG_KEY: ${{ runner.temp }}/key/catalog.pub
         # Each end-to-end test unpacks root filesystems: two at a time fit a runner's disk.
-        run: cargo test --release -p potter --test catalog_agreement --test catalog_e2e -- --test-threads=2
+        run: cargo test --release -p potter --test catalog_agreement --test catalog_e2e -- --test-threads=2 --show-output
       # Every recipe once more, from an empty store and home (as a push to main builds it), on
       # the layout above: a layer that is not byte-reproducible would supersede itself on every
       # push, so every line must be `kept`. The first build's store goes first, for the disk.

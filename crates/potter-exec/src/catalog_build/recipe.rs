@@ -13,6 +13,9 @@ use crate::error::BuildError;
 /// The layer every other layer sits on. Its build chain starts from an OCI image, and the
 /// driver reads every entry's `os` and `libc` ABI values from it.
 pub const OS_MIN: &str = "os-min";
+/// What `os-min` leaves out of Debian: apt, dpkg, bash, coreutils and the rest. Chains with an
+/// `apt` step need it.
+pub const OS_FULL: &str = "os-full";
 
 /// `layer.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -68,7 +71,13 @@ impl Recipe {
             .collect()
     }
 
-    /// The catalog layers the build chain starts from; none for `os-min`.
+    /// Whether the recipe builds a whole root of its own, of which its layer holds what `os-min`
+    /// does not (`os-full`).
+    pub fn is_rest_of_root(&self) -> bool {
+        self.name() != OS_MIN && matches!(self.target.build.base, Base::Oci { .. })
+    }
+
+    /// The catalog layers the build chain starts from; none on an `oci` base.
     fn base_layers(&self) -> Vec<&str> {
         match &self.target.build.base {
             Base::Catalog { layers } => layers.iter().map(|l| l.name.as_str()).collect(),
@@ -199,13 +208,19 @@ fn check(recipes: &[Recipe]) -> Result<(), BuildError> {
                     "the recipe {OS_MIN} builds on an `oci` base and requires nothing"
                 )));
             }
+        } else if r.is_rest_of_root() {
+            if !matches!(&r.requires()[..], [only] if only.name == OS_MIN) {
+                return Err(plan(format!(
+                    "the recipe {name} builds on an `oci` base, so it requires {OS_MIN} and nothing else"
+                )));
+            }
         } else if !matches!(r.target.build.base, Base::Catalog { .. }) {
             return Err(plan(format!(
                 "the recipe {name} must build on a `catalog` base of the layers it requires"
             )));
         }
         for c in r.requires() {
-            if !base.contains(&c.name.as_str()) {
+            if !r.is_rest_of_root() && !base.contains(&c.name.as_str()) {
                 return Err(plan(format!(
                     "the recipe {name} requires {} but does not build on it",
                     c.name
@@ -373,6 +388,24 @@ fixes = []
     }
 
     #[test]
+    fn a_recipe_may_hold_the_rest_of_a_root() {
+        let dir = tempfile::tempdir().unwrap();
+        recipe(dir.path(), "os-min", "oci = \"example.test/debian:13\"", &[], "");
+        recipe(
+            dir.path(),
+            "os-full",
+            "oci = \"example.test/debian:13\"",
+            &["os-min"],
+            "",
+        );
+        recipe(dir.path(), "go", "catalog = [\"os-min\", \"os-full\"]", &["os-min"], "");
+        let r = load(dir.path()).unwrap();
+        assert_eq!(names(&r), ["os-min", "os-full", "go"]);
+        let rest: Vec<bool> = r.iter().map(Recipe::is_rest_of_root).collect();
+        assert_eq!(rest, [false, true, false]);
+    }
+
+    #[test]
     fn a_cycle_or_a_missing_layer_is_a_plan_error() {
         let dir = tempfile::tempdir().unwrap();
         recipe(dir.path(), "os-min", "oci = \"example.test/debian:13\"", &[], "");
@@ -414,14 +447,18 @@ fixes = []
             "{err:?}"
         );
 
-        let dir = tempfile::tempdir().unwrap();
-        recipe(dir.path(), "os-min", "oci = \"example.test/debian:13\"", &[], "");
-        recipe(dir.path(), "a", "oci = \"example.test/debian:13\"", &["os-min"], "");
-        let err = load(dir.path()).unwrap_err();
-        assert!(
-            matches!(&err, BuildError::Plan(m) if m.contains("`catalog` base")),
-            "{err:?}"
-        );
+        // The rest of a root goes on os-min and nothing else.
+        for requires in [&[][..], &["os-min", "b"]] {
+            let dir = tempfile::tempdir().unwrap();
+            recipe(dir.path(), "os-min", "oci = \"example.test/debian:13\"", &[], "");
+            recipe(dir.path(), "b", "catalog = [\"os-min\"]", &["os-min"], "");
+            recipe(dir.path(), "a", "oci = \"example.test/debian:13\"", requires, "");
+            let err = load(dir.path()).unwrap_err();
+            assert!(
+                matches!(&err, BuildError::Plan(m) if m.contains("requires os-min and nothing else")),
+                "{err:?}"
+            );
+        }
 
         let dir = tempfile::tempdir().unwrap();
         recipe(dir.path(), "os-min", "oci = \"example.test/debian:13\"", &[], "");

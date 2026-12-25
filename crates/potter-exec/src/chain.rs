@@ -13,6 +13,7 @@ use potter_catalog::{Arch, Location, Resolution, Verified, fetch_layer, is_php_o
 use potter_plan::{Base, CacheMount, CatalogRef, Chain, CopySource, InputsLayout, Step, Target};
 
 use crate::base::{BaseImage, KnownBases, resolve_base_known};
+use crate::catalog_build::recipe::OS_FULL;
 use crate::error::{BuildError, io};
 use crate::inputs::{InputsSpec, build_inputs};
 use crate::merge::{Below, LayerOpen, read_file};
@@ -108,6 +109,26 @@ impl CatalogCtx {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether `index` splits Debian into `os-min` and `os-full`; before that, `os-min` was all of it.
+pub(crate) fn has_os_full(index: &potter_catalog::Index) -> bool {
+    index.current().any(|e| e.name == OS_FULL)
+}
+
+/// Adds `os-full` to `refs`, unless they name it.
+pub(crate) fn add_os_full(refs: &mut Vec<CatalogRef>) {
+    if !refs.iter().any(|r| r.name == OS_FULL) {
+        refs.push(CatalogRef::new(OS_FULL, None));
+    }
+}
+
+/// Adds `os-full` to `refs` when `chain` has an `apt` step: apt and dpkg are in it. An index from
+/// before the split has them in `os-min`.
+fn give_apt_its_layer(refs: &mut Vec<CatalogRef>, chain: &Chain, index: &potter_catalog::Index) {
+    if chain.steps.iter().any(|s| matches!(s, Step::Apt { .. })) && has_os_full(index) {
+        add_os_full(refs);
     }
 }
 
@@ -517,7 +538,7 @@ pub(crate) enum LoweredBase<'c> {
     /// An image in a registry: an OCI base, or a PHP catalog base's stopgap image.
     Oci { reference: String, digest: Option<String> },
     /// The composite of these catalog layers.
-    Catalog(&'c [CatalogRef]),
+    Catalog(Vec<CatalogRef>),
     /// Where the stage of this name ended.
     Stage(&'c str),
 }
@@ -554,7 +575,7 @@ pub(crate) fn lower_base(
             )
         }
         Base::Catalog { layers } => (
-            LoweredBase::Catalog(layers),
+            LoweredBase::Catalog(layers.clone()),
             chain.steps.iter().map(crate::apt::lower).collect(),
         ),
         Base::Stage { name } => (
@@ -577,7 +598,12 @@ pub fn catalog_arch(platform: &Platform) -> Result<Arch, BuildError> {
 
 /// The composite base of the catalog layers `refs`: resolved against the build's catalog, each
 /// layer fetched into the store, then merged.
-fn catalog_base(ctx: &BuildCtx, refs: &[CatalogRef]) -> Result<(BaseImage, Resolution), BuildError> {
+/// A run base is compressed harder than a build base: it goes into the image.
+fn catalog_base(
+    ctx: &BuildCtx,
+    refs: &[CatalogRef],
+    role: crate::stopgap::Role,
+) -> Result<(BaseImage, Resolution), BuildError> {
     let catalog = ctx
         .catalog
         .ok_or_else(|| BuildError::Infra("the catalog was not loaded".into()))?;
@@ -585,7 +611,7 @@ fn catalog_base(ctx: &BuildCtx, refs: &[CatalogRef]) -> Result<(BaseImage, Resol
     for e in &r.entries {
         fetch_layer(&catalog.verified, e, ctx.store, ctx.auth.clone())?;
     }
-    let base = crate::composite::composite(ctx.store, ctx.home, &r, &ctx.platform)?;
+    let base = crate::composite::composite(ctx.store, ctx.home, &r, &ctx.platform, role)?;
     Ok((base, r))
 }
 
@@ -653,8 +679,11 @@ pub fn run_steps(
             )?;
             ChainState::on(base, reference, None)
         }
-        LoweredBase::Catalog(refs) => {
-            let (base, r) = catalog_base(ctx, refs)?;
+        LoweredBase::Catalog(mut refs) => {
+            if let Some(catalog) = ctx.catalog {
+                give_apt_its_layer(&mut refs, chain, &catalog.verified.index);
+            }
+            let (base, r) = catalog_base(ctx, &refs, role)?;
             ChainState::on(base, format!("potter-catalog@{}", r.index_digest), Some(r))
         }
         // The stage as it ended: its base, its layers (and their records), env, workdir, user
@@ -1841,6 +1870,37 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_with_an_apt_step_gets_os_full_where_there_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = test_catalog(dir.path()).verified.index.clone();
+        let mut split = old.clone();
+        let mut full = split.entries[0].clone();
+        full.name = "os-full".into();
+        split.entries.push(full);
+        let apt = Chain {
+            base: catalog(&[("os-min", None)]),
+            steps: vec![Step::Apt {
+                name: "apt-runtime".into(),
+                packages: vec!["libpq5".into()],
+                snapshot: "20261001T000000Z".into(),
+            }],
+        };
+        let plain = Chain {
+            base: catalog(&[("os-min", None)]),
+            steps: vec![],
+        };
+        let layers = |chain: &Chain, index, first: &[&str]| {
+            let mut refs: Vec<CatalogRef> = first.iter().map(|n| CatalogRef::new(n, None)).collect();
+            give_apt_its_layer(&mut refs, chain, index);
+            refs.iter().map(|r| r.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(layers(&apt, &split, &["os-min"]), ["os-min", "os-full"]);
+        assert_eq!(layers(&apt, &split, &["os-min", "os-full"]), ["os-min", "os-full"]);
+        assert_eq!(layers(&plain, &split, &["os-min"]), ["os-min"]);
+        assert_eq!(layers(&apt, &old, &["os-min"]), ["os-min"], "apt is in the old os-min");
+    }
+
+    #[test]
     fn catalog_refs_resolve_to_a_composite() {
         let dir = tempfile::tempdir().unwrap();
         let cat = test_catalog(&dir.path().join("catalog"));
@@ -1851,7 +1911,7 @@ mod tests {
         assert!(needs_catalog(&chain.base));
         let (base, steps) = lower_base(&chain, crate::stopgap::Role::Build).unwrap();
         assert!(
-            matches!(base, LoweredBase::Catalog(refs) if refs.len() == 2),
+            matches!(&base, LoweredBase::Catalog(refs) if refs.len() == 2),
             "{base:?}"
         );
         assert!(steps.is_empty(), "no prelude steps: {steps:?}");

@@ -15,6 +15,10 @@ use crate::{DetectError, ProviderId};
 
 pub(crate) const APP: &str = "/app";
 
+/// The user detected apps run as: os-min's `nonroot`. By number, so that Kubernetes can check
+/// `runAsNonRoot`, and so that it works on a base without the passwd entry.
+pub const NONROOT: &str = "65532:65532";
+
 pub(crate) fn inputs(name: &str, include: Vec<String>) -> Step {
     Step::Inputs {
         name: name.into(),

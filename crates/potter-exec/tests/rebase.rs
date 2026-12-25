@@ -466,7 +466,7 @@ fn sonames_the_app_bundles_are_not_refused() {
 
     let new = [entry(3, "os-min", "13", "debian-13", &["libc.so.6", "libssl.so.3"])];
     let check = check_catalog(&index(&old, &new), &c, &resolution(&new), &kept);
-    assert!(check.refused().is_none(), "{check:?}");
+    assert!(check.refused().is_none(), "{:?}", check.verdicts);
     // Without the bundled library counted, the same rebase would be refused.
     let check = check_catalog(&index(&old, &new), &c, &resolution(&new), &BTreeSet::new());
     assert!(
@@ -705,4 +705,32 @@ fn an_unreadable_run_base_record_is_an_infrastructure_failure() {
     let err = recorded(&store, "potter/app:latest").unwrap_err();
     assert_eq!(err.exit_code(), 4, "{err}");
     assert!(err.to_string().contains("the run base"), "{err}");
+}
+
+#[test]
+fn a_rebase_across_the_debian_split_keeps_apt_and_bash() {
+    let names = |index: &Index, recorded: &RecordedCatalog| {
+        let refs = potter_exec::rebase::catalog_refs(index, recorded).unwrap();
+        refs.iter().map(|r| r.name.clone()).collect::<Vec<_>>()
+    };
+    let whole = [entry(
+        1,
+        "os-min",
+        "13",
+        "debian-13",
+        &["libapt-pkg.so.7.0", "libc.so.6"],
+    )];
+    let split = [
+        entry(2, "os-min", "13", "debian-13", &["libc.so.6"]),
+        entry(3, "os-full", "13", "debian-13", &["libapt-pkg.so.7.0"]),
+    ];
+    let now = index(&whole, &split);
+    let recorded = on(&whole, Some(&["libc.so.6"]));
+    assert_eq!(names(&now, &recorded), ["os-min", "os-full"], "from the whole os-min");
+    assert_eq!(names(&index(&whole, &[]), &recorded), ["os-min"], "no split yet");
+    assert_eq!(names(&now, &on(&split[..1], None)), ["os-min"], "from the small os-min");
+    assert_eq!(names(&now, &on(&split, None)), ["os-min", "os-full"]);
+
+    let check = potter_exec::rebase::check_catalog(&now, &recorded, &resolution(&split), &BTreeSet::new());
+    assert!(check.refused().is_none(), "{:?}", check.verdicts);
 }

@@ -8,14 +8,18 @@ every smoke test, and writes a signed OCI layout.
 
 | Layer | Builds on | What it installs |
 |---|---|---|
-| `os-min` | `debian:trixie-slim` (index digest) | shared libraries, CA certificates, tzdata from snapshot.debian.org |
-| `build-tools` | os-min | compilers and -dev headers (apt, same snapshot) |
-| `node`, `bun`, `deno`, `go`, `rust`, `uv` | os-min (bun, deno: + build-tools to unzip) | upstream Linux builds |
-| `python`, `ruby` | os-min + build-tools | compiled from source into `/usr/local` |
-| `poetry`, `pipenv` | os-min + python | a venv in `/usr/local/lib/<tool>` from hashed wheels |
-| `static-server` | os-min | busybox httpd from Debian's busybox-static, unpacked |
+| `os-min` | `debian:trixie-slim` (index digest) | shared libraries, CA certificates, tzdata, dash, busybox from snapshot.debian.org, and the user `nonroot` |
+| `os-full` | the same image and packages | what os-min leaves out: apt, dpkg, bash, coreutils, perl |
+| `build-tools` | os-min + os-full | compilers and -dev headers (apt, same snapshot) |
+| `node`, `bun`, `deno`, `go`, `rust`, `uv` | os-min + os-full (node, bun, deno: + build-tools to strip or unzip) | upstream Linux builds |
+| `python`, `ruby` | os-min + os-full + build-tools | compiled from source into `/usr/local` |
+| `poetry`, `pipenv` | os-min + os-full + python | a venv in `/usr/local/lib/<tool>` from hashed wheels |
+| `static-server` | os-min + os-full | busybox httpd from Debian's busybox-static, unpacked |
 
-Only os-min and build-tools hold Debian packages. Every other layer installs under `/usr/local`
+os-min is in every image, so it holds only what apps need at run time; a recipe's shell steps may
+use os-full, and what the recipe installs must run without it (the smoke test runs on os-min).
+
+Only os-min, os-full and build-tools hold Debian packages. Every other layer installs under `/usr/local`
 and leaves no dpkg state, and no recipe may delete a file of the layers it builds on.
 
 ## Bumping a pin
@@ -31,9 +35,10 @@ Every download is pinned by URL and SHA-256, one per architecture, picked with
    check the version, so a mismatch fails the build.
 3. poetry and pipenv: change `requirements.in` and regenerate `requirements.txt` with the command
    in their `potter.toml`.
-4. Debian: the `debian:trixie-slim` digest and the snapshot date are in `os-min/potter.toml`; the
-   same date is in `build-tools/potter.toml` and `static-server/potter.toml`. Bump them together,
-   and `version` of os-min and build-tools to the point release (`/etc/debian_version`).
+4. Debian: the `debian:trixie-slim` digest and the snapshot date are in `os-min/potter.toml` and
+   `os-full/potter.toml`, whose `packages` steps are the same; the same date is in
+   `build-tools/potter.toml` and `static-server/potter.toml`. Bump them together, and `version` of
+   os-min, os-full and build-tools to the point release (`/etc/debian_version`).
 
 A changed layer gets a new digest and supersedes its current entry; unchanged layers keep theirs.
 Changing os-min changes every layer's ABI metadata, so everything supersedes.

@@ -4,7 +4,7 @@
 provider = "none"
 
 [target.deno.base]
-catalog = ["os-min", "build-tools"]
+catalog = ["os-min", "os-full", "build-tools"]
 
 [target.deno.steps.install]
 run = '''

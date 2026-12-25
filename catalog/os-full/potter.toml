@@ -1,0 +1,48 @@
+# os-full: the rest of Debian on top of os-min: apt, dpkg, bash, coreutils, perl and everything
+# else os-min's `slim` step drops. Build chains get it through build-tools, and a chain with an
+# `apt` step gets it by itself; an image without one never holds it.
+#
+# It builds the whole root os-min starts from, with the same `packages` step (change both
+# together), and the catalog driver keeps only what os-min does not already hold.
+[target.os-full]
+provider = "none"
+
+[target.os-full.base]
+oci = "docker.io/library/debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4"
+
+[target.os-full.steps.packages]
+run = '''
+set -eu
+snapshot=20261030T000000Z
+rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
+cat > /etc/apt/sources.list.d/snapshot.sources <<EOF
+Types: deb
+URIs: http://snapshot.debian.org/archive/debian/$snapshot/
+Suites: trixie trixie-updates
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb
+URIs: http://snapshot.debian.org/archive/debian-security/$snapshot/
+Suites: trixie-security
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+EOF
+apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=3 update
+DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 upgrade -y
+DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+  ca-certificates tzdata libssl3t64 zlib1g libffi8 libyaml-0-2 libgmp10 libreadline8t64 \
+  libsqlite3-0 libbz2-1.0 liblzma5 libncursesw6 libatomic1 busybox debian-archive-keyring
+# The user potter's images run as. Numeric ids, so Kubernetes' runAsNonRoot can check them.
+echo 'nonroot:x:65532:65532:nonroot:/home/nonroot:/usr/sbin/nologin' >> /etc/passwd
+echo 'nonroot:x:65532:' >> /etc/group
+mkdir -m 700 /home/nonroot
+chown 65532:65532 /home/nonroot
+apt-get clean
+rm -rf /etc/apt/sources.list.d/* /var/lib/apt/lists/* /var/cache/apt/* \
+  /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache \
+  /var/cache/debconf/* /var/lib/apt/extended_states /var/lib/dpkg/*-old
+'''
+
+[target.os-full.process.sh]
+cmd = ["/bin/bash"]

@@ -106,6 +106,19 @@ expression: "render(\"monorepo-targets\")"
             "network": true,
             "cache_mounts": [],
             "secrets": []
+          },
+          {
+            "kind": "run",
+            "name": "image-permissions",
+            "command": {
+              "shell": "mkdir -p /app/.next && chown -R 65532:65532 /app/.next && find /app \\( -type d ! -perm -005 -o -type f ! -perm -004 \\) -exec chmod a+rX {} +"
+            },
+            "env": {},
+            "workdir": "/",
+            "user": "root",
+            "network": false,
+            "cache_mounts": [],
+            "secrets": []
           }
         ]
       },
@@ -127,7 +140,10 @@ expression: "render(\"monorepo-targets\")"
           {
             "path": "/app",
             "dest": "/app",
-            "exclude": []
+            "exclude": [
+              ".next/cache/webpack",
+              ".next/cache/turbopack"
+            ]
           }
         ],
         "files": [],
@@ -137,7 +153,7 @@ expression: "render(\"monorepo-targets\")"
             "PORT": "3000"
           },
           "workdir": "/app",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 3000
         },
@@ -276,7 +292,7 @@ expression: "render(\"monorepo-targets\")"
             "PORT": "8080"
           },
           "workdir": "/out",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 8080
         },
@@ -300,7 +316,9 @@ frontend node.package_manager = npm [detected: package-lock.json is present]
 frontend runtime.node = 26 [default]
 frontend port = 3000 [default]
 frontend process.web = start script [detected: package.json scripts.start]
+frontend image.user = 65532:65532 [default]
 backend provider = go [detected: go.mod]
 backend runtime.go = 1.27 [detected: go.mod go 1.26.4 (minimum)]
 backend process.web = /out/app [detected: main.go is package main]
 backend port = 8080 [default]
+backend image.user = 65532:65532 [default]

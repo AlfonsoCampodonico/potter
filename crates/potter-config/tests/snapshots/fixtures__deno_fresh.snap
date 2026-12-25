@@ -84,6 +84,19 @@ expression: "render(\"deno-fresh\")"
             "network": true,
             "cache_mounts": [],
             "secrets": []
+          },
+          {
+            "kind": "run",
+            "name": "image-permissions",
+            "command": {
+              "shell": "mkdir -p /app/.deno && chown -R 65532:65532 /app/.deno && find /app \\( -type d ! -perm -005 -o -type f ! -perm -004 \\) -exec chmod a+rX {} +"
+            },
+            "env": {},
+            "workdir": "/",
+            "user": "root",
+            "network": false,
+            "cache_mounts": [],
+            "secrets": []
           }
         ]
       },
@@ -115,7 +128,7 @@ expression: "render(\"deno-fresh\")"
             "PORT": "3000"
           },
           "workdir": "/app",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 3000
         },
@@ -140,3 +153,4 @@ app provider = deno [detected: deno.jsonc]
 app runtime.deno = 2 [default]
 app port = 3000 [default]
 app process.web = deno task start [detected: deno.jsonc tasks.start]
+app image.user = 65532:65532 [default]

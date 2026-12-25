@@ -3,7 +3,7 @@
 provider = "none"
 
 [target.go.base]
-catalog = ["os-min"]
+catalog = ["os-min", "os-full"]
 
 [target.go.steps.install]
 run = '''

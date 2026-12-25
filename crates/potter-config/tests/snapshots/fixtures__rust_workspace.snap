@@ -127,7 +127,7 @@ expression: "render(\"rust-workspace\")"
             "PORT": "8080"
           },
           "workdir": "/out",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 8080
         },
@@ -156,3 +156,4 @@ app provider = rust [detected: Cargo.toml]
 app runtime.rust = 1.99 [default]
 app process.web = /out/api [detected: binary target api]
 app port = 8080 [default]
+app image.user = 65532:65532 [default]

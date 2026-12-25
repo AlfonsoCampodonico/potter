@@ -16,7 +16,8 @@ use crate::assemble::{
     ANN_CATALOG_CONSTRAINTS, ANN_CATALOG_INDEX, ANN_CATALOG_LAYERS, ANN_CHAIN, ANN_MAX_LAYERS, ANN_RUN_CHAIN,
     ANN_SONAMES_NEEDED, RunBase, layer_plan,
 };
-use crate::chain::{BuildCtx, CatalogCtx, catalog_arch, needs_catalog, run_steps};
+use crate::catalog_build::recipe::{OS_FULL, OS_MIN};
+use crate::chain::{BuildCtx, CatalogCtx, add_os_full, catalog_arch, has_os_full, needs_catalog, run_steps};
 use crate::error::{BuildError, RefusedBy, io};
 use crate::sonames::Caps;
 
@@ -283,6 +284,20 @@ fn constraint_refs(constraints: &[String]) -> Result<Vec<CatalogRef>, BuildError
         .collect()
 }
 
+/// The refs a catalog image's run base resolves from again: its constraints, and `os-full` when
+/// the image is on it, or on an `os-min` from before the split, which held apt, bash and
+/// everything else: a rebase takes nothing away.
+pub fn catalog_refs(index: &Index, recorded: &RecordedCatalog) -> Result<Vec<CatalogRef>, BuildError> {
+    let mut refs = constraint_refs(&recorded.constraints)?;
+    let had = recorded.layers.iter().filter_map(|d| index.by_digest(d)).any(|e| {
+        e.name == OS_FULL || (e.name == OS_MIN && e.provides_sonames.iter().any(|s| s.starts_with("libapt-pkg.so")))
+    });
+    if had && has_os_full(index) {
+        add_os_full(&mut refs);
+    }
+    Ok(refs)
+}
+
 /// The run chain a rebase re-runs for `recorded`:
 /// - a catalog image: its recorded constraints, resolved against the catalog again;
 /// - an image whose non-PHP catalog base was lowered through the stopgap before P3 (it records no
@@ -391,7 +406,8 @@ pub fn check_catalog(
         }
     }
     for n in &new.entries {
-        if !old_names.is_empty() && !old_names.contains(n.name.as_str()) {
+        // os-full was part of os-min before it was a layer.
+        if !old_names.is_empty() && !old_names.contains(n.name.as_str()) && n.name != OS_FULL {
             line.push(format!("{} {} joins the run base", n.name, n.line));
         }
     }
@@ -452,7 +468,7 @@ pub fn check(
     recorded: &RecordedCatalog,
     platform: &Platform,
 ) -> Result<(Resolution, CatalogCheck), BuildError> {
-    let refs = constraint_refs(&recorded.constraints)?;
+    let refs = catalog_refs(&catalog.verified.index, recorded)?;
     let new = potter_catalog::resolve(&catalog.verified, &refs, catalog_arch(platform)?)?;
     let kept = kept_sonames(store, recorded)?;
     let check = check_catalog(&catalog.verified.index, recorded, &new, &kept);
@@ -587,7 +603,7 @@ pub fn rebase_onto(
 /// cache), then [`rebase_onto`].
 pub fn rebase(ctx: &mut BuildCtx, req: &Request) -> Result<Rebased, BuildError> {
     let recorded = recorded(ctx.store, req.image)?;
-    let chain = rebase_chain(&recorded, req.base)?;
+    let mut chain = rebase_chain(&recorded, req.base)?;
     // The line and ABI gates refuse before any step runs. The soname gate waits for the runtime
     // steps, whose new layers are part of the new run base.
     let catalog = match &recorded.catalog {
@@ -601,6 +617,9 @@ pub fn rebase(ctx: &mut BuildCtx, req: &Request) -> Result<Rebased, BuildError> 
             if let Some(refused) = early.refused() {
                 return Err(refused);
             }
+            chain.base = Base::Catalog {
+                layers: catalog_refs(&catalog.verified.index, c)?,
+            };
             Some((c, catalog, new))
         }
         None => None,

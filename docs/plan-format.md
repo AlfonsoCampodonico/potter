@@ -84,6 +84,8 @@ serialise and hash as before.
 | `[target.<name>]` `export` | Extra paths in the image: relative to the target root (copied under the image workdir, e.g. `/out/data` for Go/Rust) or absolute. Explicit plans default to `/app`. |
 | `[target.<name>.base]` `catalog`/`oci`, `run_catalog`/`run_oci` | Explicit plans only. |
 | `[target.<name>.image]` `max_layers` | The most layers the image may have: 3-128, default 10. Over it, the bottom layers merge into one composite, the base's first, never across the run base's top. `potter build --max-layers` overrides it for every target. Above 13 (Firecracker on x86_64), potter warns. See [layer-budget.md](layer-budget.md). |
+| `[target.<name>.image]` `user` | The user the image runs as, a name or an id, optionally with `:group`. Detected targets default to `65532:65532`, PHP and ports below 1024 to `root`, explicit plans to `root`. |
+| `[target.<name>.image]` `writable` | Paths in the image that belong to that user, relative to the workdir or absolute, on top of those the framework writes. Created when missing. An `image-permissions` step at the end of the build sets them, and makes the other files readable by all. |
 | `discover` (top level) | `false` turns off zero-config monorepo targets (directories with their own manifest when the root has none). Declared `[target.*]` entries otherwise merge over discovered ones. |
 | `[apt]` `build`, `runtime`, `snapshot` | Debian packages from a pinned snapshot.debian.org date. |
 

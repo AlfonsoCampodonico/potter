@@ -97,6 +97,8 @@ The image is written to the kiln store (`$KILN_HOME`) and tagged `potter/<target
 - **Layer budget.** Every layer is a virtio-blk disk in the microVM, so an image has at most
   `max_layers` layers (default 10, range 3-128). Over the budget, the base image's layers merge into
   one composite first, then the lowest step layers. See [docs/layer-budget.md](docs/layer-budget.md).
+- **Image user.** Detected apps run as `nonroot` (65532:65532) and read their files, which belong to
+  root, except PHP, whose nginx and php-fpm start as root. See [Image user](#image-user).
 
 ## Architecture
 
@@ -249,6 +251,30 @@ Set the budget with `[target.<name>.image] max_layers` or `--max-layers` (3-128)
 ceiling is the VMM's device count: 13 layers for Firecracker on x86_64 with a network (potter warns
 above it), 26 for Cloud Hypervisor, 88 for Firecracker on aarch64. potter steers kiln's own squash
 and refuses the image (exit 4) if kiln merges a different number of layers than chosen.
+
+### Image user
+
+A detected app runs as `65532:65532` (`nonroot`, with the home `/home/nonroot`), by number so that
+Kubernetes accepts it under `runAsNonRoot`. Its files belong to root and it can only read them, apart
+from what its framework writes: Next.js `.next`, Rails `db`, `log`, `storage` and `tmp`, Deno
+`.deno`. An app that writes elsewhere in its own directory, for example a SQLite file or uploads,
+names the paths in `potter.toml`:
+
+```toml
+[target.app.image]
+writable = ["data"]    # in the image, relative to its workdir, or absolute; created when missing
+user = "1000:1000"     # another user; "root" for how images were before
+```
+
+- PHP and Laravel images run as root: nginx and php-fpm start as root and run their workers as
+  `www-data`.
+- A target whose port is below 1024 runs as root unless `user` says otherwise.
+- Explicit plans (`provider = "none"`) run as root unless they set `user`. Dockerfile targets run as
+  the Dockerfile says.
+
+`potter plan --explain` shows the user and where it came from. The image has a small Debian: `sh` is
+dash, the usual tools are busybox's, and there is no bash or apt. An explicit plan that needs those
+in its image adds `os-full` to `run_catalog`.
 
 ### Cache and supply chain
 

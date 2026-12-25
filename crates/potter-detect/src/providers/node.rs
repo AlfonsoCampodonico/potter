@@ -53,12 +53,14 @@ impl Provider for NodeProvider {
             steps.push(run("prune", prune, &[], &[]));
         }
         let port = port(opts, 3000, &mut d);
-        let mut config = ImageConfig::new("/app", "root");
+        let mut config = ImageConfig::new("/app", NONROOT);
         config.port = Some(port);
         config.env.insert("PORT".into(), port.to_string());
         config.env.insert("NODE_ENV".into(), "production".into());
 
-        let (exports, web) = if pkg.dep("next") && next_standalone(repo)? {
+        // Next.js writes its image cache and regenerated pages under `.next`.
+        let writable = if pkg.dep("next") { vec![".next".into()] } else { vec![] };
+        let (mut exports, web) = if pkg.dep("next") && next_standalone(repo)? {
             d.push(Decision::detected(
                 "process.web",
                 "next standalone",
@@ -103,6 +105,12 @@ impl Provider for NodeProvider {
             });
         };
 
+        if pkg.dep("next") {
+            // The build's own caches, of no use at run time.
+            for e in exports.iter_mut().filter(|e| e.path == "/app") {
+                e.exclude = vec![".next/cache/webpack".into(), ".next/cache/turbopack".into()];
+            }
+        }
         let run_layers = vec![cref("os-min", None), cref("node", Some(node.version))];
         let build_layers = vec![
             cref("os-min", None),
@@ -122,6 +130,7 @@ impl Provider for NodeProvider {
         Ok(Detection {
             target: new_target(target, ProviderId::Node, build_layers, steps, image),
             decisions: d,
+            writable,
         })
     }
 }

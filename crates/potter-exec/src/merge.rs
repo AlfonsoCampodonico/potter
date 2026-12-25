@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
 use kiln_oci::Descriptor;
-use kiln_store::Store;
+use kiln_store::{Digest, Hasher, Store};
 use potter_plan::Export;
 
 use crate::error::{BuildError, io};
@@ -244,6 +244,80 @@ pub fn export_layer<W: Write>(
 ) -> Result<(W, ExportSummary), BuildError> {
     let map = merged(layers)?;
     export_from(layers, &map, spec, None, None, None, out)
+}
+
+/// [`export_layer`], without what the merged view of `below` already holds: a file, symlink or
+/// fifo with the same content and metadata at the same path.
+pub fn export_layer_above<W: Write>(
+    layers: &[LayerOpen],
+    below: &[LayerOpen],
+    spec: &ExportSpec,
+    out: W,
+) -> Result<(W, ExportSummary), BuildError> {
+    let mut map = merged(layers)?;
+    let under = merged(below)?;
+    // The same apart from where the data is, which for files of one size is left to compare.
+    let mut same = Vec::new();
+    let mut files = Vec::new();
+    for (path, n) in &map {
+        let Some(u) = under.get(path) else { continue };
+        if (n.mode, n.uid, n.gid, &n.xattrs) != (u.mode, u.uid, u.gid, &u.xattrs) {
+            continue;
+        }
+        match (&n.kind, &u.kind) {
+            (Kind::Dir, _) => {}
+            (
+                Kind::File { layer, index, size },
+                Kind::File {
+                    layer: ul,
+                    index: ui,
+                    size: us,
+                },
+            ) if size == us => files.push((path.clone(), (*layer, *index), (*ul, *ui))),
+            (a, b) if a == b => same.push(path.clone()),
+            _ => {}
+        }
+    }
+    let ours = hashes(layers, &files.iter().map(|(_, id, _)| *id).collect())?;
+    let theirs = hashes(below, &files.iter().map(|(_, _, id)| *id).collect())?;
+    same.extend(
+        files
+            .into_iter()
+            .filter(|(_, a, b)| ours[a] == theirs[b])
+            .map(|(path, ..)| path),
+    );
+    for path in same {
+        map.remove(&path);
+    }
+    export_from(layers, &map, spec, None, None, None, out)
+}
+
+/// The digests of the data of `wanted` (layer, index) entries.
+fn hashes(
+    layers: &[LayerOpen],
+    wanted: &BTreeSet<(usize, usize)>,
+) -> Result<BTreeMap<(usize, usize), Digest>, BuildError> {
+    let mut out = BTreeMap::new();
+    let by_layer: BTreeMap<usize, usize> = wanted.iter().copied().collect();
+    for (li, last) in by_layer {
+        let mut archive = tar::Archive::new(layers[li].open()?);
+        for (index, entry) in archive.entries().map_err(hostile)?.enumerate().take(last + 1) {
+            let mut entry = entry.map_err(hostile)?;
+            if wanted.contains(&(li, index)) {
+                let mut hasher = Hasher::new();
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = entry.read(&mut buf).map_err(hostile)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                out.insert((li, index), hasher.finish());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// What a `copy_from` step copies (spec §9.6 step 2).
@@ -858,6 +932,48 @@ mod tests {
         l1.whiteout("app/a").file("app/d/new", b"n", &o).opaque("app/d");
         let out = export(&[layer(l0.finish()), layer(l1.finish())], &[("/app", "/app", &[])]);
         assert_eq!(paths(&out), ["app", "app/b", "app/d", "app/d/new"]);
+    }
+
+    #[test]
+    fn a_layer_above_another_leaves_out_what_that_one_holds() {
+        let o = Opts::default();
+        let mut whole = TarBuilder::new();
+        whole
+            .dir("bin", &o)
+            .file("bin/same", b"same", &o)
+            .file("bin/data", b"new!", &o)
+            .file("bin/mode", b"mode", &o.clone().mode(0o700))
+            .file("bin/more", b"more", &o)
+            .symlink("bin/link", "same", &o)
+            .symlink("bin/moved", "same", &o);
+        let mut part = TarBuilder::new();
+        part.dir("bin", &o)
+            .file("bin/same", b"same", &o)
+            .file("bin/data", b"old!", &o)
+            .file("bin/mode", b"mode", &o)
+            .symlink("bin/link", "same", &o)
+            .symlink("bin/moved", "data", &o);
+        let exports = [Export {
+            path: "/".into(),
+            dest: "/".into(),
+            exclude: vec![],
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let spec = ExportSpec {
+            exports: &exports,
+            epoch: 0,
+            spill_dir: dir.path(),
+        };
+        let (bytes, _) =
+            export_layer_above(&[layer(whole.finish())], &[layer(part.finish())], &spec, Vec::new()).unwrap();
+        let mut names: Vec<String> = ::tar::Archive::new(bytes.as_slice())
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().display().to_string())
+            .filter(|p| p.starts_with("bin/"))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["bin/data", "bin/mode", "bin/more", "bin/moved"]);
     }
 
     #[test]

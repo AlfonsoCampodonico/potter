@@ -100,7 +100,7 @@ impl Provider for GoProvider {
             ));
         }
         let port = port(opts, 8080, &mut d);
-        let mut config = ImageConfig::new("/out", "root");
+        let mut config = ImageConfig::new("/out", NONROOT);
         config.port = Some(port);
         config.env.insert("PORT".into(), port.to_string());
         let mut image = empty_image(vec![cref("os-min", None)], config);
@@ -125,6 +125,7 @@ impl Provider for GoProvider {
         Ok(Detection {
             target: new_target(target, ProviderId::Go, layers, steps, image),
             decisions: d,
+            writable: vec![],
         })
     }
 }

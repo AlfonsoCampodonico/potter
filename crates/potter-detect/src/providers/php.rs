@@ -384,6 +384,7 @@ pub(crate) fn build_php(
         }
     };
 
+    // nginx and php-fpm start as root and run their workers as www-data.
     let mut config = ImageConfig::new("/app", "root");
     config.env.insert("PHP_FPM_MAX_CHILDREN".into(), "16".into());
     config.port = Some(port);
@@ -415,5 +416,6 @@ pub(crate) fn build_php(
     Ok(Detection {
         target: new_target(name, provider, build_layers, steps, image),
         decisions,
+        writable: vec![],
     })
 }

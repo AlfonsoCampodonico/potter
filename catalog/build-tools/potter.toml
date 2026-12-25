@@ -16,7 +16,7 @@ build = [
 provider = "none"
 
 [target.build-tools.base]
-catalog = ["os-min"]
+catalog = ["os-min", "os-full"]
 
 [target.build-tools.process.sh]
 cmd = ["/bin/sh"]

@@ -89,6 +89,19 @@ expression: "render(\"bun\")"
             "network": true,
             "cache_mounts": [],
             "secrets": []
+          },
+          {
+            "kind": "run",
+            "name": "image-permissions",
+            "command": {
+              "shell": "find /app \\( -type d ! -perm -005 -o -type f ! -perm -004 \\) -exec chmod a+rX {} +"
+            },
+            "env": {},
+            "workdir": "/",
+            "user": "root",
+            "network": false,
+            "cache_mounts": [],
+            "secrets": []
           }
         ]
       },
@@ -120,7 +133,7 @@ expression: "render(\"bun\")"
             "PORT": "3000"
           },
           "workdir": "/app",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 3000
         },
@@ -146,3 +159,4 @@ app node.package_manager = bun [detected: bun.lock is present]
 app runtime.bun = 1 [default]
 app process.web = start script [detected: package.json scripts.start]
 app port = 3000 [default]
+app image.user = 65532:65532 [default]

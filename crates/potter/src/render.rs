@@ -71,6 +71,7 @@ pub fn plan(p: &PlannedRepo) -> String {
         if let Some(port) = t.image.config.port {
             writeln!(s, "  port: {port}").unwrap();
         }
+        writeln!(s, "  user: {}", t.image.config.user).unwrap();
         if let Some(n) = t.image.max_layers {
             writeln!(s, "  max layers: {n}").unwrap();
         }

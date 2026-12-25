@@ -167,6 +167,13 @@ fn run_in(ctx: &Ctx, image: &str, process: &[String], script: &str) -> (bool, Ve
     (outcome.status.success() && !outcome.timed_out, lines)
 }
 
+/// Fails unless the process is os-min's `nonroot`, with a home to write to and an app it can't.
+const NONROOT: &str = r#"
+[ "$(id -un):$(id -u):$(id -g)" = nonroot:65532:65532 ] || { echo "runs as $(id)"; exit 1; }
+[ -w /home/nonroot ] || { echo "/home/nonroot is not writable"; exit 1; }
+if [ -w "$PWD" ] || [ -w /usr/bin ]; then echo "$PWD or /usr/bin is writable"; exit 1; fi
+"#;
+
 /// Starts the image's `web` process and waits until a socket listens on the image's port, read
 /// from /proc/net/tcp{,6} (no client needed in the image); then stops it.
 const LISTENS: &str = r#"
@@ -200,10 +207,13 @@ fn serves(name: &str) {
     let Some(ctx) = Ctx::new() else { return };
     let repo = fixture(name);
     build(&ctx, repo.path(), &catalog);
-    let (manifest, _) = source_manifest(&ctx, "potter/app:latest");
+    let (manifest, process) = source_manifest(&ctx, "potter/app:latest");
+    assert_eq!(process.user.as_deref(), Some("65532:65532"), "{name} runs as nonroot");
+    let size: u64 = manifest.layers.iter().map(|l| l.size).sum();
+    println!("{name}: {:.1} MB compressed", size as f64 / 1e6);
     let web: Vec<String> = serde_json::from_str(&annotation(&manifest, "dev.potter.process.web")).unwrap();
     let port = annotation(&manifest, "dev.potter.port");
-    let script = format!("POTTER_E2E_PORT={port}\n{LISTENS}");
+    let script = format!("POTTER_E2E_PORT={port}\n{NONROOT}\n{LISTENS}");
     let (ok, lines) = run_in(&ctx, "potter/app:latest", &web, &script);
     assert!(ok, "{name}: {web:?} did not listen on {port}:\n{}", lines.join("\n"));
     assert!(lines.iter().any(|l| l == &format!("listening on {port}")), "{lines:?}");

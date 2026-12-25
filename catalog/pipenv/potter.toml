@@ -9,7 +9,7 @@
 provider = "none"
 
 [target.pipenv.base]
-catalog = ["os-min", "python@3.15"]
+catalog = ["os-min", "os-full", "python@3.15"]
 
 [target.pipenv.steps.install]
 run = '''

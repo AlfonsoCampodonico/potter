@@ -71,8 +71,8 @@ A rebase:
    `--catalog-index` pins. A layer some newer entry supersedes is replaced by it.
 2. Runs the line and ABI gates. A refusal stops the rebase before any layer is fetched or any step
    runs, and it exits 2:
-   - `line`: a layer changes its line, leaves the run base or joins it, or the index no longer
-     lists a layer the image is on;
+   - `line`: a layer changes its line, leaves the run base or joins it (`os-full` may join),
+     or the index no longer lists a layer the image is on;
    - `abi`: a layer changes any ABI value (the refusal names the key, the old and the new value).
 3. Builds the new composite and re-runs the runtime steps on it.
 4. Runs the `sonames` gate before anything is tagged, also exiting 2 on refusal. The gate refuses

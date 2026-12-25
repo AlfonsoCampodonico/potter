@@ -175,7 +175,7 @@ impl Provider for PythonProvider {
             }
         }
 
-        let mut config = ImageConfig::new("/app", "root");
+        let mut config = ImageConfig::new("/app", NONROOT);
         config.port = Some(port);
         config.env.insert("PORT".into(), port.to_string());
         config.env.insert("PYTHONUNBUFFERED".into(), "1".into());
@@ -204,6 +204,7 @@ impl Provider for PythonProvider {
         Ok(Detection {
             target: new_target(target, ProviderId::Python, build_layers, steps, image),
             decisions: d,
+            writable: vec![],
         })
     }
 }
