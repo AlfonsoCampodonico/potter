@@ -63,12 +63,35 @@ impl Daemon {
         Daemon { child, url, dir }
     }
 
+    /// [`Daemon::start`] with HTTPS; its certificate is its own CA, which the clients are given.
+    fn start_tls(flags: &[&str]) -> Self {
+        let certs = tempfile::tempdir().unwrap();
+        let (cert, key) = (certs.path().join("tls.crt"), certs.path().join("tls.key"));
+        let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+        std::fs::write(&cert, made.cert.pem()).unwrap();
+        std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
+        let tls = [
+            format!("--tls-cert={}", cert.display()),
+            format!("--tls-key={}", key.display()),
+        ];
+        let flags: Vec<&str> = tls.iter().map(String::as_str).chain(flags.iter().copied()).collect();
+        let d = Daemon::start(&flags);
+        assert!(d.url.starts_with("https://"), "{}", d.url);
+        std::fs::copy(&cert, d.ca()).unwrap();
+        d
+    }
+
+    fn ca(&self) -> std::path::PathBuf {
+        self.dir.path().join("ca.crt")
+    }
+
     fn client(&self, token: &str, context: &Path, flags: &[&str]) -> Command {
         let mut c = Command::new(POTTER);
-        c.args(["build", "--remote", &self.url])
-            .args(flags)
-            .arg(context)
-            .env("POTTER_TOKEN", token);
+        c.args(["build", "--remote", &self.url]);
+        if self.ca().exists() {
+            c.arg("--remote-ca").arg(self.ca());
+        }
+        c.args(flags).arg(context).env("POTTER_TOKEN", token);
         c
     }
 
@@ -176,9 +199,18 @@ fn a_failed_build_gives_its_own_exit_code() {
 #[test]
 fn a_client_that_leaves_ends_its_build_and_frees_its_slot() {
     let Some(_ctx) = support::Ctx::new() else { return };
+    leaves(Daemon::start(&["--max-builds=1"]), "98765");
+}
+
+#[test]
+fn a_client_that_leaves_over_tls_does_too() {
+    let Some(_ctx) = support::Ctx::new() else { return };
+    leaves(Daemon::start_tls(&["--max-builds=1"]), "98764");
+}
+
+fn leaves(d: Daemon, secs: &str) {
     let (reg, _dir, base) = support::serve_busybox();
-    let d = Daemon::start(&["--max-builds=1"]);
-    let marker = format!("98765.{}", std::process::id());
+    let marker = format!("{secs}.{}", std::process::id());
     let slow = context(&format!("FROM {base}\nRUN sleep {marker}\n"));
     let quick = context(&format!("FROM {base}\nRUN echo ok\n"));
     let output = format!("--output=registry={}/out/app:1", reg.host());
@@ -275,6 +307,185 @@ fn requests_are_refused_before_anything_runs() {
         .output()
         .unwrap();
     assert!(text(&out).contains("onnection refused"), "{}", text(&out));
+}
+
+/// The files of a tar, by path.
+fn files(tar: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for e in tar::Archive::new(tar).entries().unwrap() {
+        let mut e = e.unwrap();
+        let mut data = Vec::new();
+        e.read_to_end(&mut data).unwrap();
+        out.insert(e.path().unwrap().display().to_string(), data);
+    }
+    out
+}
+
+#[test]
+fn the_image_comes_back_to_the_client_over_tls() {
+    let Some(_ctx) = support::Ctx::new() else { return };
+    let (reg, _dir, base) = support::serve_busybox();
+    let d = Daemon::start_tls(&[]);
+    let ctx = context(&format!("FROM {base}\nRUN echo hi > /hi\n"));
+    let file = ctx.path().join("Dockerfile");
+    let out = tempfile::tempdir().unwrap();
+    let archive = format!("--output=oci-archive={}", out.path().join("app.tar").display());
+    let layout = format!("--output=oci-layout={}", out.path().join("layout").display());
+    let push = format!("--output=registry={}/out/app:1", reg.host());
+    let named = ["-f", file.to_str().unwrap(), "--tag=acme/app:1"];
+
+    let mut all = d.client("token-a", ctx.path(), &named);
+    let all = all
+        .args([&archive, &layout, &push, "--progress=json"])
+        .output()
+        .unwrap();
+    assert!(all.status.success(), "{}", text(&all));
+    let events: Vec<serde_json::Value> = String::from_utf8_lossy(&all.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let of = |kind: &str| events.iter().filter(|e| e["event"] == kind).collect::<Vec<_>>();
+    // Where the client wrote it, not where the server did.
+    let to: Vec<&str> = of("written").iter().map(|e| e["to"].as_str().unwrap()).collect();
+    assert_eq!(
+        to,
+        [
+            out.path().join("layout").to_str().unwrap(),
+            out.path().join("app.tar").to_str().unwrap()
+        ]
+    );
+    assert_eq!(of("written")[0]["target"], "app");
+    assert_eq!(of("written")[0]["digest"], of("published")[0]["digest"]);
+    assert!(of("image").is_empty());
+
+    let tar = std::fs::read(out.path().join("app.tar")).unwrap();
+    let inside = files(&tar);
+    let docker: serde_json::Value = serde_json::from_slice(&inside["manifest.json"]).unwrap();
+    assert_eq!(docker[0]["RepoTags"], serde_json::json!(["acme/app:1"]));
+    for (path, data) in &inside {
+        let there = out.path().join("layout").join(path);
+        if path.starts_with("blobs/sha256/") && !path.ends_with('/') {
+            assert_eq!(&std::fs::read(there).unwrap(), data, "{path}");
+        }
+    }
+
+    // Only the archive goes to stdout; the same image is the same bytes.
+    let piped = d
+        .client("token-a", ctx.path(), &named)
+        .arg("--output=oci-archive=-")
+        .output()
+        .unwrap();
+    assert!(piped.status.success(), "{}", String::from_utf8_lossy(&piped.stderr));
+    assert!(piped.stdout == tar);
+
+    // A failed build leaves nothing behind.
+    let bad = context(&format!("FROM {base}\nRUN exit 7\n"));
+    let gone = out.path().join("gone.tar");
+    let failed = d
+        .client(
+            "token-a",
+            bad.path(),
+            &["-f", bad.path().join("Dockerfile").to_str().unwrap()],
+        )
+        .arg(format!("--output=oci-archive={}", gone.display()))
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{}", text(&failed));
+    assert!(!gone.exists());
+    until("the contexts are removed", || d.contexts() == 0);
+}
+
+#[test]
+fn a_secret_reaches_its_step_and_nothing_else() {
+    let Some(_ctx) = support::Ctx::new() else { return };
+    let (_reg, _dir, base) = support::serve_busybox();
+    let d = Daemon::start_tls(&[]);
+    let ctx = context(&format!(
+        "FROM {base}\n\
+         RUN --mount=type=secret,id=npm,required=true --mount=type=secret,id=gh \\\n\
+         \x20 test \"$(wc -c < /run/secrets/gh)\" -eq 3 && echo \"token is $(cat /run/secrets/npm)\"\n\
+         RUN test ! -s /run/secrets/npm && echo kept-in-a-layer > /kept\n"
+    ));
+    let files = tempfile::tempdir().unwrap();
+    let write = |name: &str, value: &[u8]| std::fs::write(files.path().join(name), value).unwrap();
+    // Neither is text a line-based protocol would carry unharmed.
+    write("gh", b"\n\0\xff");
+    let file = ctx.path().join("Dockerfile");
+    let secret = |id: &str| format!("--secret=id={id},src={}", files.path().join(id).display());
+    let output = format!("--output=oci-archive={}", files.path().join("app.tar").display());
+    let build = |flags: &[&str]| {
+        d.client("token-a", ctx.path(), &["-f", file.to_str().unwrap(), &output])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+
+    let missing = build(&[&secret("gh")]);
+    assert_eq!(missing.status.code(), Some(2), "{}", text(&missing));
+    assert!(text(&missing).contains("needs the secret npm"), "{}", text(&missing));
+
+    write("npm", b"first-token-value");
+    let first = build(&[&secret("npm"), &secret("gh")]);
+    assert!(first.status.success(), "{}", text(&first));
+    assert!(text(&first).contains("token is ***"), "{}", text(&first));
+    assert!(!text(&first).contains("first-token"), "{}", text(&first));
+    // The cache key follows the value.
+    let again = build(&[&secret("npm"), &secret("gh")]);
+    assert!(!text(&again).contains("token is"), "{}", text(&again));
+    write("npm", b"other-token-value");
+    let other = build(&[&secret("npm"), &secret("gh")]);
+    assert!(text(&other).contains("token is ***"), "{}", text(&other));
+
+    // Nothing the server keeps holds a value.
+    fn holds(dir: &Path, what: &[u8]) -> bool {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+            if e.file_type().unwrap().is_dir() {
+                return holds(&e.path(), what);
+            }
+            std::fs::read(e.path()).is_ok_and(|d| d.windows(what.len()).any(|w| w == what))
+        })
+    }
+    until("the contexts are removed", || d.contexts() == 0);
+    let state = d.dir.path().join("state");
+    assert!(holds(&state, b"kept-in-a-layer"), "the search finds what is there");
+    assert!(!holds(&state, b"first-token-value"));
+}
+
+#[test]
+fn a_client_checks_who_it_talks_to() {
+    let d = Daemon::start_tls(&[]);
+    let ctx = context("FROM scratch\nCOPY . /\n");
+    let file = ctx.path().join("Dockerfile");
+    let build = |url: &str, flags: &[&str]| {
+        Command::new(POTTER)
+            .args(["build", "--remote", url, "-f"])
+            .arg(&file)
+            .args(["--output=registry=127.0.0.1:1/x:1"])
+            .args(flags)
+            .arg(ctx.path())
+            .env("POTTER_TOKEN", "token-a")
+            .output()
+            .unwrap()
+    };
+    // Not a certificate the system trusts.
+    let out = build(&d.url, &[]);
+    assert_eq!(out.status.code(), Some(4), "{}", text(&out));
+    assert!(text(&out).contains("certificate"), "{}", text(&out));
+    // Another CA than the server's.
+    let other = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+    let ca = d.dir.path().join("other.crt");
+    std::fs::write(&ca, other.cert.pem()).unwrap();
+    let out = build(&d.url, &["--remote-ca", ca.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(4), "{}", text(&out));
+    let out = build(&d.url, &["--remote-ca", file.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    // Plain HTTP gets nowhere, and a secret does not even leave for it.
+    let out = build(&d.url.replace("https", "http"), &[]);
+    assert_eq!(out.status.code(), Some(4), "{}", text(&out));
+    let secret = format!("--secret=id=npm,src={}", file.display());
+    let out = build("http://builds.example.com", &[&secret]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains("not encrypted"), "{}", text(&out));
 }
 
 #[test]

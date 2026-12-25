@@ -17,6 +17,7 @@ use kiln_store::{Digest, Store};
 use potter_cache::PotterHome;
 use potter_plan::ImageConfig;
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 
 use crate::assemble::ANN_CHAIN;
 use crate::error::{BuildError, io};
@@ -306,47 +307,117 @@ fn index(manifests: Vec<Descriptor>) -> Vec<u8> {
 /// Writes the image `manifest`, named `name`, into the OCI layout directory `dir`: a new or empty
 /// one, or an existing layout, where it replaces the image of the same name and keeps the others.
 pub fn write_layout(store: &Store, manifest: &Digest, name: &str, dir: &Path) -> Result<(), BuildError> {
-    let what = format!("the OCI layout {}", dir.display());
-    let failed = infra(&what);
+    let failed = infra("the OCI layout");
     let _lock = store.lock_shared().map_err(|e| failed(&e))?;
     let image = Contents::of(store, manifest, name)?;
-    let mut manifests = Vec::new();
-    if dir.join("oci-layout").exists() {
-        let bytes = std::fs::read(dir.join("index.json")).map_err(io(format!("reading {what}")))?;
-        let old: ImageIndex = serde_json::from_slice(&bytes)
-            .map_err(|e| BuildError::Plan(format!("{what}: its index.json is not an image index: {e}")))?;
+    let layout = Layout::open(dir)?;
+    for d in image.blobs() {
+        layout.blob(&d, &mut store.open_blob(&d).map_err(|e| failed(&e))?)?;
+    }
+    layout.finish(vec![image.entry])
+}
+
+/// Adds the images of `archive`, a tar that [`write_archive`] wrote, to the OCI layout directory
+/// `dir`, as [`write_layout`] does. Every blob is checked against its digest.
+pub fn archive_to_layout(archive: impl Read, dir: &Path) -> Result<(), BuildError> {
+    let failed = infra("the OCI archive");
+    let layout = Layout::open(dir)?;
+    let mut entries = None;
+    let mut archive = tar::Archive::new(archive);
+    for file in archive.entries().map_err(|e| failed(&e))? {
+        let mut file = file.map_err(|e| failed(&e))?;
+        let path = file.path().map_err(|e| failed(&e))?.display().to_string();
+        if path == "index.json" {
+            let index: ImageIndex =
+                serde_json::from_reader(&mut file).map_err(|e| failed(&format!("its index.json: {e}")))?;
+            entries = Some(index.manifests);
+        } else if let Some(hex) = path.strip_prefix("blobs/sha256/").filter(|h| !h.is_empty()) {
+            // Only a digest names a blob, so none can land outside the layout.
+            let digest = Digest::parse(&format!("sha256:{hex}")).map_err(|e| failed(&e))?;
+            layout.blob(&digest, &mut file)?;
+        }
+    }
+    layout.finish(entries.ok_or_else(|| failed(&"it has no index.json"))?)
+}
+
+/// An OCI layout directory that images are being added to.
+struct Layout<'a> {
+    dir: &'a Path,
+    /// What its index lists already.
+    old: Vec<Descriptor>,
+}
+
+impl<'a> Layout<'a> {
+    fn open(dir: &'a Path) -> Result<Self, BuildError> {
+        let what = format!("the OCI layout {}", dir.display());
+        let mut old = Vec::new();
+        if dir.join("oci-layout").exists() {
+            let bytes = std::fs::read(dir.join("index.json")).map_err(io(format!("reading {what}")))?;
+            let index: ImageIndex = serde_json::from_slice(&bytes)
+                .map_err(|e| BuildError::Plan(format!("{what}: its index.json is not an image index: {e}")))?;
+            old = index.manifests;
+        } else if std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
+            return Err(BuildError::Plan(format!("{what}: the directory holds something else")));
+        }
+        std::fs::create_dir_all(dir.join("blobs/sha256")).map_err(io(format!("creating {what}")))?;
+        Ok(Layout { dir, old })
+    }
+
+    /// Every file lands whole, and only with the content `digest` names when there is one.
+    fn place(&self, to: &str, from: &mut dyn Read, digest: Option<&Digest>) -> Result<(), BuildError> {
+        let failed = || io(format!("writing the OCI layout {}", self.dir.display()));
+        let mut tmp = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .tempfile_in(self.dir)
+            .map_err(failed())?;
+        let mut hashed = Hashed(&mut tmp, Sha256::new());
+        std::io::copy(from, &mut hashed).map_err(failed())?;
+        let hex: String = hashed.1.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if let Some(d) = digest.filter(|d| d.hex() != hex) {
+            return Err(BuildError::Infra(format!("the image's blob {d} has other content")));
+        }
+        tmp.persist(self.dir.join(to)).map_err(|e| failed()(e.error))?;
+        Ok(())
+    }
+
+    fn blob(&self, digest: &Digest, from: &mut dyn Read) -> Result<(), BuildError> {
+        let to = format!("blobs/sha256/{}", digest.hex());
+        if self.dir.join(&to).exists() {
+            return Ok(());
+        }
+        self.place(&to, from, Some(digest))
+    }
+
+    /// Lists `new`, whose blobs are all there: the index comes last, so a reader never sees an image
+    /// without its blobs.
+    fn finish(self, new: Vec<Descriptor>) -> Result<(), BuildError> {
         let names = |d: &Descriptor| {
             (
                 d.annotation(CONTAINERD_NAME).map(str::to_string),
                 d.annotation(REF_NAME).map(str::to_string),
             )
         };
-        manifests.extend(old.manifests.into_iter().filter(|d| names(d) != names(&image.entry)));
-    } else if std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
-        return Err(BuildError::Plan(format!("{what}: the directory holds something else")));
+        let mut manifests = self.old.clone();
+        manifests.retain(|o| new.iter().all(|n| names(o) != names(n)));
+        manifests.extend(new);
+        self.place("oci-layout", &mut &LAYOUT[..], None)?;
+        self.place("index.json", &mut &index(manifests)[..], None)
     }
-    let blobs = dir.join("blobs/sha256");
-    std::fs::create_dir_all(&blobs).map_err(io(format!("creating {what}")))?;
-    // Every file lands whole, the index last: a reader never sees an image without its blobs.
-    let place = |to: &Path, from: &mut dyn Read| -> std::io::Result<()> {
-        let mut tmp = tempfile::Builder::new()
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))
-            .tempfile_in(dir)?;
-        std::io::copy(from, &mut tmp)?;
-        tmp.persist(to)?;
-        Ok(())
-    };
-    for d in image.blobs() {
-        let to = blobs.join(d.hex());
-        if !to.exists() {
-            let mut from = store.open_blob(&d).map_err(|e| failed(&e))?;
-            place(&to, &mut from).map_err(io(format!("writing {what}")))?;
-        }
+}
+
+/// A writer that hashes what goes through it.
+struct Hashed<W>(W, Sha256);
+
+impl<W: Write> Write for Hashed<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.0.write(buf)?;
+        self.1.update(&buf[..n]);
+        Ok(n)
     }
-    manifests.push(image.entry);
-    place(&dir.join("oci-layout"), &mut &LAYOUT[..])
-        .and_then(|()| place(&dir.join("index.json"), &mut &index(manifests)[..]))
-        .map_err(io(format!("writing {what}")))
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
 }
 
 /// Writes the image `manifest`, named `name`, to `out` as an archive that `docker load`,
@@ -587,11 +658,38 @@ mod tests {
         let source = || LocalSource::detect(dir.path()).unwrap();
         assert_eq!(read_back(source(), "acme/a:v1").manifest_digest, two);
         assert_eq!(read_back(source(), "acme/b:v1").manifest_digest, one);
+        // An archive goes in as the image itself does.
+        let archive = write_archive(&w.store, &one, "acme/a:v1", Vec::new()).unwrap();
+        archive_to_layout(&archive[..], dir.path()).unwrap();
+        assert_eq!(read_back(source(), "acme/a:v1").manifest_digest, one);
+        assert_eq!(read_back(source(), "acme/b:v1").manifest_digest, one);
         // A directory that is something else is left alone.
         let other = tempfile::tempdir().unwrap();
         std::fs::write(other.path().join("notes"), b"mine").unwrap();
         let err = write_layout(&w.store, &one, "a", other.path()).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
         assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_archive_with_a_wrong_blob_adds_nothing_to_a_layout() {
+        let archive = |path: &str| {
+            let mut t = TarBuilder::new();
+            t.file("index.json", &index(vec![]), &Opts::default());
+            t.file(path, b"x", &Opts::default());
+            t.finish()
+        };
+        for path in [
+            format!("blobs/sha256/{}", "0".repeat(64)),
+            "blobs/sha256/../../escaped".into(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(archive_to_layout(&archive(&path)[..], dir.path()).is_err(), "{path}");
+            assert!(!dir.path().join("index.json").exists());
+            assert!(!dir.path().join("escaped").exists());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let e = archive_to_layout(&TarBuilder::new().finish()[..], dir.path()).unwrap_err();
+        assert!(e.to_string().contains("no index.json"), "{e}");
     }
 }
