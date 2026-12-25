@@ -38,7 +38,7 @@ job() {
                 startupProbe: {tcpSocket: {port: 5000}, periodSeconds: 1},
                 volumeMounts: [{name: "data", mountPath: "/var/lib/registry"}]}]
             | .containers[0] |= (
-                .args = ["build", "--executor=ns", "--progress=plain",
+                .args = ["build", "--executor=ns", "--progress=plain", "--target=app",
                     "--output=registry=localhost:5000/\($name):test",
                     "/work/src/crates/potter/tests/fixtures/catalog-e2e/\($name)"]
                 | del(.env)
@@ -75,10 +75,10 @@ done
 docker rm -f potter-test-registry >/dev/null 2>&1 || true
 docker run -d --name potter-test-registry -p "127.0.0.1:$port:5000" -v "$data:/var/lib/registry" registry:2 >/dev/null
 for project in "$@"; do
-    # Host port chosen by docker; PORT is what the fixtures' servers listen on.
+    # Host port chosen by docker; the Python image listens on 8000, the others on PORT.
     docker rm -f "potter-test-$project" >/dev/null 2>&1 || true
-    docker run -d --name "potter-test-$project" -e PORT=8080 -p 127.0.0.1::8080 "localhost:$port/$project:test" >/dev/null
-    address=$(docker port "potter-test-$project" 8080 | head -1)
+    docker run -d --name "potter-test-$project" -e PORT=8000 -p 127.0.0.1::8000 "localhost:$port/$project:test" >/dev/null
+    address=$(docker port "potter-test-$project" 8000 | head -1)
     if ! curl -sS --fail --retry 20 --retry-delay 1 --retry-all-errors "http://$address/"; then
         echo "$project: the image does not answer" >&2
         docker logs "potter-test-$project" >&2
