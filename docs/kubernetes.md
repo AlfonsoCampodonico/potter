@@ -33,6 +33,10 @@ and makes each step's sandbox inside it.
 
 - User namespaces need Kubernetes 1.33 (where they are on by default), containerd 2 or CRI-O, and a node
   filesystem with id-mapped mounts (Linux 6.3 or later for all the volume types a pod mounts).
+- **Ubuntu 23.10 and later nodes** restrict user namespaces through AppArmor, also for an `Unconfined` pod,
+  and a build stops with `vmkit-sandbox: unshare: Operation not permitted`. Load
+  [deploy/apparmor-vmkit-sandbox](../deploy/apparmor-vmkit-sandbox) on each such node, for example from its
+  image or cloud-init. It lifts the restriction for potter's sandbox helper only.
 - These settings are outside the `baseline` Pod Security Standard, so builds want a namespace of their
   own, labelled `pod-security.kubernetes.io/enforce: privileged`.
 - A pod with its own user namespace has 65536 ids. potter needs two of them, so a step may use ids up to

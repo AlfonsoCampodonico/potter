@@ -73,6 +73,10 @@ jobs:
           timeout 60 sh -c 'until k3s kubectl -n kube-system get deployment coredns 2>/dev/null; do sleep 1; done'
           k3s kubectl -n kube-system rollout status deployment/coredns --timeout=120s
           k3s kubectl -n kube-system rollout status daemonset/tun-device-plugin --timeout=120s
+      - name: The AppArmor profile an Ubuntu node needs
+        run: |
+          sudo install -m 0644 deploy/apparmor-vmkit-sandbox /etc/apparmor.d/
+          sudo apparmor_parser -r /etc/apparmor.d/apparmor-vmkit-sandbox
       - run: scripts/kubernetes-test.sh potter:test "$URL" "$BRANCH"
         env:
           KUBECONFIG: /etc/rancher/k3s/k3s.yaml
