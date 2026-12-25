@@ -4,8 +4,9 @@
 # Usage: scripts/kubernetes-test.sh <potter image> <git url> <branch> [project...]
 #   project: a directory of crates/potter/tests/fixtures/catalog-e2e (default: node python-uv)
 # Run it on the cluster's only node, with kubectl, jq and docker, after loading the potter image into the
-# cluster. The pods push to a registry beside potter, since plain HTTP is only for a loopback registry; it
-# keeps its data in a directory of the node, from which docker then serves the images.
+# cluster and applying deploy/tun-device-plugin.yaml. The pods push to a registry beside potter, since plain
+# HTTP is only for a loopback registry; it keeps its data in a directory of the node, from which docker then
+# serves the images.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ $# -lt 3 ]; then
@@ -40,7 +41,9 @@ job() {
                 .args = ["build", "--executor=ns", "--progress=plain",
                     "--output=registry=localhost:5000/\($name):test",
                     "/work/src/crates/potter/tests/fixtures/catalog-e2e/\($name)"]
-                | del(.env, .resources)
+                | del(.env)
+                # Small enough for all the projects at once on a CI runner.
+                | del(.resources.requests, .resources.limits.memory)
                 | .volumeMounts |= map(select(.name != "registry")))
             | .volumes |= (map(select(.name != "registry"))
                 + [{name: "data", hostPath: {path: $data, type: "DirectoryOrCreate"}}]))'

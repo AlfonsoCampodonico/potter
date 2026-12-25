@@ -68,6 +68,7 @@ jobs:
             --disable traefik,metrics-server,servicelb,local-storage
           timeout 120 sh -c 'until k3s kubectl get nodes 2>/dev/null | grep -qw Ready; do sleep 1; done'
           docker save potter:test | sudo k3s ctr -n k8s.io images import -
+          k3s kubectl apply -f deploy/tun-device-plugin.yaml
       - run: scripts/kubernetes-test.sh potter:test "$URL" "$BRANCH"
         env:
           KUBECONFIG: /etc/rancher/k3s/k3s.yaml

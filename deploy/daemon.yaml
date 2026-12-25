@@ -54,20 +54,18 @@ spec:
             httpGet: { path: /healthz, port: 7170 }
           resources:
             requests: { cpu: "2", memory: 4Gi }
-            limits: { memory: 16Gi }
+            limits: { memory: 16Gi, devic.es/tun: "1" }
           securityContext:
             procMount: Unmasked
             seccompProfile: { type: Unconfined }
             appArmorProfile: { type: Unconfined }
           volumeMounts:
             - { name: state, mountPath: /var/lib/potter }
-            - { name: tun, mountPath: /dev/net/tun }
             - { name: tenants, mountPath: /etc/potter, readOnly: true }
             # The directory for `docker_config = "/registry"` in tenants.toml.
             - { name: registry, mountPath: /registry, readOnly: true }
       volumes:
         - name: state
           persistentVolumeClaim: { claimName: potter-state }
-        - { name: tun, hostPath: { path: /dev/net/tun, type: CharDevice } }
         - { name: tenants, secret: { secretName: potter-tenants } }
         - { name: registry, secret: { secretName: potter-registry } }
