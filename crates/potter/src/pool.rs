@@ -68,6 +68,17 @@ impl Worker {
     }
 }
 
+/// Whether builds with `build_flags` can have warm VMs.
+#[cfg(target_os = "linux")]
+fn check(build_flags: &[String]) -> Result<(), String> {
+    crate::warm::vm_args(build_flags).map(drop)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check(_: &[String]) -> Result<(), String> {
+    Err("--warm-vms needs Linux with KVM".into())
+}
+
 pub struct Pool {
     size: usize,
     program: PathBuf,
@@ -81,11 +92,7 @@ pub struct Pool {
 impl Pool {
     /// A pool of `size` VMs for builds with `build_flags`, or why there can be none.
     pub fn new(size: usize, program: &Path, build_flags: &[String], state: &Path) -> Result<Arc<Self>, String> {
-        #[cfg(target_os = "linux")]
-        crate::warm::vm_args(build_flags)?;
-        #[cfg(not(target_os = "linux"))]
-        return Err("--warm-vms needs Linux with KVM".into());
-        #[allow(unreachable_code)]
+        check(build_flags)?;
         Ok(Arc::new(Pool {
             size,
             program: program.to_path_buf(),

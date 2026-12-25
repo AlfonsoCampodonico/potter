@@ -309,7 +309,7 @@ pub struct ServeArgs {
     /// The largest build context, in MiB
     #[arg(long, default_value_t = 2048)]
     max_context: u64,
-    /// VMs kept booted for the next builds, each up to 4 GiB of memory and used for one build;
+    /// VMs kept booted for the next builds, each used for one build;
     /// needs `--executor vm` with Firecracker
     #[arg(long, value_name = "N", default_value_t = 0)]
     warm_vms: u16,
