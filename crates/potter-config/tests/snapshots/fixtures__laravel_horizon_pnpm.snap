@@ -103,10 +103,13 @@ expression: "render(\"laravel-horizon-pnpm\")"
             "kind": "run",
             "name": "node-deps",
             "command": {
-              "shell": "corepack enable && pnpm install --frozen-lockfile"
+              "shell": "npm install --global --no-audit --no-fund 'pnpm@9.15.0' && pnpm install --frozen-lockfile"
             },
             "env": {
-              "npm_config_store_dir": "/cache/pnpm"
+              "CI": "true",
+              "npm_config_cache": "/cache/npm",
+              "npm_config_store_dir": "/cache/pnpm",
+              "pnpm_config_store_dir": "/cache/pnpm"
             },
             "workdir": "/app",
             "user": "root",
@@ -115,6 +118,11 @@ expression: "render(\"laravel-horizon-pnpm\")"
               {
                 "id": "pnpm",
                 "target": "/cache/pnpm",
+                "sharing": "exclusive"
+              },
+              {
+                "id": "npm",
+                "target": "/cache/npm",
                 "sharing": "exclusive"
               }
             ],
@@ -319,4 +327,5 @@ app php.docroot = public [detected: public/ exists]
 app port = 8080 [default]
 app node.package_manager = pnpm [detected: package.json packageManager = pnpm@9.15.0]
 app runtime.node = 26 [default]
+app node.package_manager.version = 9.15.0 [detected: package.json packageManager = pnpm@9.15.0]
 app process.worker = php artisan horizon [detected: composer.json requires laravel/horizon]
