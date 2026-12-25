@@ -2,11 +2,12 @@
 //! `POTTER_TEST_KERNEL` and `POTTER_TEST_KILN_INIT` (and the sandbox helper); `scripts/vm-tests.sh`
 //! builds kiln-init from the pinned kiln and runs them. `POTTER_TEST_VMM` picks the VMM
 //! (default: Firecracker), `POTTER_TEST_VM_MEMORY_MIB` the memory of the chain tests' VMs, and
-//! `POTTER_TEST_NETWORK=1` adds the egress test.
+//! `POTTER_TEST_NETWORK=1` adds the egress test and the one that fetches the pinned files.
 #![cfg(target_os = "linux")]
 
 mod support;
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -86,19 +87,28 @@ fn repo() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
+/// `potter build --executor vm` on `repo` with the test kernel and kiln-init.
+fn build(ctx: &Ctx, env: &VmEnv, repo: &Path) -> (i32, String, String) {
+    let files = [
+        "--kernel".as_ref(),
+        env.kernel.as_os_str(),
+        "--kiln-init".as_ref(),
+        env.init.as_os_str(),
+    ];
+    build_with(ctx, repo, &files)
+}
+
 /// `potter build --executor vm` on `repo`, with `extra` flags.
-fn build(ctx: &Ctx, env: &VmEnv, repo: &Path, extra: &[&str]) -> (i32, String, String) {
+fn build_with(ctx: &Ctx, repo: &Path, extra: &[&OsStr]) -> (i32, String, String) {
     let out = Command::cargo_bin("potter")
         .unwrap()
         .args(["build", "--executor", "vm", "--vmm", vmm().name()])
-        .arg("--kernel")
-        .arg(&env.kernel)
-        .arg("--kiln-init")
-        .arg(&env.init)
         .args(extra)
         .arg(repo)
         .env("KILN_HOME", ctx.store.root())
         .env("POTTER_HOME", ctx.home.root())
+        .env_remove("POTTER_KERNEL")
+        .env_remove("POTTER_KILN_INIT")
         .output()
         .unwrap();
     (
@@ -160,7 +170,7 @@ cmd = ["/bin/cat", "/app/two"]
         ),
     )
     .unwrap();
-    let (code, stdout, stderr) = build(&ctx, env, repo.path(), &[]);
+    let (code, stdout, stderr) = build(&ctx, env, repo.path());
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.starts_with("potter/app:latest sha256:"), "{stdout}");
     assert!(stdout.contains("(executed 2, cached 0)"), "{stdout}");
@@ -174,7 +184,7 @@ cmd = ["/bin/cat", "/app/two"]
     assert_eq!(entries.len(), 2, "{entries:?}");
     assert!(entries.iter().all(|e| e.contains(r#""class":"vm""#)), "{entries:?}");
 
-    let (code, stdout, stderr) = build(&ctx, env, repo.path(), &[]);
+    let (code, stdout, stderr) = build(&ctx, env, repo.path());
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("(executed 0, cached 2)"), "{stdout}");
     assert!(stderr.contains("[app] one: cached"), "{stderr}");
@@ -296,6 +306,51 @@ fn egress_opens_only_for_steps_that_ask_in_one_vm() {
         1,
         "one VM for the whole chain (D1)"
     );
+}
+
+/// The published kernel and kiln-init, as users get them: no `--kernel`, no `--kiln-init`. Opt-in
+/// like the egress test, for it downloads both from ghcr.io.
+#[test]
+fn a_build_without_boot_flags_fetches_the_pinned_files_once() {
+    if !network() {
+        return;
+    }
+    let Some((ctx, _)) = setup() else { return };
+    let (_reg, _dir, base) = support::serve_vm_busybox();
+    let repo = repo();
+    let write = |text: &str| {
+        std::fs::write(
+            repo.path().join("potter.toml"),
+            format!(
+                r#"[target.app]
+provider = "none"
+
+[target.app.base]
+oci = "{base}"
+
+[target.app.steps.one]
+run = "mkdir -p /app && echo {text} > /app/one"
+network = false
+
+[target.app.process.web]
+cmd = ["/bin/cat", "/app/one"]
+"#
+            ),
+        )
+        .unwrap();
+    };
+    write("one");
+    let (code, stdout, stderr) = build_with(&ctx, repo.path(), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("(executed 1, cached 0)"), "{stdout}");
+    assert!(stderr.contains("fetching the pinned vmkit kernel"), "{stderr}");
+    assert!(stderr.contains("fetching the pinned kiln-init"), "{stderr}");
+    // Another step to run, so another VM: this one boots from the store.
+    write("two");
+    let (code, stdout, stderr) = build_with(&ctx, repo.path(), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("(executed 1, cached 0)"), "{stdout}");
+    assert!(!stderr.contains("fetching the pinned"), "{stderr}");
 }
 
 #[test]

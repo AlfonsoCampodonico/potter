@@ -21,13 +21,13 @@ image was made. Detection only parses files; it never runs your code.
 | `potter rebase` (a patched base without a rebuild) | Works, Linux only (runtime steps re-run with `--executor ns` or `--executor vm`). Local store only: a rebased image isn't pushed with attestations yet |
 | `--output oci-archive=` and `oci-layout=` | Works. Standard, compressed OCI images for `docker load`, containerd and Kubernetes; needs one target, like `registry=` |
 | `--output registry=`, SBOM, provenance, signing, `potter verify` | Works. KMS keys (`kms://`) are refused; there is no transparency log or keyless signing |
-| `--executor vm` (one microVM per target chain) | Works on Linux with KVM: `--kernel`, `--kiln-init`, Firecracker or Cloud Hypervisor |
+| `--executor vm` (one microVM per target chain) | Works on Linux with KVM and Firecracker or Cloud Hypervisor |
 | PHP web images (nginx + php-fpm as kiln-init `services`) | Planned and refused at build time (exit 2) until kiln-init starts services. Laravel with Octane on Swoole has no services and is not affected |
 | PHP layers the stopgap cannot map (for example Octane's RoadRunner and FrankenPHP servers) | Refused, naming the catalog milestone (P3) |
 | Dockerfile frontend (`potter plan -f`, `potter build -f`) | Works on `ns` and `vm`, with refusals named by line (exit 2). `ADD` of a local archive is not supported yet (P5b), and `RUN --mount=type=bind` is refused on `vm` |
 | `potter catalog ls`, `resolve`, `verify`, `affected` | Works. The catalog is built and published by CI (`.github/workflows/catalog.yml`) |
 | Builds in Kubernetes | Works in an unprivileged pod with its own user namespace: `deploy/Dockerfile`, `deploy/job.yaml` and [docs/kubernetes.md](docs/kubernetes.md) |
-| Build daemon (`potter serve`, `potter build --remote`) | Works: a queue, tenants with their own token, cache and limits, streamed progress ([docs/daemon.md](docs/daemon.md)). Pushes to a registry only; no build secrets, no warm VM pool |
+| Build daemon (`potter serve`, `potter build --remote`) | Works: a queue, tenants with their own token, cache and limits, streamed progress, TLS, build secrets; pushes the image or sends it back ([docs/daemon.md](docs/daemon.md)). No warm VM pool |
 | PHP in the catalog | Not started |
 
 `potter build` refuses unsupported parts of a plan by name, with the milestone that ships them
@@ -203,10 +203,10 @@ Requirements for the VM executor (Linux with KVM only):
   through `$VMKIT_FIRECRACKER` / `$VMKIT_CLOUD_HYPERVISOR` or on `PATH`;
 - vmkit's `vmkit-sandbox` helper and its AppArmor profile, as for the namespace executor;
 - `pasta` and `nft` for steps with `network = true`;
-- a vmkit kernel: `--kernel` or `$POTTER_KERNEL`
-  (`oras pull ghcr.io/alfonsocampodonico/vmkit-kernels/base:6.18.54-<arch>`);
-- a static kiln-init speaking protocol version 3 (kiln 72c8257 or later, built for
-  `<arch>-unknown-linux-musl`): `--kiln-init` or `$POTTER_KILN_INIT`.
+- access to ghcr.io for the first build: potter fetches the vmkit kernel and the kiln-init that its
+  kiln pins, by digest, into `$KILN_HOME`, and later builds use those copies. To boot others, or to
+  build without that access, pass `--kernel` (`$POTTER_KERNEL`) and `--kiln-init` (`$POTTER_KILN_INIT`,
+  a static binary speaking protocol version 3).
 
 #### What a VM build step can't do
 
@@ -362,7 +362,7 @@ flowchart LR
 
 | Option | Meaning |
 |---|---|
-| `--executor ns\|vm` | Required. `vm` also needs `--kernel` and `--kiln-init` (or `$POTTER_KERNEL`, `$POTTER_KILN_INIT`); `--vmm firecracker\|cloud-hypervisor` picks the VMM (default `firecracker`) |
+| `--executor ns\|vm` | Required. `vm` boots the pinned kernel and kiln-init unless `--kernel` or `--kiln-init` (`$POTTER_KERNEL`, `$POTTER_KILN_INIT`) name others; `--vmm firecracker\|cloud-hypervisor` picks the VMM (default `firecracker`) |
 | `--target T` | Only build these targets (repeatable; default all) |
 | `--tag REF` | Tag the image (default `potter/<target>:latest`); needs exactly one `--target` |
 | `--tenant ID` | Whose cache this build uses (default `local`) |
@@ -426,7 +426,7 @@ cargo test --all
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs fmt, clippy and tests on Ubuntu and
 macOS, plus a sandbox job that builds vmkit's sandbox helper at the pinned revision and runs the
-end-to-end builds.
+end-to-end builds, and a job that builds projects with [deploy/job.yaml](deploy/job.yaml) on k3s.
 
 ## Repository layout
 

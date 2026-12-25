@@ -1,0 +1,10 @@
+# For Ubuntu 23.10 and later nodes, whose kernel.apparmor_restrict_unprivileged_userns=1 takes the
+# capabilities from the user namespaces of unprivileged programs, in pods too (docs/kubernetes.md).
+# Lets potter's sandbox helper keep them. Copy it to /etc/apparmor.d/ on the node and load it:
+#   apparmor_parser -r /etc/apparmor.d/apparmor-vmkit-sandbox
+# It holds for any unconfined program at this path, in every container and on the node itself.
+abi <abi/4.0>,
+include <tunables/global>
+profile vmkit-sandbox-potter /usr/local/bin/vmkit-sandbox flags=(unconfined) {
+  userns,
+}

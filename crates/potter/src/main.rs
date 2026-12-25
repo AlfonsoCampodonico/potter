@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use dockerfile::{CliError, DockerfileArgs};
 use potter_detect::{DetectOptions, RepoError, RepoView};
+use potter_exec::vm::boot_files::BootFile;
 use potter_plan::sanitize;
 
 #[derive(Parser)]
@@ -112,13 +113,16 @@ enum Cmd {
         /// Resolve catalog bases against this index (sha256:<hex>) instead of the catalog's current one
         #[arg(long)]
         catalog_index: Option<String>,
-        /// Build on this `potter serve` instead of here, with the token in $POTTER_TOKEN; needs
-        /// --output registry=<ref>
+        /// Build on this `potter serve` instead of here, with the token in $POTTER_TOKEN; needs an
+        /// --output
         #[arg(long, value_name = "URL", conflicts_with_all = [
-            "executor", "tenant", "tags", "jobs", "secrets", "cache_from", "cache_to", "affected",
+            "executor", "tenant", "jobs", "cache_from", "cache_to", "affected",
             "sign_key", "builder_id", "tenant_key_file", "catalog_index",
         ])]
         remote: Option<String>,
+        /// The CA certificates (PEM) that --remote's must come from, instead of the system's
+        #[arg(long, value_name = "PEM", requires = "remote")]
+        remote_ca: Option<PathBuf>,
         #[command(flatten)]
         df: DockerfileFlags,
     },
@@ -373,10 +377,10 @@ struct VmArgs {
     /// The VMM for `--executor vm`: firecracker or cloud-hypervisor
     #[arg(long, env = "POTTER_VMM", default_value = "firecracker", value_parser = parse_vmm)]
     vmm: kiln_run::VmmKind,
-    /// A vmkit kernel for `--executor vm`
+    /// A vmkit kernel for `--executor vm` (default: the one kiln pins, fetched by digest)
     #[arg(long, env = "POTTER_KERNEL")]
     kernel: Option<PathBuf>,
-    /// A static kiln-init for `--executor vm`
+    /// A static kiln-init for `--executor vm` (default: the one kiln pins, fetched by digest)
     #[arg(long = "kiln-init", env = "POTTER_KILN_INIT")]
     kiln_init: Option<PathBuf>,
 }
@@ -477,6 +481,7 @@ fn main() -> ExitCode {
             max_layers,
             catalog_index,
             remote,
+            remote_ca,
             df,
         } => {
             if let Some(url) = remote {
@@ -486,9 +491,14 @@ fn main() -> ExitCode {
                     max_layers,
                     source_revision: source_revision.or_else(|| potter_exec::attest::source_revision(&path)),
                     gzip: compression == CompressionArg::Gzip,
+                    tags,
                     ..Default::default()
                 };
-                return match build_remote(&url, &path, &target, &output, df, request, json) {
+                let remote = std::env::var("POTTER_TOKEN")
+                    .map_err(|_| ("--remote needs the server's token in $POTTER_TOKEN".to_string(), 2))
+                    .and_then(|token| remote::Remote::new(&url, token, remote_ca.as_deref()));
+                return match remote.and_then(|r| build_remote(&r, &path, target, &output, &secrets, df, request, json))
+                {
                     Ok(code) => ExitCode::from(code),
                     Err((e, code)) => fail(&e, code),
                 };
@@ -556,28 +566,48 @@ fn main() -> ExitCode {
 }
 
 /// `potter build --remote`: `request` completed from the other flags, and the build's exit code.
+#[allow(clippy::too_many_arguments)]
 fn build_remote(
-    url: &str,
+    remote: &remote::Remote,
     path: &Path,
-    targets: &[String],
-    outputs: &[String],
+    mut targets: Vec<String>,
+    output: &[String],
+    secrets: &[String],
     df: DockerfileFlags,
     mut request: serve::BuildRequest,
     json: bool,
 ) -> Result<u8, (String, u8)> {
-    let token = std::env::var("POTTER_TOKEN")
-        .map_err(|_| ("--remote needs the server's token in $POTTER_TOKEN".to_string(), 2))?;
-    request.output = match outputs {
-        [one] => one.strip_prefix("registry=").map(str::to_string),
-        _ => None,
+    if output.is_empty() {
+        return Err(("--remote needs an --output for the image".into(), 2));
     }
-    .ok_or(("--remote needs exactly one --output registry=<ref>".to_string(), 2))?;
-    let ([] | [_]) = targets else {
+    if targets.len() > 1 {
         return Err(("--remote builds one --target".into(), 2));
-    };
+    }
     request.target = targets.first().cloned();
+    if targets.is_empty() && df.file.is_some() {
+        targets.push(dockerfile::DEFAULT_TARGET.into());
+    }
+    if targets.is_empty() {
+        return Err(("--remote needs one --target".into(), 2));
+    }
+    // The compression, the signing and the provenance are the server's part.
+    let outputs = Outputs::check(output, CompressionArg::Zstd, None, String::new(), None, &targets, json)?;
+    request.output = output
+        .iter()
+        .find_map(|o| o.strip_prefix("registry="))
+        .map(str::to_string);
+    request.image = outputs.any_file();
+    let secrets = read_secrets(secrets)?;
+    if !secrets.is_empty() {
+        remote.check_secrets()?;
+    }
+    request.secrets = (secrets.iter())
+        .map(|(id, value)| serve::SecretSize {
+            id: id.clone(),
+            size: value.len(),
+        })
+        .collect();
     let context = match df.args(path, request.target.clone(), &[])? {
-        None if request.target.is_none() => return Err(("--remote needs one --target".into(), 2)),
         None => remote::pack(path, None, &[])?,
         Some(args) => {
             let (file, ignore) = dockerfile::in_context(&args.file, path).map_err(|e| (e.message, e.code))?;
@@ -594,7 +624,8 @@ fn build_remote(
             remote::pack(path, ignore.as_deref(), &keep)?
         }
     };
-    remote::build(url, &token, &request, context, json)
+    let secrets: Vec<u8> = secrets.into_values().flatten().collect();
+    remote::build(remote, &request, secrets, context, &outputs, json)
 }
 
 /// `-f` and its flags on `potter build`: at most one `--target`, and no `--affected`.
@@ -765,7 +796,22 @@ impl Outputs {
     }
 
     fn any(&self) -> bool {
-        self.registry.is_some() || !self.archives.is_empty() || !self.layouts.is_empty()
+        self.registry.is_some() || self.any_file()
+    }
+
+    fn any_file(&self) -> bool {
+        !self.archives.is_empty() || !self.layouts.is_empty()
+    }
+
+    /// Where an image on its way to these files may be kept: a directory next to one of them.
+    fn scratch_dir(&self) -> PathBuf {
+        let to = self
+            .layouts
+            .iter()
+            .chain(self.archives.iter().filter(|a| a.as_os_str() != "-"));
+        to.map(|p| parent(p).to_path_buf())
+            .find(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
     }
 
     /// Writes the archives and layouts of the standard image `manifest`, named `name`; returns where.
@@ -776,33 +822,48 @@ impl Outputs {
         name: &str,
     ) -> Result<Vec<String>, potter_exec::BuildError> {
         use potter_exec::oci_output::{write_archive, write_layout};
+        self.write_files_with(
+            |dir| write_layout(store, manifest, name, dir),
+            |to| write_archive(store, manifest, name, std::io::BufWriter::new(to)).map(drop),
+        )
+    }
+
+    /// Writes each layout directory with `layout` and each archive with `archive`; returns where.
+    fn write_files_with(
+        &self,
+        layout: impl Fn(&Path) -> Result<(), potter_exec::BuildError>,
+        archive: impl Fn(&mut dyn std::io::Write) -> Result<(), potter_exec::BuildError>,
+    ) -> Result<Vec<String>, potter_exec::BuildError> {
         let mut written = Vec::new();
         for dir in &self.layouts {
-            write_layout(store, manifest, name, dir)?;
+            layout(dir)?;
             written.push(dir.display().to_string());
         }
         for file in &self.archives {
             if file.as_os_str() == "-" {
-                write_archive(store, manifest, name, std::io::BufWriter::new(std::io::stdout().lock()))?;
+                archive(&mut std::io::stdout().lock())?;
                 written.push("stdout".into());
                 continue;
             }
             let failed = |e: std::io::Error| potter_exec::BuildError::Infra(format!("writing {}: {e}", file.display()));
             // Complete or not there: a failure never leaves half an archive under the name asked for.
-            let dir = file
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
             let tmp = tempfile::Builder::new()
                 .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))
-                .tempfile_in(dir)
+                .tempfile_in(parent(file))
                 .map_err(failed)?;
-            write_archive(store, manifest, name, std::io::BufWriter::new(tmp.as_file()))?;
+            archive(&mut tmp.as_file())?;
             tmp.persist(file).map_err(|e| failed(e.error))?;
             written.push(file.display().to_string());
         }
         Ok(written)
     }
+}
+
+/// The directory `path` is in.
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 /// Where a build publishes (spec §17, §18).
@@ -1012,19 +1073,21 @@ fn publish_target(
     publisher.attach(store, &subject, &attachments)
 }
 
-/// `id=<id>,src=<file>` flags as secret values.
+/// `id=<id>,src=<file>` flags as secret values. `potter serve` gives `stdin=<size>` instead of `src`:
+/// the value is the next that many bytes of stdin.
 fn read_secrets(flags: &[String]) -> Result<std::collections::BTreeMap<String, Vec<u8>>, (String, u8)> {
     let mut out = std::collections::BTreeMap::new();
     for flag in flags {
-        let (mut id, mut src) = (None, None);
+        let (mut id, mut src, mut stdin) = (None, None, None);
         for part in flag.split(',') {
             match part.split_once('=') {
                 Some(("id", v)) => id = Some(v),
                 Some(("src", v)) => src = Some(v),
+                Some(("stdin", v)) if v.parse::<u64>().is_ok() => stdin = v.parse::<u64>().ok(),
                 _ => return Err((format!("--secret {flag:?}: expected id=<id>,src=<file>"), 2)),
             }
         }
-        let (Some(id), Some(src)) = (id, src) else {
+        let (Some(id), true) = (id, src.is_some() != stdin.is_some()) else {
             return Err((format!("--secret {flag:?}: expected id=<id>,src=<file>"), 2));
         };
         if !potter_plan::is_secret_id(id) {
@@ -1033,21 +1096,36 @@ fn read_secrets(flags: &[String]) -> Result<std::collections::BTreeMap<String, V
                 2,
             ));
         }
-        let value = std::fs::read(src).map_err(|e| (format!("--secret {id}: reading {src}: {e}"), 4))?;
+        let value = match (src, stdin) {
+            (Some(src), _) => std::fs::read(src).map_err(|e| (format!("--secret {id}: reading {src}: {e}"), 4))?,
+            (None, size) => {
+                use std::io::Read;
+                let mut value = vec![0; size.unwrap_or(0) as usize];
+                std::io::stdin()
+                    .lock()
+                    .read_exact(&mut value)
+                    .map_err(|e| (format!("--secret {id}: reading stdin: {e}"), 4))?;
+                value
+            }
+        };
         out.insert(id.to_string(), value);
     }
     Ok(out)
 }
 
-/// Refuses what cannot run, with the reason; a VM build returns the config to boot it with.
-fn executor_config(
-    executor: Option<Executor>,
-    vm: &VmArgs,
-) -> Result<Option<potter_exec::vm::kiln_map::VmConfig>, String> {
-    let arch = std::env::consts::ARCH;
+/// What a `--executor vm` build boots: the user's files, or the ones kiln pins.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct VmBoot {
+    vmm: kiln_run::VmmKind,
+    kernel: BootFile,
+    init: BootFile,
+}
+
+/// Refuses what cannot run, with the reason; a VM build returns what to boot it with.
+fn executor_config(executor: Option<Executor>, vm: &VmArgs) -> Result<Option<VmBoot>, String> {
     match executor {
         None => Err(String::from(
-            "choose an executor: --executor vm builds in a microVM (Linux with KVM, --kernel and --kiln-init), \
+            "choose an executor: --executor vm builds in a microVM (Linux with KVM), \
              --executor ns in Linux namespaces, which isolate less than a VM",
         )),
         Some(Executor::Vm) => {
@@ -1057,17 +1135,12 @@ fn executor_config(
                         .into(),
                 );
             }
-            let Some(kernel) = vm.kernel.clone() else {
-                return Err(format!(
-                    "VM builds need a vmkit kernel: pass --kernel <path> or set POTTER_KERNEL (oras pull ghcr.io/alfonsocampodonico/vmkit-kernels/base:6.18.54-{arch}), or pass --executor ns"
-                ));
-            };
-            let Some(init) = vm.kiln_init.clone() else {
-                return Err(format!(
-                    "VM builds need a static kiln-init speaking protocol version 3 (kiln 72c8257 or later, built for {arch}-unknown-linux-musl): pass --kiln-init <path> or set POTTER_KILN_INIT, or pass --executor ns"
-                ));
-            };
-            Ok(Some(potter_exec::vm::kiln_map::VmConfig::new(vm.vmm, kernel, init)))
+            let refused = |e: potter_exec::BuildError| e.to_string();
+            Ok(Some(VmBoot {
+                vmm: vm.vmm,
+                kernel: BootFile::kernel(vm.kernel.clone()).map_err(refused)?,
+                init: BootFile::init(vm.kiln_init.clone()).map_err(refused)?,
+            }))
         }
         Some(Executor::Ns) => {
             if !cfg!(target_os = "linux") {
@@ -1079,10 +1152,7 @@ fn executor_config(
 }
 
 /// `executor_config`, reporting a refusal as exit 4.
-fn check_executor(
-    executor: Option<Executor>,
-    vm: &VmArgs,
-) -> Result<Option<potter_exec::vm::kiln_map::VmConfig>, ExitCode> {
+fn check_executor(executor: Option<Executor>, vm: &VmArgs) -> Result<Option<VmBoot>, ExitCode> {
     executor_config(executor, vm).map_err(|e| fail(&e, 4))
 }
 
@@ -1090,21 +1160,24 @@ fn check_executor(
 #[cfg(target_os = "linux")]
 fn kiln_backend(
     store: &kiln_store::Store,
-    cfg: Option<potter_exec::vm::kiln_map::VmConfig>,
+    cfg: Option<VmBoot>,
 ) -> Result<Option<Box<dyn potter_exec::vm::backend::BuildBackend>>, ExitCode> {
     match cfg {
         None => Ok(None),
-        Some(cfg) => match potter_exec::vm::kiln_backend::KilnBackend::new(store, cfg) {
-            Ok(b) => Ok(Some(Box::new(b))),
-            Err(e) => Err(fail(&e.to_string(), e.exit_code())),
-        },
+        Some(VmBoot { vmm, kernel, init }) => {
+            let note = |s: &str| eprintln!("{s}");
+            match potter_exec::vm::kiln_backend::KilnBackend::with_boot_files(store, vmm, &kernel, &init, &note) {
+                Ok(b) => Ok(Some(Box::new(b))),
+                Err(e) => Err(fail(&e.to_string(), e.exit_code())),
+            }
+        }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn kiln_backend(
     _store: &kiln_store::Store,
-    _cfg: Option<potter_exec::vm::kiln_map::VmConfig>,
+    _cfg: Option<VmBoot>,
 ) -> Result<Option<Box<dyn potter_exec::vm::backend::BuildBackend>>, ExitCode> {
     Ok(None)
 }

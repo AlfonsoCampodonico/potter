@@ -9,13 +9,13 @@ description = "potter's build engine: inputs layers, bases, the namespace execut
 flate2 = "1.1.10"
 globset = "0.4.16"
 goblin = { version = "0.10.7", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
-kiln-erofs = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
-kiln-image = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
-kiln-proto = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
-kiln-run = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
-kiln-oci = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
-kiln-registry = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
-kiln-store = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "9b041dd00e09d4be6de7330bfd08d14451736354" }
+kiln-erofs = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
+kiln-image = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
+kiln-proto = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
+kiln-run = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
+kiln-oci = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
+kiln-registry = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
+kiln-store = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "acadc82cc9ff40ca9eac047b5a6e9c896991c77e" }
 potter-cache = { path = "../potter-cache" }
 potter-catalog = { path = "../potter-catalog" }
 potter-config = { path = "../potter-config" }

@@ -1,4 +1,5 @@
-# The build daemon (docs/daemon.md). Needs the Secrets potter-tenants and potter-registry.
+# The build daemon (docs/daemon.md). Needs the Secrets potter-tenants, potter-registry and
+# potter-tls.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -47,27 +48,29 @@ spec:
             - --listen=0.0.0.0:7170
             - --tenants=/etc/potter/tenants.toml
             - --state=/var/lib/potter
+            - --tls-cert=/tls/tls.crt
+            - --tls-key=/tls/tls.key
             - --
             - --executor=ns
           ports: [{ containerPort: 7170 }]
           readinessProbe:
-            httpGet: { path: /healthz, port: 7170 }
+            httpGet: { path: /healthz, port: 7170, scheme: HTTPS }
           resources:
             requests: { cpu: "2", memory: 4Gi }
-            limits: { memory: 16Gi }
+            limits: { memory: 16Gi, devic.es/tun: "1" }
           securityContext:
             procMount: Unmasked
             seccompProfile: { type: Unconfined }
             appArmorProfile: { type: Unconfined }
           volumeMounts:
             - { name: state, mountPath: /var/lib/potter }
-            - { name: tun, mountPath: /dev/net/tun }
             - { name: tenants, mountPath: /etc/potter, readOnly: true }
             # The directory for `docker_config = "/registry"` in tenants.toml.
             - { name: registry, mountPath: /registry, readOnly: true }
+            - { name: tls, mountPath: /tls, readOnly: true }
       volumes:
         - name: state
           persistentVolumeClaim: { claimName: potter-state }
-        - { name: tun, hostPath: { path: /dev/net/tun, type: CharDevice } }
         - { name: tenants, secret: { secretName: potter-tenants } }
         - { name: registry, secret: { secretName: potter-registry } }
+        - { name: tls, secret: { secretName: potter-tls } }
