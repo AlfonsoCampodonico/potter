@@ -556,14 +556,14 @@ fn below(pid: u32) -> Vec<(u32, String)> {
     out.split_off(1)
 }
 
-/// The VMMs below `pid` and what each holds of memory, in MiB.
+/// What each VMM below `pid` holds of memory, in MiB. vmkit's sandbox runs it as `/vmm`.
 fn vmms(pid: u32) -> Vec<u64> {
     let rss = |pid: u32| {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
         Some(line.trim().split(' ').next()?.parse::<u64>().ok()? / 1024)
     };
-    (below(pid).iter().filter(|p| p.1.starts_with("firecracker")))
+    (below(pid).iter().filter(|p| p.1 == "vmm"))
         .filter_map(|p| rss(p.0))
         .collect()
 }
@@ -645,7 +645,10 @@ fn the_daemon_builds_on_warm_vms() {
         for i in 0..4 {
             if warm {
                 until("one booted in");
-                idle = vmms(daemon.id()).into_iter().max().expect("a VMM waits");
+                idle = vmms(daemon.id())
+                    .into_iter()
+                    .max()
+                    .unwrap_or_else(|| panic!("no VMM waits: {:?}", below(daemon.id())));
             }
             times.push(build(i));
         }
