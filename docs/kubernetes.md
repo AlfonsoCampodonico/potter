@@ -40,8 +40,23 @@ and makes each step's sandbox inside it.
   the isolation from the node.
 - Steps are not limited one by one, as there is no cgroup delegation in a pod; the pod's `resources` bound
   the whole build.
-- Steps with network access reach public addresses only, not the cluster's: a package mirror inside the
-  cluster is refused, as is the metadata service.
+
+## Steps that download
+
+`npm ci`, `pip install` and the like work as they are. A step with network access has a `pasta` of its own
+in the pod, so its connections are the pod's: a NetworkPolicy on the pod holds for them too, and has to let
+out DNS and the package registries.
+
+- **`/dev/net/tun` must be open to every user** on the node (mode 0666, udev's default). Otherwise the step
+  fails with `Failed to open() /dev/net/tun: Permission denied`.
+- **Names** are looked up at the pod's first IPv4 nameserver, normally the cluster's DNS. A pod with only
+  IPv6 has no network in its steps.
+- **Private addresses are refused**, which covers services, pods and the metadata service: a package mirror
+  inside the cluster does not work. Connections to them are dropped, so a client waits for its timeout.
+- **Public addresses are not**, and that includes the nodes' and the API server's when they have one. The
+  pod has no service account token, but a NetworkPolicy is what keeps steps away from them.
+
+`scripts/kubernetes-test.sh` builds a Node and a Python project this way; CI runs it on k3s.
 
 ## The cache
 
