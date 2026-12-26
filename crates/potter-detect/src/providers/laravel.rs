@@ -67,6 +67,8 @@ impl Provider for LaravelProvider {
         }
         let horizon = php::requires(&facts.composer, "laravel/horizon");
         let mut det = php::build_php(repo, facts, opts, ProviderId::Laravel, target)?;
+        // Compiled views, sessions, caches and logs; and the manifests artisan writes.
+        det.writable = vec!["storage".into(), "bootstrap/cache".into()];
         let t = &mut det.target;
 
         // Package discovery runs as its own step, so autoload must not run it through scripts.

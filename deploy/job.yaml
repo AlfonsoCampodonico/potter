@@ -30,6 +30,8 @@ spec:
             - --executor=ns
             - --progress=json
             - --target=app
+            # A package mirror at a private address (docs/kubernetes.md):
+            # - --allow-egress=npm-mirror.tools.svc.cluster.local
             - --output=registry=registry.example.com/app:latest
             - /work/src
           env:

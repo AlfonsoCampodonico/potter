@@ -28,6 +28,8 @@ pub struct StepRun<'a> {
     pub env: BTreeMap<String, String>,
     pub user: User,
     pub network: bool,
+    /// Exceptions to the network policy, for a step with `network`.
+    pub allow: Vec<vmkit::net::Cidr>,
     /// Host directory and its target inside the step.
     pub cache_mounts: Vec<(PathBuf, String)>,
     /// Secret files (host path, target), bound read-only for this step only (spec §5.4).
@@ -385,7 +387,10 @@ pub fn run_step(r: StepRun) -> Result<StepOutcome, BuildError> {
             count: crate::sandboxed::ids(),
         },
         network: if r.network {
-            Network::Egress(vmkit::NetSpec::default())
+            Network::Egress(vmkit::NetSpec {
+                allow: r.allow.clone(),
+                ..Default::default()
+            })
         } else {
             Network::None
         },
@@ -708,6 +713,7 @@ mod tests {
                 groups: vec![],
             },
             network: false,
+            allow: vec![],
             cache_mounts: vec![],
             secrets: vec![],
             binds: vec![(tree, "/src".into())],

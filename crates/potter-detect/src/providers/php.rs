@@ -15,7 +15,7 @@ use crate::select::{Claim, ClaimKind};
 use crate::version::{VersionSet, parse_composer_constraint, parse_partial};
 use crate::{DetectError, ProviderId};
 
-/// Compiled into the catalog's php layer; never separate extension layers.
+/// In every PHP base, the catalog's and the upstream images; never separate extension layers.
 pub(crate) const BUILTIN_EXTENSIONS: &[&str] = &[
     "ctype",
     "curl",
@@ -313,7 +313,7 @@ pub(crate) fn build_php(
         .map(|e| cref(&format!("php-ext-{e}"), Some(v)))
         .collect();
 
-    let mut build_layers = vec![cref("os-min", None), cref("php", Some(v))];
+    let mut build_layers = vec![cref("os-min", None), cref("build-tools", None), cref("php", Some(v))];
     build_layers.extend(ext_refs.iter().cloned());
     build_layers.push(cref("composer", Some(COMPOSER_VERSION)));
     let steps = vec![
@@ -384,8 +384,7 @@ pub(crate) fn build_php(
         }
     };
 
-    // nginx and php-fpm start as root and run their workers as www-data.
-    let mut config = ImageConfig::new("/app", "root");
+    let mut config = ImageConfig::new("/app", NONROOT);
     config.env.insert("PHP_FPM_MAX_CHILDREN".into(), "16".into());
     config.port = Some(port);
     config.stop_signal = Some("SIGQUIT".into());

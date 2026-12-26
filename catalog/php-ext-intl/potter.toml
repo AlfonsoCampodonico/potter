@@ -1,0 +1,20 @@
+# php-ext-intl: Debian's php8.4-intl and the libraries it links against, on the catalog's php.
+[target.php-ext-intl]
+provider = "none"
+
+[target.php-ext-intl.base]
+catalog = ["os-min", "os-full", "php@8.4"]
+
+[target.php-ext-intl.steps.install]
+run = '''
+set -eu
+layer=php-ext-intl
+. /app/debian.sh
+fetch php8.4-intl
+version php8.4-intl 8.4.29
+extensions
+rm -rf "$debs"
+'''
+
+[target.php-ext-intl.process.php]
+cmd = ["/usr/bin/php"]

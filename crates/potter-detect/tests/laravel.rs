@@ -48,6 +48,7 @@ fn laravel_with_two_lockfiles_uses_npm() {
     assert_eq!(process(t, "worker"), "php artisan queue:work");
     assert_eq!(process(t, "scheduler"), "php artisan schedule:work");
     assert_eq!(t.image.services["web"][0].name, "php-fpm");
+    assert_eq!(d.writable, ["storage", "bootstrap/cache"]);
     potter_plan::validate(&potter_plan::Plan::new(vec![t.clone()])).unwrap();
 }
 
@@ -161,7 +162,8 @@ fn laravel_asset_build_uses_node_26() {
     let t = detect("laravel").target;
     let build = layers(&t.build.base);
     assert!(build.contains(&"node@26".to_string()), "{build:?}");
-    assert!(!build.contains(&"build-tools".to_string()), "{build:?}");
+    assert!(build.contains(&"build-tools".to_string()), "{build:?}");
+    assert!(!layers(&t.image.base).contains(&"build-tools".to_string()));
     assert!(!layers(&t.image.base).iter().any(|l| l.starts_with("node@")));
 }
 

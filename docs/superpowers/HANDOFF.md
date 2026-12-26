@@ -286,3 +286,9 @@ Deferred minors:
 - **P5b scope** (from the design doc): a live buildx oracle job in CI, the BuildKit parser corpus, `cargo-fuzz` on the lexer and parser, `ADD <local archive>` (refused with exit 2 naming P5b until then), and the CLI contract handed to the kiln session for `kiln build --builder potter`.
 - **Regenerating snapshots:** `scripts/dockerfile-snapshot.sh fixtures/dockerfile/<name>` writes `expected.linux-{amd64,arm64}.fs` and `.config.json`. It needs Docker with buildx, an OCI-exporting builder (the docker-container driver, or Docker Desktop's containerd store) and binfmt emulation for the platform that isn't the host's. `cargo run -p potter --example dump_bases -- fixtures/dockerfile/<name>/Dockerfile [os/arch]` rewrites `bases.json`, the offline lowering input, from the registry. Bases are pinned by digest in the Dockerfiles; re-pin them and regenerate both together. Anonymous Docker Hub pulls are rate limited, which can fail the network-dependent tests in CI.
 - **Next:** P5b, then P7 (the daemon).
+
+## PHP on the catalog, and PHP web images (2026-12)
+
+- **Landed:** the layers `php`, `php-fpm`, `php-ext-{intl,gd,redis}`, `composer` and `nginx`, unpacked from Debian's packages; services in images (`dev.kiln.services`, supervised by kiln-init) and the launcher that stands in for kiln-init in ordinary containers (`potter-exec/src/launcher.rs`); PHP and Laravel images as 65532:65532.
+- **One line.** 8.4, Debian's. Another line, or an extension without a layer, builds on the official PHP image through the stopgap, with a note.
+- **Deferred:** PHP 8.5; swoole, imagick and memcached layers; RoadRunner and FrankenPHP; services that are ready on a TCP port in the launcher.
