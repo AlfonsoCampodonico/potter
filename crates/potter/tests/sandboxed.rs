@@ -167,6 +167,7 @@ fn inputs(name: &str, include: &[&str], dest: &str) -> potter_plan::Step {
         layout: Default::default(),
         ignore: Default::default(),
         mode: None,
+        unpack: None,
     }
 }
 

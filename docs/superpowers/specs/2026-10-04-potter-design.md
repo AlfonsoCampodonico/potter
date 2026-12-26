@@ -1,7 +1,7 @@
 # potter — Design Spec
 
 **Date:** 2026-10-04
-**Status:** Approved rev 1.7 (2026-11-02); rev 1.8 (2026-11-22) records the VM executor as built; rev 1.9 (2026-12-06) records the Dockerfile frontend (P5a) as built
+**Status:** Approved rev 1.7 (2026-11-02); rev 1.8 (2026-11-22) records the VM executor as built; rev 1.9 (2026-12-06) records the Dockerfile frontend (P5a) as built; rev 1.10 (2026-12-25) records the Dockerfile proof (P5b) as built
 **Scope:** `potter`, a source-to-image builder that turns a repository (zero-config, `potter.toml` or Dockerfile) into a `kiln` microVM image.
 **Related:** the kiln spec (`kiln/docs/superpowers/specs/2026-09-30-kiln-design.md`, rev 2.7 on `docs/m3a-plan-spec-2.6`), and `ROADMAP.md` in the playground root.
 
@@ -39,12 +39,17 @@
   - **Layers (§7):** ordinary OCI layer blobs (deterministic tar, zstd), as every potter chain layer is, which kiln converts to erofs with the image. Each entry carries `env`, applied bottom first (`PATH` entries prepended, others override), because a composite replaces the image config.
   - **Publishing (§7):** each architecture builds on the published index; the two layouts merge into one index one serial up, signed once.
 - **rev 1.8 (2026-11-22):** P4b, the VM executor on kiln's build mode (kiln 72c8257, potter plan `docs/superpowers/plans/2026-11-21-potter-p4b-kiln-backend.md`). §9.3 now follows kiln-proto version 3: `Hello` (version 3), `Stage` 3–6, `Running`, then `StepExited` and `StepSealed` per step, and `Finish` (not `Shutdown`) to end. A VM has a NIC only when a step in its segment needs the network, and egress opens and closes per step. Cache-mount disks are ext4, one per id, persistent per tenant. potter restarts the VM before kiln's 230-lower cap. Sealing clamps mtimes to `source_date_epoch` and keeps kiln's xattr allowlist. Firecracker is the default VMM; Cloud Hypervisor stays available.
+- **rev 1.10 (2026-12-25):** P5b, the Dockerfile proof.
+  - **`ADD <local archive>` (§6.3):** unpacked as BuildKit does, through the new `Inputs.unpack` in the IR, which is left out when unset, so existing plans hash as before. The refusal of rev 1.9 is gone.
+  - **Parser (§6.3, §14.2):** follows BuildKit v0.35.2 line by line and passes its test files. Substitution is bounded: at most 100 nested `${…}`, and patterns match in time bounded by their length times the text's.
+  - **Oracle and fuzzing (§14.2, §14.3):** CI builds every fixture with buildx in the same run, and fuzzes the parser, lowering and the archive reader.
+  - **kiln (§6.3):** `docs/kiln-build.md` is the interface `kiln build` uses.
 - **rev 1.9 (2026-12-06):** P5a, the Dockerfile frontend, as settled by [2026-12-05-potter-p5a-dockerfile-design.md](2026-12-05-potter-p5a-dockerfile-design.md) and built per `docs/superpowers/plans/2026-12-05-potter-p5a-dockerfile.md`. Where the two differ, this section and §5.1, §6.3, §11, §14 and §15 describe what shipped.
   - **P5 is split (§15):** P5a is the parser, lowering, the IR and executor changes lowering needs, the CLI and six fixtures checked against committed buildx snapshots. P5b is the live buildx oracle in CI, the BuildKit parser corpus, fuzzing, `ADD <local archive>` and the `kiln build --builder potter` contract.
   - **IR (§5.1):** `Target.stages`, `Base::Stage`, `CopySource::Stage` and `CopySource::Image`; `Inputs` gains `layout`, `ignore` and `mode`; `Run` gains `binds`; a new `Write` step; `ImageConfig` gains `entrypoint`, `cmd`, `exposed_ports`, `healthcheck` and `volumes`. Every addition is omitted at its default, so existing plans serialise and hash as before. User and owner names accept `name:group` and uppercase letters; secret ids accept `[A-Za-z0-9._-]{1,64}`.
   - **Bases resolve at plan time (§6.3):** `potter plan -f` and `potter build -f` resolve every image a Dockerfile names to a manifest digest and fetch its config, so planning one needs the registry. Detected and `potter.toml` targets stay offline. Lowering itself is pure (P9): the CLI passes in the Dockerfile text, the `.dockerignore` text, build args and the resolved configs.
   - **BuildKit parity is the bar (§6.3):** where the design doc's wording and buildx differ, buildx wins. The differences are listed in §6.3 (default `PATH` and workdir on scratch, optional secrets, `RUN` heredocs with an interpreter, `MAINTAINER`, v0.34 variable modifiers, empty wildcards, literal bind sources).
-  - **Refusals (§6.3, P10):** `ADD <url>`, `ADD <git>`, `RUN --mount=type=ssh`, `--mount=type=tmpfs`, `--security=…`, `ONBUILD`, a base image whose config has `OnBuild` triggers, `# syntax=` other than `docker/dockerfile`, `--platform` other than the build platform, and `ADD <local archive>` (needs P5b) are exit 2 and name the Dockerfile line (the base-image case names the `FROM` line).
+  - **Refusals (§6.3, P10):** `ADD <url>`, `ADD <git>`, `RUN --mount=type=ssh`, `--mount=type=tmpfs`, `--security=…`, `ONBUILD`, a base image whose config has `OnBuild` triggers, `# syntax=` other than `docker/dockerfile`, and `--platform` other than the build platform are exit 2 and name the Dockerfile line (the base-image case names the `FROM` line).
   - **CLI (§11):** `--stage` and `--build-arg` without `-f` are exit 2, and so is `--affected` with `-f`.
   - **Executors (§9):** a symlink anywhere on the path of a cache, secret or bind target (and of `/etc/resolv.conf` for a networked `ns` step) is exit 2, because vmkit resolves mount targets from the host root before it pivots. Steps run with umask 0022 on every target. The `vm` executor refuses `RUN --mount=type=bind` (exit 2), because kiln's build mode has no read-only step disks.
   - **Image config (§6.3):** `ExposedPorts`, `Healthcheck`, `Volumes` and `ArgsEscaped` are not written yet, because kiln-oci's `ContainerConfig` lacks them. The CLI warns for `EXPOSE`, `HEALTHCHECK` and `VOLUME`.
@@ -437,7 +442,7 @@ runtime = ["libvips42"]
 - **Lowering:**
   - Because the base config is known, lowering tracks the whole stage state: every `Run` gets its explicit `workdir`, `user` and full `env` (base env, then ENV, then the step's ARGs), and a relative `WORKDIR` or `COPY` destination resolves against the real working directory.
   - Each stage becomes a chain in `Target.stages`. A stage's FROM becomes `Base::Oci` (digest from plan time), `Base::Stage`, or the reserved `scratch` base (no layers, empty config). Only the stages the chosen one reaches (through `FROM`, `COPY --from` and bind mounts) are built, as in BuildKit.
-  - `COPY <ctx>` becomes `Inputs` with `layout: docker` and `ignore: docker`, `--chown`, `--chmod` and `--exclude` honoured; `--link` is accepted and has no effect. A `COPY` without `--chown` is owned `0:0`, as in Docker. `ADD` of a local non-archive path is a `COPY`. `COPY <<EOF` becomes `Write`.
+  - `COPY <ctx>` becomes `Inputs` with `layout: docker` and `ignore: docker`, `--chown`, `--chmod` and `--exclude` honoured; `--link` is accepted and has no effect. A `COPY` without `--chown` is owned `0:0`, as in Docker. `ADD` of a local archive unpacks it (`Inputs.unpack`): a file is an archive when its content is a tar stream, plain or compressed with gzip, bzip2, xz or zstd, as in BuildKit, whatever its name. Its entries can't leave the destination, by name or through a link. `ADD` of any other local file, or with `--unpack=false`, is a `COPY`. `COPY <<EOF` becomes `Write`.
   - `COPY --from=<stage|image>` becomes `CopyFrom`.
   - `RUN` becomes `Run`; shell form uses the stage's `SHELL`. A `RUN` heredoc is the script, passed to the interpreter when one is named. `--network=none` maps to `network: false`.
   - `--mount=type=cache` maps to a cache mount (`id` defaults to the target path; `sharing=shared|private|locked` all run as `exclusive`). `type=secret` maps to a secret, optional unless `required=true`. `type=bind` (context, stage or image, read-only) maps to a `Run` bind.
@@ -453,13 +458,12 @@ runtime = ["libvips42"]
 - **Cache semantics:** Dockerfile semantics. A `RUN` sees all prior state of its stage, so its key chains through every earlier step, as in BuildKit. Input precision comes only from how the Dockerfile orders its COPYs. Steps run with umask 0022 on every target.
 - **Refused (P8, P10), exit 2 as `Dockerfile:<line>: <message>`:**
   - `ADD <url>`, `ADD <git>`, `RUN --mount=type=ssh`, `RUN --mount=type=tmpfs`, `RUN --security=…`, `ONBUILD`, `# syntax=` other than `docker/dockerfile`, and `--platform` different from the build platform;
-  - `ADD <local archive>`, with a message naming P5b, which will extract it with the same bounded tar ingest;
   - a base image whose config has `OnBuild` triggers, naming its `FROM` line;
   - a cache, secret or bind target (and `/etc/resolv.conf` for a networked `ns` step) whose path passes through a symlink in the filesystem below, naming the step. This is potter-side until vmkit resolves mount targets inside the root (HANDOFF);
   - on the `vm` executor, `RUN --mount=type=bind`, because kiln's build mode has no read-only step disks.
 - **Errors:** a plan-rule failure in a lowered Dockerfile surfaces as exit 2 prefixed `Dockerfile: ` and has no line number yet.
 - **Image config gaps:** ENTRYPOINT, CMD and LABEL are written. `ExposedPorts`, `Healthcheck`, `Volumes` and `ArgsEscaped` aren't (kiln-oci's `ContainerConfig` lacks them), and the CLI warns for EXPOSE, HEALTHCHECK and VOLUME. A `potter.toml` `copy_from` (`CopySource::Target`) keeps its old placement, without preserving parent-directory metadata.
-- **Relationship to kiln:** potter is the only Dockerfile implementation. kiln spec rev 2.7's native RUN-free backend is cancelled, and `kiln build --builder potter` (the first choice for `auto`) delegates whole Dockerfiles to potter (§4). P5b hands kiln's session the CLI contract.
+- **Relationship to kiln:** potter is the only Dockerfile implementation. kiln spec rev 2.7's native RUN-free backend is cancelled, and `kiln build --builder potter` (the first choice for `auto`) delegates whole Dockerfiles to potter (§4). The command line, events and exit codes kiln relies on are in `docs/kiln-build.md`, pinned by a test.
 
 ---
 
@@ -775,7 +779,7 @@ Fixtures are vendored into `fixtures/`, kept small, and seeded from the existing
   - Mutating any file outside a step's declared inputs never changes its key.
   - Mutating a declared input always does.
   - Reordering keys or whitespace in `potter.toml` never does.
-- **Dockerfile parser:** P5a has unit tests for each lowering rule and each refusal. The upstream BuildKit dockerfile-parser test corpus (Apache-2.0) and `cargo-fuzz` on the lexer and parser are P5b.
+- **Dockerfile parser:** unit tests for each lowering rule and each refusal, and BuildKit's own parser test files (Apache-2.0, vendored in `crates/potter-dockerfile/tests/buildkit`) with the same results and the same failures. `scripts/fuzz.sh` runs `cargo-fuzz` on the parser, on lowering and on the archive reader; CI runs each for a minute.
 - **Inputs layers:** byte-identical output across runs and hosts, symlink-escape refusal, `.potterignore` semantics.
 
 ### 14.3 Integration and E2E (KVM CI, both arches)
@@ -787,7 +791,7 @@ Fixtures are vendored into `fixtures/`, kept small, and seeded from the existing
   - in the config, `created`, `history`, `rootfs`, `Env` order (compared as a set), and the fields kiln-oci can't write yet (`ExposedPorts`, `Healthcheck`, `Volumes`, `ArgsEscaped`).
 
   Ownership is compared exactly, so `--chown`, name owners and the `0:0` default are checked. `node-bind` is refused on `vm` (exit 2) and the test expects that. CI sets `POTTER_REQUIRE_DOCKERFILE_TESTS=1`, so a missing prerequisite fails instead of skipping.
-- **Dockerfile oracle (P5b):** a live `docker buildx` job in CI that builds each fixture with both builders and compares, replacing the committed snapshots as the source of truth.
+- **Dockerfile oracle (P5b):** with `POTTER_TEST_BUILDX=1`, as in the `ns` job in CI, the same test builds each fixture with `docker buildx` (BuildKit pinned by version) in the same run and compares with that, permission bits included. It is the source of truth. The committed snapshots stay for the `vm` job and for machines without Docker.
 - **Cache behaviour:** the scenarios in success criterion 3, asserted on executed-step counts from `--progress json`.
 - **Remote cache:** a build on builder A, then a fresh `$POTTER_HOME` on builder B, sharing a registry (`zot` in CI), gives all hits.
 

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use potter_dockerfile::{BaseConfig, BaseConfigs, LowerError, LowerOptions, Lowered, bases, lower, parse};
 use potter_plan::{
     Base, Bind, BindSource, CacheMount, Command, CopySource, GeneratedFile, IgnoreRules, InputsLayout, Plan, SecretRef,
-    Sharing, Step, validate,
+    Sharing, Step, Unpack, validate,
 };
 
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -504,7 +504,6 @@ fn refusals_name_the_line() {
         ("FROM alpine\nRUN --mount=type=tmpfs,target=/t true", 2),
         ("FROM alpine\nRUN --security=insecure true", 2),
         ("FROM alpine\nONBUILD RUN x", 2),
-        ("FROM alpine\nADD a.tar.gz /", 2),
         ("FROM --platform=linux/s390x alpine", 1),
         ("# syntax=example/frontend\nFROM alpine", 1),
         ("# escape=`\n# syntax=docker/dockerfile:1-labs\nFROM alpine", 2),
@@ -523,21 +522,25 @@ fn refusals_name_the_line() {
         );
         assert_eq!(e.exit_code(), 2);
     }
-    assert!(err("FROM alpine\nADD a.tar.gz /").message.contains("P5b"));
 }
 
 #[test]
-fn add_refuses_every_archive_suffix_and_warns_for_other_local_sources() {
-    for name in ["a.tbz", "a.tbz2", "a.txz", "a.tzst", "a.tar.Z", "A.TGZ"] {
-        let e = err(&format!("FROM alpine\nADD {name} /"));
-        assert!(e.message.contains("P5b"), "{name}: {e}");
-    }
-    let l = ok("FROM alpine\nADD c d /x/\nCOPY e /y\nADD <<EOF /z\nz\nEOF");
-    let extraction: Vec<_> = l.warnings.iter().filter(|w| w.contains("extract")).collect();
-    assert_eq!(extraction.len(), 2, "{:?}", l.warnings);
-    assert!(extraction[0].starts_with("Dockerfile:2: ADD c:"), "{extraction:?}");
-    assert!(extraction[1].starts_with("Dockerfile:2: ADD d:"), "{extraction:?}");
-    assert!(extraction[0].contains("copied as-is"), "{extraction:?}");
+fn add_unpacks_archives_and_copy_does_not() {
+    let unpack = |line: &str| match &ok(&format!("FROM alpine\nARG O=1\n{line}")).target.build.steps[0] {
+        Step::Inputs { unpack, .. } => *unpack,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(unpack("ADD a.tar.gz /"), Some(Unpack::ArchiveOwner));
+    assert_eq!(unpack("ADD a b /x/"), Some(Unpack::ArchiveOwner));
+    assert_eq!(unpack("ADD --chown=$O:0 a /"), Some(Unpack::StepOwner));
+    assert_eq!(unpack("ADD --chown=0:0 a /"), Some(Unpack::StepOwner));
+    assert_eq!(unpack("ADD --chown=$NONE a /"), Some(Unpack::ArchiveOwner));
+    assert_eq!(unpack("ADD --unpack a /"), Some(Unpack::ArchiveOwner));
+    assert_eq!(unpack("ADD --unpack=true a /"), Some(Unpack::ArchiveOwner));
+    assert_eq!(unpack("ADD --unpack=false a.tar /"), None);
+    assert_eq!(unpack("COPY a.tar /"), None);
+    assert!(err("FROM alpine\nCOPY --unpack a /").message.contains("unknown flag"));
+    assert!(ok("FROM alpine\nADD a.tar /").warnings.is_empty());
 }
 
 #[test]
@@ -887,6 +890,7 @@ fn dockerfile_fixtures_lower_to_their_snapshots() {
     assert_eq!(
         names,
         [
+            "add-archive",
             "go-multistage",
             "heredocs",
             "laravel-cache",

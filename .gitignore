@@ -1,3 +1,6 @@
 .claude/
 /target
 .superpowers/
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts

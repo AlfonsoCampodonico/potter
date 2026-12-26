@@ -713,6 +713,15 @@ pub enum Found {
     Other,
 }
 
+/// What is at a path of which no component is a symlink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Here {
+    Missing,
+    Dir,
+    Symlink(String),
+    Other,
+}
+
 /// The merged view of the layers below a step, asked what is at a path, with every symlink on
 /// the way followed (as a `mkdir -p` or a copy into the image would).
 pub struct Below {
@@ -772,6 +781,23 @@ impl Below {
             Some(_) => Found::Other,
             None => Found::Missing,
         }
+    }
+
+    /// What is at `path` (relative to `/`), nothing followed.
+    pub(crate) fn here(&self, path: &str) -> Here {
+        match self.map.get(path).map(|n| &n.kind) {
+            None => Here::Missing,
+            Some(Kind::Dir) => Here::Dir,
+            Some(Kind::Symlink(target)) => Here::Symlink(target.clone()),
+            Some(_) => Here::Other,
+        }
+    }
+
+    /// Whether anything lies under `path` (relative to `/`).
+    pub(crate) fn holds_under(&self, path: &str) -> bool {
+        let under = format!("{path}/");
+        let next = self.map.range(under.clone()..).next();
+        next.is_some_and(|(k, _)| k.starts_with(&under))
     }
 
     /// The first component of `path` (relative to `/`), walked one at a time without following

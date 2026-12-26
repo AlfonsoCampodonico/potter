@@ -346,8 +346,13 @@ impl Validator {
                 dest,
                 owner,
                 mode,
+                layout,
+                unpack,
                 ..
             } => {
+                if unpack.is_some() && *layout != InputsLayout::Docker {
+                    self.issue(&format!("{at}.unpack"), "unpack needs the docker layout");
+                }
                 if include.is_empty() {
                     self.issue(&format!("{at}.include"), "an inputs step needs at least one glob");
                 }

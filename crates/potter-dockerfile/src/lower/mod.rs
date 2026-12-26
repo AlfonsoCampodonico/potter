@@ -313,7 +313,7 @@ impl<'a> StageTable<'a> {
             let commands = &instructions[at + 1..end];
             let mut sources = Vec::new();
             for c in commands {
-                for s in command_sources(c, &names, escape)? {
+                for s in command_sources(c, &names)? {
                     sources.push((c.line, s));
                 }
             }
@@ -435,7 +435,7 @@ fn check_from_flags(
     escape: char,
     platform: &str,
 ) -> Result<(), LowerError> {
-    let mut flags = Flags::new(ins, escape);
+    let mut flags = Flags::new(ins);
     let wanted = flags.string("platform")?;
     flags.finish()?;
     if let Some(raw) = wanted {
@@ -459,12 +459,12 @@ fn check_from_flags(
 }
 
 /// The stages and images an instruction reads: `COPY --from` and `RUN --mount=type=bind,from=…`.
-fn command_sources(ins: &Instruction, names: &[Option<String>], escape: char) -> Result<Vec<Source>, LowerError> {
+fn command_sources(ins: &Instruction, names: &[Option<String>]) -> Result<Vec<Source>, LowerError> {
     let mut out = Vec::new();
     match ins.keyword {
         Keyword::Copy => {
             for f in ins.flags.iter().filter(|f| f.name == "from") {
-                let value = util::unquote(f.value.as_deref().unwrap_or(""), escape);
+                let value = f.value.as_deref().unwrap_or("");
                 if value.contains('$') {
                     return Err(LowerError::at(
                         ins.line,
@@ -478,15 +478,15 @@ fn command_sources(ins: &Instruction, names: &[Option<String>], escape: char) ->
                 let source = match value.parse::<usize>() {
                     Ok(index) if index < names.len() => Source::Stage(index),
                     Ok(index) => return Err(LowerError::at(ins.line, format!("invalid stage index {index}"))),
-                    Err(_) => named_source(&value, names),
+                    Err(_) => named_source(value, names),
                 };
                 out.push(source);
             }
         }
         Keyword::Run => {
             for f in ins.flags.iter().filter(|f| f.name == "mount") {
-                let value = util::unquote(f.value.as_deref().unwrap_or(""), escape);
-                let fields = util::mount_fields(&value);
+                let value = f.value.as_deref().unwrap_or("");
+                let fields = util::mount_fields(value);
                 let ty = fields
                     .iter()
                     .rev()
@@ -795,7 +795,7 @@ impl<'a> Lowerer<'a> {
             Keyword::Volume => self.volume(sx, ins),
             Keyword::Onbuild => Err(LowerError::at(ins.line, "ONBUILD is not supported")),
             Keyword::Maintainer => {
-                Flags::new(ins, self.escape).finish()?;
+                Flags::new(ins).finish()?;
                 self.warnings.push(format!(
                     "Dockerfile:{}: MAINTAINER is deprecated and ignored (potter does not set the image author)",
                     ins.line

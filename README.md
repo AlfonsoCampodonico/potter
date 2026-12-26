@@ -24,7 +24,7 @@ image was made. Detection only parses files; it never runs your code.
 | `--executor vm` (one microVM per target chain) | Works on Linux with KVM and Firecracker or Cloud Hypervisor |
 | PHP web images (nginx + php-fpm) | Work: as kiln-init `services` in a microVM, through a small launcher in an ordinary container ([PHP and Laravel images](#php-and-laravel-images)) |
 | Octane on RoadRunner or FrankenPHP, and PHP extensions neither the catalog nor potter's install steps know | Refused, by name |
-| Dockerfile frontend (`potter plan -f`, `potter build -f`) | Works on `ns` and `vm`, with refusals named by line (exit 2). `ADD` of a local archive is not supported yet (P5b), and `RUN --mount=type=bind` is refused on `vm` |
+| Dockerfile frontend (`potter plan -f`, `potter build -f`) | Works on `ns` and `vm`, with refusals named by line (exit 2). `ADD` unpacks local archives; `RUN --mount=type=bind` is refused on `vm`. CI compares every fixture with a buildx build of the same run |
 | `potter catalog ls`, `resolve`, `verify`, `affected` | Works. The catalog is built and published by CI (`.github/workflows/catalog.yml`) |
 | Builds in Kubernetes | Works in an unprivileged pod with its own user namespace: `deploy/Dockerfile`, `deploy/job.yaml` and [docs/kubernetes.md](docs/kubernetes.md) |
 | Build daemon (`potter serve`, `potter build --remote`) | Works: a queue, tenants with their own token, cache and limits, streamed progress, TLS, build secrets; pushes the image or sends it back ([docs/daemon.md](docs/daemon.md)). No warm VM pool |
@@ -59,8 +59,11 @@ Building an image needs Linux, vmkit's sandbox helper and the prerequisites list
 ```sh
 export VMKIT_SANDBOX=/usr/local/bin/vmkit-sandbox
 ./target/release/potter build fixtures/go-api --executor ns
-kiln run potter/app:latest
+kiln run --kernel PATH --allow-custom-kernel potter/app:latest
 ```
+
+`--kernel` is needed because potter's images carry no kernel layer. `kiln build` with potter as its builder adds the
+kernel kiln pins ([docs/kiln-build.md](docs/kiln-build.md)).
 
 Or build a standard container image, with no kiln or microVM needed to run it:
 

@@ -35,11 +35,10 @@ pub(super) fn arg_words(ins: &Instruction) -> Result<Vec<(String, Option<&str>)>
     Ok(out)
 }
 
-/// `ENV`/`LABEL` pairs, unexpanded: `k=v …`, or the old `k value with spaces` form whose value is the rest of
-/// the line, as BuildKit's `parseNameVal` reads it.
-fn name_values<'i>(ins: &'i Instruction, what: &str) -> Result<Vec<(&'i str, &'i str)>, LowerError> {
-    let words = match &ins.args {
-        Args::Words(w) if !w.is_empty() => w,
+/// `ENV`/`LABEL` pairs, unexpanded.
+fn name_values<'i>(ins: &'i Instruction, what: &str) -> Result<&'i [(String, String)], LowerError> {
+    let pairs = match &ins.args {
+        Args::Pairs { pairs, .. } if !pairs.is_empty() => pairs,
         _ => {
             return Err(LowerError::at(
                 ins.line,
@@ -47,34 +46,10 @@ fn name_values<'i>(ins: &'i Instruction, what: &str) -> Result<Vec<(&'i str, &'i
             ));
         }
     };
-    if !words[0].contains('=') {
-        let rest = ins
-            .original
-            .trim_start()
-            .split_once(char::is_whitespace)
-            .map_or("", |(_, r)| r)
-            .trim_start();
-        let (key, value) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        let value = value.trim();
-        if value.is_empty() {
-            return Err(LowerError::at(ins.line, format!("{what} must have two arguments")));
-        }
-        return Ok(vec![(key, value)]);
+    if pairs.iter().any(|(name, _)| name.is_empty()) {
+        return Err(LowerError::at(ins.line, format!("{what} names can not be blank")));
     }
-    let mut out = Vec::new();
-    for w in words {
-        let Some((k, v)) = w.split_once('=') else {
-            return Err(LowerError::at(
-                ins.line,
-                format!("Syntax error - can't find = in {w:?}. Must be of the form: name=value"),
-            ));
-        };
-        if k.is_empty() {
-            return Err(LowerError::at(ins.line, format!("{what} names can not be blank")));
-        }
-        out.push((k, v));
-    }
-    Ok(out)
+    Ok(pairs)
 }
 
 /// The single argument of `WORKDIR`, `USER` or `STOPSIGNAL`.
@@ -90,7 +65,7 @@ fn one_word<'i>(ins: &'i Instruction, what: &str) -> Result<&'i str, LowerError>
 
 impl Lowerer<'_> {
     pub(super) fn arg(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        Flags::new(ins, self.escape).finish()?;
+        Flags::new(ins).finish()?;
         for (key, default) in arg_words(ins)? {
             self.declared.insert(key.clone());
             let value = match (self.opts.build_args.get(&key), default) {
@@ -111,7 +86,7 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn env(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        Flags::new(ins, self.escape).finish()?;
+        Flags::new(ins).finish()?;
         // Every pair expands against the state before the instruction, as in BuildKit.
         let mut pairs = Vec::new();
         for (k, v) in name_values(ins, "ENV")? {
@@ -141,7 +116,7 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn label(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        Flags::new(ins, self.escape).finish()?;
+        Flags::new(ins).finish()?;
         let mut pairs = Vec::new();
         for (k, v) in name_values(ins, "LABEL")? {
             pairs.push((self.expand(ins, k, &sx.state)?, self.expand(ins, v, &sx.state)?));
@@ -153,7 +128,7 @@ impl Lowerer<'_> {
     /// `WORKDIR p`: joins a relative path to the current one and creates the directory, owned by the
     /// current user, as BuildKit's `Mkdir` does (no step for `/`).
     pub(super) fn workdir(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        Flags::new(ins, self.escape).finish()?;
+        Flags::new(ins).finish()?;
         let p = self.expand(ins, one_word(ins, "WORKDIR")?, &sx.state)?;
         if p.is_empty() {
             return Err(LowerError::at(ins.line, "WORKDIR requires exactly one argument"));
@@ -176,7 +151,7 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn user(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        Flags::new(ins, self.escape).finish()?;
+        Flags::new(ins).finish()?;
         let u = self.expand(ins, one_word(ins, "USER")?, &sx.state)?;
         if u.is_empty() {
             return Err(LowerError::at(ins.line, "USER requires exactly one argument"));
@@ -186,7 +161,7 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn shell(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        Flags::new(ins, self.escape).finish()?;
+        Flags::new(ins).finish()?;
         match &ins.args {
             Args::Json(list) if !list.is_empty() => {
                 sx.state.shell = Some(list.clone());
@@ -202,7 +177,7 @@ impl Lowerer<'_> {
 
     /// `EXPOSE`: each word expands (and splits); `[ip:][host:]port[-end][/proto]`, proto `tcp` by default.
     pub(super) fn expose(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        Flags::new(ins, self.escape).finish()?;
+        Flags::new(ins).finish()?;
         let words = match &ins.args {
             Args::Words(w) if !w.is_empty() => w,
             _ => return Err(LowerError::at(ins.line, "EXPOSE requires at least one argument")),
@@ -219,13 +194,13 @@ impl Lowerer<'_> {
 
     /// `ENTRYPOINT` resets `CMD` unless this stage set one (Docker's rule, BuildKit `dispatchEntrypoint`).
     pub(super) fn entrypoint(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        Flags::new(ins, self.escape).finish()?;
+        Flags::new(ins).finish()?;
         sx.state.entrypoint = match &ins.args {
             Args::Json(list) if list.is_empty() => None,
             Args::Json(list) => Some(list.clone()),
             Args::Shell(text) if text.trim().is_empty() => None,
             Args::Shell(text) => Some(sx.state.with_shell(text.trim())),
-            Args::Words(_) => return Err(LowerError::at(ins.line, "internal error: ENTRYPOINT arguments")),
+            _ => return Err(LowerError::at(ins.line, "internal error: ENTRYPOINT arguments")),
         };
         if !sx.cmd_set {
             sx.state.cmd = None;
@@ -234,19 +209,19 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn cmd(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        Flags::new(ins, self.escape).finish()?;
+        Flags::new(ins).finish()?;
         sx.state.cmd = Some(match &ins.args {
             Args::Json(list) => list.clone(),
             Args::Shell(text) if text.trim().is_empty() => Vec::new(),
             Args::Shell(text) => sx.state.with_shell(text.trim()),
-            Args::Words(_) => return Err(LowerError::at(ins.line, "internal error: CMD arguments")),
+            _ => return Err(LowerError::at(ins.line, "internal error: CMD arguments")),
         });
         sx.cmd_set = true;
         Ok(())
     }
 
     pub(super) fn stopsignal(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        Flags::new(ins, self.escape).finish()?;
+        Flags::new(ins).finish()?;
         let sig = self.expand(ins, one_word(ins, "STOPSIGNAL")?, &sx.state)?;
         let valid =
             !sig.is_empty() && sig.len() <= 16 && sig.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
@@ -296,8 +271,11 @@ impl Lowerer<'_> {
                 return Err(LowerError::at(ins.line, "Missing command after HEALTHCHECK CMD"));
             }
             Args::Shell(text) => vec!["CMD-SHELL".into(), text.trim().to_string()],
+            Args::Pairs { .. } | Args::Trigger(_) => {
+                return Err(LowerError::at(ins.line, "internal error: HEALTHCHECK arguments"));
+            }
         };
-        let mut flags = Flags::new(ins, self.escape);
+        let mut flags = Flags::new(ins);
         let mut duration = |name: &str| -> Result<Option<u64>, LowerError> {
             let Some(v) = flags.string(name)? else {
                 return Ok(None);
@@ -334,7 +312,7 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn volume(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        Flags::new(ins, self.escape).finish()?;
+        Flags::new(ins).finish()?;
         let words = match &ins.args {
             Args::Json(w) | Args::Words(w) if !w.is_empty() => w,
             _ => return Err(LowerError::at(ins.line, "VOLUME requires at least one argument")),

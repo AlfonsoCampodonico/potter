@@ -95,6 +95,7 @@ fn context_tar(bind: &Bind, root: &Path, out: std::fs::File) -> Result<std::fs::
         layout: InputsLayout::Docker,
         ignore: IgnoreRules::Docker,
         mode: None,
+        unpack: None,
         below: &below,
         literal: true,
     };
