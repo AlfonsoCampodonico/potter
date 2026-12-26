@@ -98,11 +98,13 @@ impl Provider for RubyProvider {
         ));
 
         // jsbundling/cssbundling run their JS build inside assets:precompile, so node deps come first.
+        let mut js_env: &[(&str, &str)] = &[];
         if let Some(pkg) = PackageJson::read(repo)? {
             let pm = js::detect_pm(repo, &pkg, opts, ProviderId::Ruby, &mut d)?;
             let node = js::node_version(repo, &pkg, opts, &mut d)?;
             build_layers.push(cref("node", Some(node.version)));
-            steps.extend(js::deps_steps(pm, repo, "node-"));
+            steps.extend(js::deps_steps(pm, repo, &pkg, ProviderId::Ruby, "node-", &mut d)?);
+            js_env = js::step_env(pm, repo)?;
         }
         steps.push(source());
         if gems.contains("bootsnap") {
@@ -117,6 +119,7 @@ impl Provider for RubyProvider {
             let mut assets_env = BUNDLE_ENV.to_vec();
             assets_env.push(("RAILS_ENV", "production"));
             assets_env.push(("SECRET_KEY_BASE_DUMMY", "1"));
+            assets_env.extend(js_env);
             steps.push(run(
                 "assets",
                 Command::argv(&["bin/rails", "assets:precompile"]),

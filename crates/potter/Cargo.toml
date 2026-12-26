@@ -7,10 +7,10 @@ description = "Build kiln microVM images from source"
 
 [dependencies]
 libc = "0.2.190"
-kiln-run = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "dbfeba7fbdc2f92caf53ddecebffb2a8a66613d9" }
-kiln-oci = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "dbfeba7fbdc2f92caf53ddecebffb2a8a66613d9" }
-kiln-registry = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "dbfeba7fbdc2f92caf53ddecebffb2a8a66613d9" }
-kiln-store = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "dbfeba7fbdc2f92caf53ddecebffb2a8a66613d9" }
+kiln-run = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "4e32e1e625634fdd02aca53b6f369b1d87de34fe" }
+kiln-oci = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "4e32e1e625634fdd02aca53b6f369b1d87de34fe" }
+kiln-registry = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "4e32e1e625634fdd02aca53b6f369b1d87de34fe" }
+kiln-store = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "4e32e1e625634fdd02aca53b6f369b1d87de34fe" }
 potter-cache = { path = "../potter-cache" }
 potter-catalog = { path = "../potter-catalog" }
 clap = { version = "4.6.7", features = ["derive", "env"] }
@@ -39,10 +39,10 @@ tempfile = "3.27.0"
 signal-hook = "0.4.6"
 
 [dev-dependencies]
-kiln-erofs = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "dbfeba7fbdc2f92caf53ddecebffb2a8a66613d9" }
-kiln-image = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "dbfeba7fbdc2f92caf53ddecebffb2a8a66613d9" }
+kiln-erofs = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "4e32e1e625634fdd02aca53b6f369b1d87de34fe" }
+kiln-image = { git = "https://github.com/AlfonsoCampodonico/kiln", rev = "4e32e1e625634fdd02aca53b6f369b1d87de34fe" }
 rustix = { version = "1.1.5", features = ["fs", "process", "thread"] }
-vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "aca11b72b687d3061c843476b156f7db24058929" }
+vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "81b180d9574a4880955f4dea0a7ca783601522da" }
 assert_cmd = "2.2.2"
 zstd = "0.14.0"
 base64 = "0.22"
