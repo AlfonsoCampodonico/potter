@@ -24,7 +24,7 @@ checked in CI.
   - `{kind: "oci", reference, digest?}`;
   - `{kind: "stage", name}`: the final state of `stages.<name>` of the same target.
 - `build.steps[]`, internally tagged by `kind`:
-  - `inputs` `{name, include[], exclude[], dest, owner, layout?, ignore?, mode?}`: a host-built
+  - `inputs` `{name, include[], exclude[], dest, owner, layout?, ignore?, mode?, unpack?}`: a host-built
     layer of exactly the globbed source files. A step only ever sees the inputs declared by
     itself and its ancestors.
   - `run` `{name, command: {argv: […]} | {shell: "…"}, env, workdir, user, network, cache_mounts[], secrets[], binds[]?, timeout_secs?}`.
@@ -58,6 +58,7 @@ serialise and hash as before.
 | `inputs.layout` | `tree` | `tree` keeps each file's path relative to the target root. `docker` places sources the way `COPY` does: a file goes to `dest` (or inside it when `dest` ends in `/` or there are several sources), a directory's contents go to `dest`, and each match of a wildcard is placed as its own source. Sources are paths or globs relative to the context root. Under `docker`, a symlink whose target leaves the root is copied as a symlink, never followed; `tree` still refuses it. |
 | `inputs.ignore` | `potter` | `potter` applies the default excludes and `.potterignore`, then `exclude`. `docker` applies no default excludes and no `.potterignore`: `exclude` holds the `.dockerignore` patterns (with `!` and `.dockerignore` matching rules), then the instruction's `--exclude` patterns. The patterns live in the plan, so a printed plan builds on its own and they feed the plan hash and `--affected`. |
 | `inputs.mode` | none | `COPY --chmod`: applied to every copied entry, as `copy_from.mode` is. At most `0o7777`. |
+| `inputs.unpack` | none | `ADD`, `docker` layout only: a source file that is a tar archive by its content (plain, gzip, bzip2, xz or zstd, whatever its name) is unpacked into `dest`, which is then always a directory; any other source is copied as without `unpack`. `archive_owner` keeps the owners the archive names, `step_owner` (`ADD --chown`) gives every entry the step's `owner`. `mode` does not apply to the entries. |
 | `copy_from.from` `{image: {reference, digest?}}` | — | `COPY --from=<image>`, resolved like an `oci` base. |
 | `run.binds[]` `{from, source, target, exclude[]?}` | empty | Read-only mounts visible to that step only (`RUN --mount=type=bind`). `from` is `"context"` (`source` relative to the target root, without `..`; `exclude` holds the `.dockerignore` patterns, matched with its rules), `{stage: name}` or `{image: {reference, digest?}}` (`source` absolute in that filesystem). `target` is absolute. |
 | `write` step | — | A host-built layer of directories (`dirs`, absolute) and inline files (`files`, absolute paths, modes at most `0o7777`), for `COPY <<EOF /path` and the directory `WORKDIR` creates. A file whose `path` is a directory below goes inside it as `name_in_dir` (`COPY <<EOF /etc` puts `/etc/EOF`); without `name_in_dir` that is a plan error, never a replaced directory. |

@@ -13,9 +13,10 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobMatcher};
-use potter_plan::{IgnoreRules, InputsLayout};
+use potter_plan::{IgnoreRules, InputsLayout, Unpack};
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, fstat, openat, readlinkat, statat};
 
+use crate::archive::{self, Staged, Unpacking};
 use crate::error::{BuildError, io};
 use crate::merge::{Below, Found};
 use crate::tarball::{Meta, TarWriter};
@@ -59,6 +60,16 @@ pub struct InputsSpec<'a> {
     /// Under the docker layout, each of `include` is a path: `*`, `?` and `[` are not wildcards
     /// (a bind mount's source, which BuildKit does not expand).
     pub literal: bool,
+    /// `ADD`, under the docker layout: a source file that is an archive is unpacked into `dest`.
+    pub unpack: Option<UnpackArchives<'a>>,
+}
+
+/// How `ADD` unpacks its archives.
+#[derive(Clone, Copy)]
+pub struct UnpackArchives<'a> {
+    pub owner: Unpack,
+    /// Where the unpacked files' data is staged while the layer is written.
+    pub spill_dir: &'a Path,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,8 +203,8 @@ impl Rules {
 }
 
 /// What an entry of the context is.
-#[derive(Clone)]
-enum Kind {
+#[derive(Debug, Clone)]
+pub(crate) enum Kind {
     Dir,
     /// The path relative to the root, re-opened when written.
     File {
@@ -201,6 +212,16 @@ enum Kind {
     },
     Symlink {
         target: String,
+    },
+    /// A file out of an archive, with the metadata its hard links share.
+    Staged {
+        inode: usize,
+    },
+    Fifo,
+    Device {
+        block: bool,
+        major: u32,
+        minor: u32,
     },
 }
 
@@ -360,6 +381,16 @@ pub(crate) fn open_beneath(root: &OwnedFd, rel: &str) -> Result<OwnedFd, BuildEr
     .map_err(|e| io(format!("opening {rel}"))(e.into()))
 }
 
+/// The regular file `rel` below `root`, opened as [`open_beneath`] opens it.
+fn open_file(root: &OwnedFd, rel: &str) -> Result<std::fs::File, BuildError> {
+    let fd = open_beneath(root, rel)?;
+    let st = fstat(&fd).map_err(|e| io(format!("stat {rel}"))(e.into()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(BuildError::SpecialFile { path: rel.to_string() });
+    }
+    Ok(fd.into())
+}
+
 /// Reads the root's `.potterignore`, if it is a regular file.
 fn potterignore(root: &OwnedFd) -> Result<String, BuildError> {
     let fd = match openat(
@@ -385,9 +416,16 @@ fn potterignore(root: &OwnedFd) -> Result<String, BuildError> {
 }
 
 /// An entry of the layer, keyed by its path in the layer.
-struct Entry {
-    kind: Kind,
-    meta: Meta,
+#[derive(Debug, Clone)]
+pub(crate) struct Entry {
+    pub kind: Kind,
+    pub meta: Meta,
+}
+
+impl Entry {
+    pub(crate) fn new(kind: Kind, meta: Meta) -> Self {
+        Self { kind, meta }
+    }
 }
 
 /// The missing ancestors of every entry of `layer`, and `extra`, as directories with `meta`.
@@ -432,7 +470,7 @@ fn tree_layer(
         let mode = match &item.kind {
             Kind::Symlink { .. } => 0o777,
             Kind::Dir => spec.mode.unwrap_or(0o755),
-            Kind::File { .. } => spec.mode.unwrap_or(if item.mode & 0o111 != 0 { 0o755 } else { 0o644 }),
+            _ => spec.mode.unwrap_or(if item.mode & 0o111 != 0 { 0o755 } else { 0o644 }),
         };
         layer.insert(
             join(dest, &rel),
@@ -610,6 +648,8 @@ fn sources(root: &OwnedFd, pattern: &str, rules: &Rules, literal: bool) -> Resul
 enum Source {
     /// A file, placed by the name it matched under.
     Entry { name: String, item: Item },
+    /// An archive `ADD` unpacks (`rel` is its path in the context).
+    Archive { rel: String },
     /// A directory, whose contents are placed (`rel` is its path in the context).
     Dir { rel: String, items: BTreeMap<String, Item> },
 }
@@ -620,12 +660,15 @@ enum Source {
 /// nothing. A source the ignore rules leave out does not exist. `dest` is resolved through the
 /// symlinks below. What is copied gets the owner and the mode override; directories it needs
 /// are made when missing below, with the owner and the mode override's permissions (else 0755),
-/// as BuildKit's `mkdir -p` makes them, and left alone when they exist.
+/// as BuildKit's `mkdir -p` makes them, and left alone when they exist. With `staged` (`ADD`), a file
+/// that is an archive is unpacked into `dest` instead, always a directory then: `--chmod` does not reach
+/// its entries.
 fn docker_layer(
     spec: &InputsSpec,
     rules: &Rules,
     root: &OwnedFd,
     dest: &str,
+    mut staged: Option<&mut Staged>,
 ) -> Result<BTreeMap<String, Entry>, BuildError> {
     let mut found = Vec::new();
     for pattern in spec.include {
@@ -645,6 +688,9 @@ fn docker_layer(
                     }
                 }
                 _ if rules.excluded(&name) || rules.excluded(&rel) => {}
+                FileType::RegularFile if staged.is_some() && archive::is_archive(open_file(root, &rel)?) => {
+                    found.push(Source::Archive { rel });
+                }
                 FileType::RegularFile => found.push(Source::Entry {
                     name,
                     item: Item {
@@ -681,12 +727,28 @@ fn docker_layer(
     let dest = spec.below.resolve(dest)?;
     let dest = dest.as_str();
     // The image root is a directory too.
+    let made = meta(spec.mode.map_or(0o755, |m| m & 0o777));
     let into = spec.dest.ends_with('/') || found.len() > 1 || dest.is_empty() || spec.below.find(dest) == Found::Dir;
     let mut layer = BTreeMap::new();
     // Directories the placement needs besides the parents of what it places.
     let mut needed = Vec::new();
     for source in found {
         match source {
+            Source::Archive { rel } => {
+                let Some(staged) = staged.as_deref_mut() else { continue };
+                let owner = spec.unpack.is_some_and(|u| u.owner == Unpack::StepOwner);
+                let to = Unpacking {
+                    below: spec.below,
+                    dest,
+                    made: meta(0o755),
+                    owner: owner.then_some(spec.owner),
+                    epoch: spec.epoch,
+                };
+                archive::unpack(open_file(root, &rel)?, &to, &mut layer, staged).map_err(|e| match e {
+                    BuildError::Plan(why) => BuildError::Plan(format!("unpacking {rel}: {why}")),
+                    e => e,
+                })?;
+            }
             Source::Entry { name, item } => {
                 let to = if into {
                     needed.push(dest.to_string());
@@ -695,7 +757,7 @@ fn docker_layer(
                     dest.to_string()
                 };
                 // Nor does a single file replace a directory below (BuildKit's copier).
-                if spec.below.find_no_follow(&to) == Found::Dir {
+                if spec.below.find_no_follow(&to) == Found::Dir || is_dir(&layer, &to) {
                     return Err(BuildError::Plan(format!("cannot replace to directory /{to} with file")));
                 }
                 let meta = copied(&item);
@@ -732,13 +794,12 @@ fn docker_layer(
         }
     }
     // As BuildKit's `mkdir -p` makes them: with `--chmod`'s permissions when given.
-    make_missing_dirs(
-        &mut layer,
-        needed,
-        spec.below,
-        meta(spec.mode.map_or(0o755, |m| m & 0o777)),
-    );
+    make_missing_dirs(&mut layer, needed, spec.below, made);
     Ok(layer)
+}
+
+fn is_dir(layer: &BTreeMap<String, Entry>, path: &str) -> bool {
+    matches!(layer.get(path), Some(Entry { kind: Kind::Dir, .. }))
 }
 
 /// Adds `needed` and the parents of every entry of `layer` as directories with `meta`, unless
@@ -782,28 +843,41 @@ pub fn build_inputs<W: Write>(spec: &InputsSpec, out: W) -> Result<(W, InputsSum
         IgnoreRules::Docker => String::new(),
     };
     let rules = Rules::new(spec, &potterignore)?;
+    let mut staged = match (spec.layout, &spec.unpack) {
+        (InputsLayout::Docker, Some(u)) => Some(Staged::new(u.spill_dir)?),
+        _ => None,
+    };
     let layer = match spec.layout {
         InputsLayout::Tree => tree_layer(spec, &rules, &root, dest)?,
-        InputsLayout::Docker => docker_layer(spec, &rules, &root, dest)?,
+        InputsLayout::Docker => docker_layer(spec, &rules, &root, dest, staged.as_mut())?,
     };
 
     let mut tar = TarWriter::new(out);
     let mut summary = InputsSummary { files: 0, bytes: 0 };
     for (path, Entry { kind, meta }) in &layer {
         match kind {
-            Kind::Dir => tar.dir(path, meta),
+            Kind::Dir => {
+                let opaque = staged.as_ref().is_some_and(|s| s.hides_below(path, spec.below));
+                tar.dir(path, meta)
+                    .and_then(|()| if opaque { tar.opaque(path) } else { Ok(()) })
+            }
             Kind::Symlink { target } => tar.symlink(path, target, meta),
             Kind::File { rel } => {
-                let fd = open_beneath(&root, rel)?;
-                let st = fstat(&fd).map_err(|e| io(format!("stat {rel}"))(e.into()))?;
-                if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-                    return Err(BuildError::SpecialFile { path: rel.clone() });
-                }
-                let size = st.st_size as u64;
+                let mut file = open_file(&root, rel)?;
+                let size = file.metadata().map_err(io(format!("stat {rel}")))?.len();
                 summary.files += 1;
                 summary.bytes += size;
-                tar.file(path, meta, size, &mut std::fs::File::from(fd))
+                tar.file(path, meta, size, &mut file)
             }
+            Kind::Staged { inode } => match staged.as_mut() {
+                Some(s) => s.write(&mut tar, path, *inode).map(|size| {
+                    summary.files += 1;
+                    summary.bytes += size;
+                }),
+                None => Ok(()),
+            },
+            Kind::Fifo => tar.fifo(path, meta),
+            Kind::Device { block, major, minor } => tar.device(path, meta, *block, *major, *minor),
         }
         .map_err(io(format!("writing {path}")))?;
     }
@@ -866,6 +940,7 @@ mod tests {
             layout: InputsLayout::Tree,
             ignore: IgnoreRules::Potter,
             mode: None,
+            unpack: None,
             below: &Below::empty(),
             literal: false,
         };
@@ -917,6 +992,7 @@ mod tests {
             layout: InputsLayout::Docker,
             ignore: IgnoreRules::Docker,
             mode,
+            unpack: None,
             below,
             literal: false,
         };
@@ -1298,6 +1374,7 @@ mod tests {
             layout: InputsLayout::Tree,
             ignore: IgnoreRules::Potter,
             mode: Some(0o600),
+            unpack: None,
             below: &Below::empty(),
             literal: false,
         };
@@ -1436,6 +1513,7 @@ mod tests {
             layout: InputsLayout::Tree,
             ignore: IgnoreRules::Potter,
             mode: None,
+            unpack: None,
             below: &Below::empty(),
             literal: false,
         };
@@ -1541,6 +1619,7 @@ mod tests {
             layout: InputsLayout::Tree,
             ignore: IgnoreRules::Potter,
             mode: None,
+            unpack: None,
             below: &Below::empty(),
             literal: false,
         };

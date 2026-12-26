@@ -7,6 +7,7 @@ Start with the [project README](../README.md) for what potter does, its status a
 | Document | Contents |
 |---|---|
 | [plan-format.md](plan-format.md) | The `potter.plan/v1` plan: canonical form and hashing, shape, `potter.toml` keys, cache keys, secrets in keys, remote cache entries, `--progress json` events, image annotations, attestations |
+| [kiln-build.md](kiln-build.md) | The command line, events and exit codes `kiln build` relies on when it hands potter a Dockerfile |
 | [layer-budget.md](layer-budget.md) | Why layers are a resource in a microVM, the device ceiling per VMM, the composite policy, measured costs and how to choose a budget |
 | [catalog.md](catalog.md) | The signed runtime catalog: contents, the index format, verification, locations and overrides, key rotation, bumping a pin, advisories, the maintainer commands, CI and setup |
 | [rebase.md](rebase.md) | `potter rebase`: what the run base is, what a build records for it, how a patched base replaces it, the refusals and what's not done yet |

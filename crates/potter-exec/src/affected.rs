@@ -49,6 +49,7 @@ fn inputs_digests(t: &Target, repo: &Path) -> Option<Vec<String>> {
                 layout: *layout,
                 ignore: *ignore,
                 mode: *mode,
+                unpack: None,
                 below: &crate::merge::Below::empty(),
                 literal: false,
             };
@@ -124,6 +125,7 @@ mod tests {
             layout: Default::default(),
             ignore: Default::default(),
             mode: None,
+            unpack: None,
         }];
         steps.extend(extra);
         Target {

@@ -52,6 +52,7 @@ pub(crate) fn inputs_step(name: &str, include: &[String]) -> Step {
         layout: InputsLayout::Tree,
         ignore: IgnoreRules::Potter,
         mode: None,
+        unpack: None,
     }
 }
 

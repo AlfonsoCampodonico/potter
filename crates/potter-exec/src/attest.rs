@@ -607,6 +607,7 @@ mod tests {
                         layout: Default::default(),
                         ignore: Default::default(),
                         mode: None,
+                        unpack: None,
                     },
                     Step::Run {
                         name: "build".into(),

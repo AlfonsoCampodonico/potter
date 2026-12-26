@@ -9,6 +9,9 @@
 
 use std::collections::BTreeMap;
 
+/// How deep `${A:-${B:-…}}` may nest: each level is a call.
+const MAX_NESTING: usize = 100;
+
 /// Variable scope used while expanding: ARG and ENV values by name.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Vars {
@@ -67,6 +70,29 @@ pub(crate) fn expand_words(text: &str, vars: &Vars, escape: char) -> Result<Vec<
     let mut s = Scanner::new(text, vars, escape);
     let mut out = Out::new(true);
     s.run(None, false, false, &mut out)?;
+    out.flush();
+    Ok(out.words)
+}
+
+/// The words of an instruction's line, for its heredocs (BuildKit's `heredocsFromLine`): split outside
+/// quotes, with quotes, escapes and variables left as written.
+pub(crate) fn raw_words(line: &str) -> Result<Vec<String>, String> {
+    unset_words(line, true, true)
+}
+
+/// A heredoc's delimiter split into words, quotes removed, then kept (BuildKit's `heredocFromMatch`).
+pub(crate) fn heredoc_words(text: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    Ok((unset_words(text, false, false)?, unset_words(text, true, false)?))
+}
+
+/// `text` split with the escape character `\` and every variable left as written.
+fn unset_words(text: &str, raw_quotes: bool, raw_escapes: bool) -> Result<Vec<String>, String> {
+    let vars = Vars::default();
+    let mut s = Scanner::new(text, &vars, '\\');
+    s.keep_unset = true;
+    s.raw_quotes = raw_quotes;
+    let mut out = Out::new(true);
+    s.run(None, raw_escapes, false, &mut out)?;
     out.flush();
     Ok(out.words)
 }
@@ -135,6 +161,12 @@ struct Scanner<'a> {
     escape: char,
     /// lex.go `SkipProcessQuotes`: quotes are ordinary characters.
     skip_quotes: bool,
+    /// lex.go `RawQuotes`: quotes stay in the result.
+    raw_quotes: bool,
+    /// lex.go `SkipUnsetEnv`: an unset variable stays as written.
+    keep_unset: bool,
+    /// The `$`s being expanded.
+    nesting: usize,
 }
 
 fn is_special_param(c: char) -> bool {
@@ -153,6 +185,9 @@ impl<'a> Scanner<'a> {
             vars,
             escape,
             skip_quotes: false,
+            raw_quotes: false,
+            keep_unset: false,
+            nesting: 0,
         }
     }
 
@@ -198,7 +233,7 @@ impl<'a> Scanner<'a> {
                     out.cur.push_str(&v);
                 }
                 '"' if !self.skip_quotes => {
-                    let v = self.double_quoted(raw)?;
+                    let v = self.double_quoted(raw, preserve)?;
                     out.cur.push_str(&v);
                 }
                 _ => {
@@ -237,10 +272,18 @@ impl<'a> Scanner<'a> {
     fn single_quoted(&mut self, preserve: bool) -> Result<String, String> {
         self.pos += 1;
         let mut r = String::new();
+        if self.raw_quotes {
+            r.push('\'');
+        }
         loop {
             match self.next() {
                 None => return Err("unexpected end of statement while looking for matching single-quote".into()),
-                Some('\'') => return Ok(r),
+                Some('\'') => {
+                    if self.raw_quotes {
+                        r.push('\'');
+                    }
+                    return Ok(r);
+                }
                 Some(c) => {
                     if preserve && c == self.escape {
                         r.push(c);
@@ -251,14 +294,20 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn double_quoted(&mut self, raw: bool) -> Result<String, String> {
+    fn double_quoted(&mut self, raw: bool, preserve: bool) -> Result<String, String> {
         self.pos += 1;
         let mut r = String::new();
+        if self.raw_quotes {
+            r.push('"');
+        }
         loop {
             match self.peek() {
                 None => return Err("unexpected end of statement while looking for matching double-quote".into()),
                 Some('"') => {
                     self.pos += 1;
+                    if self.raw_quotes {
+                        r.push('"');
+                    }
                     return Ok(r);
                 }
                 Some('$') => r.push_str(&self.dollar()?),
@@ -275,7 +324,7 @@ impl<'a> Scanner<'a> {
                                 self.pos += 1;
                             }
                             // Other escapes stay as-is; patterns need the escape doubled.
-                            Some(_) if raw => r.push(c),
+                            Some(_) if raw && (!self.raw_quotes || preserve) => r.push(c),
                             Some(_) => {}
                         }
                     }
@@ -315,13 +364,31 @@ impl<'a> Scanner<'a> {
         self.vars.get(name)
     }
 
+    /// Whether `name` stays as written.
+    fn unset(&self, name: &str) -> bool {
+        self.keep_unset && self.var(name).is_none()
+    }
+
     /// lex.go `processDollar`; the scanner is at the `$`.
     fn dollar(&mut self) -> Result<String, String> {
+        if self.nesting == MAX_NESTING {
+            return Err(format!("a substitution nests more than {MAX_NESTING} deep"));
+        }
+        self.nesting += 1;
+        let v = self.substitution();
+        self.nesting -= 1;
+        v
+    }
+
+    fn substitution(&mut self) -> Result<String, String> {
         self.pos += 1;
         if self.peek() != Some('{') {
             let name = self.name();
             if name.is_empty() {
                 return Ok("$".into());
+            }
+            if self.unset(&name) {
+                return Ok(format!("${name}"));
             }
             return Ok(self.var(&name).unwrap_or("").to_string());
         }
@@ -336,6 +403,9 @@ impl<'a> Scanner<'a> {
         let mut chs = ch.map(String::from).unwrap_or_default();
         let mut null_is_unset = false;
         if ch == Some('}') {
+            if self.unset(&name) {
+                return Ok(format!("${{{name}}}"));
+            }
             return Ok(self.var(&name).unwrap_or("").to_string());
         }
         if ch == Some(':') {
@@ -352,6 +422,9 @@ impl<'a> Scanner<'a> {
                     return Err(unsupported(&chs));
                 }
                 let mut word = self.sub('}', raw, raw, "syntax error: missing '}'")?;
+                if self.unset(&name) {
+                    return Ok(format!("${{{name}{chs}{word}}}"));
+                }
                 let value = self.var(&name);
                 let unset = value.is_none() || (null_is_unset && value == Some(""));
                 match c {
@@ -390,6 +463,9 @@ impl<'a> Scanner<'a> {
                 }
                 let pattern = self.sub('/', true, true, "syntax error: missing '/' in ${}")?;
                 let replacement = self.sub('}', true, false, "syntax error: missing '}'")?;
+                if self.unset(&name) {
+                    return Ok(format!("${{{name}/{pattern}/{replacement}}}"));
+                }
                 let value = self.var(&name).unwrap_or("");
                 let pat =
                     parse_pattern(&pattern).map_err(|e| format!("invalid pattern ({pattern}) in substitution: {e}"))?;
@@ -438,31 +514,73 @@ fn parse_pattern(pattern: &str) -> Result<Vec<Pat>, String> {
     Ok(out)
 }
 
-/// Match `pat` at `ti` with Perl-style preference (lazy or greedy stars, as lex.go's regexes); `?` and `*` do
-/// not match a newline (Go's `.`). Returns the end of the match.
-fn match_at(pat: &[Pat], text: &[char], ti: usize, greedy: bool) -> Option<usize> {
-    let Some((first, rest)) = pat.split_first() else {
-        return Some(ti);
-    };
-    match first {
-        Pat::Lit(c) => (text.get(ti) == Some(c)).then(|| match_at(rest, text, ti + 1, greedy))?,
-        Pat::Any => (text.get(ti).is_some_and(|&c| c != '\n')).then(|| match_at(rest, text, ti + 1, greedy))?,
-        Pat::Star => {
-            let max = text[ti.min(text.len())..].iter().take_while(|&&c| c != '\n').count();
-            if greedy {
-                (0..=max).rev().find_map(|n| match_at(rest, text, ti + n, greedy))
-            } else {
-                (0..=max).find_map(|n| match_at(rest, text, ti + n, greedy))
+/// The leftmost match of `pat` in `text` at or after `from` (only at `from` when `anchored`), with
+/// Perl-style preference: lazy or greedy stars, as lex.go's regexes. `?` and `*` do not match a newline
+/// (Go's `.`). Returns the match's start and end.
+///
+/// Every state of the pattern advances together, as in Go's `regexp`, so the time is bounded by the
+/// pattern's length times the text's whatever the stars.
+fn find(pat: &[Pat], text: &[char], from: usize, anchored: bool, greedy: bool) -> Option<(usize, usize)> {
+    /// The states to try at one position, best first: a place in the pattern and where its match started.
+    struct States {
+        list: Vec<(usize, usize)>,
+        seen: Vec<bool>,
+    }
+    impl States {
+        /// Adds `at` and, past each star there, the states a star that matches nothing leads to.
+        fn add(&mut self, pat: &[Pat], mut at: usize, start: usize, greedy: bool) {
+            let mut lazy = Vec::new();
+            while !std::mem::replace(&mut self.seen[at], true) {
+                match pat.get(at) {
+                    Some(Pat::Star) if greedy => self.list.push((at, start)),
+                    Some(Pat::Star) => lazy.push((at, start)),
+                    _ => {
+                        self.list.push((at, start));
+                        break;
+                    }
+                }
+                at += 1;
             }
+            self.list.extend(lazy.into_iter().rev());
         }
     }
+    let empty = || States {
+        list: Vec::new(),
+        seen: vec![false; pat.len() + 1],
+    };
+    let mut now = empty();
+    let mut best = None;
+    for i in from..=text.len() {
+        if best.is_none() && (i == from || !anchored) {
+            now.add(pat, 0, i, greedy);
+        }
+        if now.list.is_empty() {
+            break;
+        }
+        let mut next = empty();
+        for &(at, start) in &now.list {
+            let Some(p) = pat.get(at) else {
+                best = Some((start, i));
+                break;
+            };
+            let Some(&c) = text.get(i) else { continue };
+            match p {
+                Pat::Lit(l) if *l == c => next.add(pat, at + 1, start, greedy),
+                Pat::Any if c != '\n' => next.add(pat, at + 1, start, greedy),
+                Pat::Star if c != '\n' => next.add(pat, at, start, greedy),
+                _ => {}
+            }
+        }
+        now = next;
+    }
+    best
 }
 
 fn trim_prefix(word: &str, value: &str, greedy: bool) -> Result<String, String> {
     let pat = parse_pattern(word).map_err(|e| format!("invalid pattern ({word}) in substitution: {e}"))?;
     let text: Vec<char> = value.chars().collect();
-    Ok(match match_at(&pat, &text, 0, greedy) {
-        Some(end) => text[end..].iter().collect(),
+    Ok(match find(&pat, &text, 0, true, greedy) {
+        Some((_, end)) => text[end..].iter().collect(),
         None => value.to_string(),
     })
 }
@@ -539,7 +657,7 @@ fn expand_template(t: &str) -> String {
 /// `regexp.ReplaceAllString` / first-match replacement of a greedy, unanchored shell pattern.
 fn replace(pat: &[Pat], value: &str, replacement: &str, all: bool) -> String {
     let text: Vec<char> = value.chars().collect();
-    let find = |from: usize| (from..=text.len()).find_map(|s| match_at(pat, &text, s, true).map(|e| (s, e)));
+    let find = |from: usize| find(pat, &text, from, false, true);
     // lex.go uses the replacement literally for `/`; only `//` (ReplaceAllString) expands `$` templates.
     let repl = if all {
         expand_template(replacement)
@@ -864,6 +982,27 @@ mod tests {
         for p in [r"\", r"\x", r"\\\"] {
             assert!(parse_pattern(p).is_err(), "{p:?}");
         }
+    }
+
+    /// What would take a backtracking matcher longer than anyone waits.
+    #[test]
+    fn patterns_match_in_bounded_time() {
+        let vars = v(&[("A", &"a".repeat(3000))]);
+        let stars = "*a".repeat(200);
+        assert_eq!(ex(&format!("${{A#{stars}b}}"), &vars).len(), 3000);
+        assert_eq!(ex(&format!("${{A#{stars}}}"), &vars).len(), 2800);
+        assert_eq!(ex(&format!("${{A##{stars}}}"), &vars), "");
+        assert_eq!(ex(&format!("${{A%%{stars}b}}"), &vars).len(), 3000);
+        assert_eq!(ex(&format!("${{A//{stars}b/x}}"), &vars).len(), 3000);
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        let vars = Vars::new();
+        let nested = |n: usize| format!("{}x{}", "${A:-".repeat(n), "}".repeat(n));
+        assert_eq!(ex(&nested(100), &vars), "x");
+        assert!(expand(&nested(101), &vars, '\\').unwrap_err().contains("nests"));
+        assert!(expand(&nested(100_000), &vars, '\\').is_err());
     }
 
     #[test]

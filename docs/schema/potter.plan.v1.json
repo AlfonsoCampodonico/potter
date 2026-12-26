@@ -755,6 +755,17 @@
             },
             "owner": {
               "type": "string"
+            },
+            "unpack": {
+              "description": "Unpack archives (`ADD`); `docker` layout only.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Unpack"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "additionalProperties": false,
@@ -1029,6 +1040,21 @@
         "provider",
         "build",
         "image"
+      ]
+    },
+    "Unpack": {
+      "description": "`ADD`: an `inputs` step unpacks each source file that is a tar archive (plain or compressed with\ngzip, bzip2, xz or zstd, by its content) into `dest`. Who owns the unpacked entries:",
+      "oneOf": [
+        {
+          "description": "The owners the archive names.",
+          "type": "string",
+          "const": "archive_owner"
+        },
+        {
+          "description": "The step's `owner` (`ADD --chown`).",
+          "type": "string",
+          "const": "step_owner"
+        }
       ]
     }
   }

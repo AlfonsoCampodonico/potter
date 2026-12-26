@@ -30,6 +30,7 @@ pub(crate) fn sample_plan() -> Plan {
         layout: InputsLayout::Tree,
         ignore: IgnoreRules::Potter,
         mode: None,
+        unpack: None,
     };
     let mut config = ImageConfig::new("/app", "root");
     config.port = Some(8080);

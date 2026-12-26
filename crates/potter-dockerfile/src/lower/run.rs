@@ -7,7 +7,7 @@ use potter_plan::{Bind, BindSource, CacheMount, Command, SecretRef, Sharing, Ste
 use super::util::{self, Flags};
 use super::{Lowerer, Source, StageCx, State, is_proxy_arg, step_name};
 use crate::error::LowerError;
-use crate::syntax::{Args, Instruction};
+use crate::syntax::{Args, Instruction, parse_heredoc};
 
 /// The first heredoc delimiter tried for a shebang script; `_1`, `_2`, … follow when the body contains it.
 const HEREDOC_DELIMITER: &str = "POTTER_HEREDOC";
@@ -38,7 +38,7 @@ struct MountSpec {
 
 impl Lowerer<'_> {
     pub(super) fn run(&mut self, sx: &mut StageCx, ins: &Instruction) -> Result<(), LowerError> {
-        let mut flags = Flags::new(ins, self.escape);
+        let mut flags = Flags::new(ins);
         let mount_values = flags.strings("mount")?;
         let network = match flags.string("network")?.as_deref() {
             None | Some("default") => true,
@@ -111,15 +111,12 @@ impl Lowerer<'_> {
                     }
                     return Ok(state.shell_command(text));
                 }
-                let lone = ins.heredocs.len() == 1
-                    && text.split_whitespace().count() == 1
-                    && text.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with("<<");
-                if lone {
-                    let data = &ins.heredocs[0].content;
-                    if let Some(script) = shebang_script(data) {
+                if parse_heredoc(text).is_ok_and(|h| h.is_some()) {
+                    let data = ins.heredocs[0].text();
+                    if let Some(script) = shebang_script(&data) {
                         return Ok(state.shell_command(&script));
                     }
-                    return Ok(state.shell_command(data));
+                    return Ok(state.shell_command(&data));
                 }
                 let mut script = text.to_string();
                 for h in &ins.heredocs {
@@ -129,7 +126,7 @@ impl Lowerer<'_> {
                 }
                 Ok(state.shell_command(&script))
             }
-            Args::Words(_) => Err(LowerError::at(ins.line, "internal error: RUN arguments")),
+            _ => Err(LowerError::at(ins.line, "internal error: RUN arguments")),
         }
     }
 

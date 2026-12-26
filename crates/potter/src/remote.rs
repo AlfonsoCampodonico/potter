@@ -86,6 +86,7 @@ pub fn pack(root: &Path, dockerignore: Option<&str>, keep: &[String]) -> Result<
             IgnoreRules::Potter
         },
         mode: None,
+        unpack: None,
         below: &potter_exec::merge::Below::empty(),
         literal: false,
     };

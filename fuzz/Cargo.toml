@@ -1,0 +1,44 @@
+# Fuzz targets, run by scripts/fuzz.sh. A workspace of its own: it needs a nightly compiler, and nothing else
+# builds it.
+[package]
+name = "potter-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+potter-dockerfile = { path = "../crates/potter-dockerfile" }
+potter-exec = { path = "../crates/potter-exec" }
+potter-plan = { path = "../crates/potter-plan" }
+tar = "0.4.44"
+tempfile = "3"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lower"
+path = "fuzz_targets/lower.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "archive"
+path = "fuzz_targets/archive.rs"
+test = false
+doc = false
+bench = false

@@ -29,6 +29,7 @@ pub(crate) fn inputs(name: &str, include: Vec<String>) -> Step {
         layout: InputsLayout::Tree,
         ignore: IgnoreRules::Potter,
         mode: None,
+        unpack: None,
     }
 }
 

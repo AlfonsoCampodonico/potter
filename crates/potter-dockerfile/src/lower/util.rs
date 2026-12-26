@@ -3,7 +3,7 @@
 use crate::error::LowerError;
 use crate::syntax::Instruction;
 
-/// An instruction's `--name[=value]` flags, values unquoted as BuildKit's `extractBuilderFlags` does. Each
+/// An instruction's `--name[=value]` flags. Each
 /// accessor consumes the flags it reads; `finish` refuses what is left, as `BFlags.Parse` does.
 pub(super) struct Flags {
     line: usize,
@@ -11,14 +11,10 @@ pub(super) struct Flags {
 }
 
 impl Flags {
-    pub(super) fn new(ins: &Instruction, escape: char) -> Self {
+    pub(super) fn new(ins: &Instruction) -> Self {
         Flags {
             line: ins.line,
-            items: ins
-                .flags
-                .iter()
-                .map(|f| (f.name.clone(), f.value.as_deref().map(|v| unquote(v, escape))))
-                .collect(),
+            items: ins.flags.iter().map(|f| (f.name.clone(), f.value.clone())).collect(),
         }
     }
 
@@ -35,42 +31,48 @@ impl Flags {
         taken
     }
 
-    /// A string flag: the last value given.
-    pub(super) fn string(&mut self, name: &str) -> Result<Option<String>, LowerError> {
-        let mut last = None;
-        for v in self.take(name) {
-            match v {
-                Some(v) => last = Some(v),
-                None => return Err(LowerError::at(self.line, format!("missing a value on flag: {name}"))),
-            }
+    /// The one value of a flag that is given at most once.
+    fn once(&mut self, name: &str) -> Result<Option<Option<String>>, LowerError> {
+        let mut taken = self.take(name);
+        if taken.len() > 1 {
+            return Err(LowerError::at(self.line, format!("duplicate flag specified: --{name}")));
         }
-        Ok(last)
+        Ok(taken.pop())
+    }
+
+    fn missing(&self, name: &str) -> LowerError {
+        LowerError::at(self.line, format!("missing a value on flag: --{name}"))
+    }
+
+    /// A string flag.
+    pub(super) fn string(&mut self, name: &str) -> Result<Option<String>, LowerError> {
+        match self.once(name)? {
+            Some(None) => Err(self.missing(name)),
+            given => Ok(given.flatten()),
+        }
     }
 
     /// A repeatable string flag, in order.
     pub(super) fn strings(&mut self, name: &str) -> Result<Vec<String>, LowerError> {
-        let mut out = Vec::new();
-        for v in self.take(name) {
-            match v {
-                Some(v) => out.push(v),
-                None => return Err(LowerError::at(self.line, format!("missing a value on flag: {name}"))),
-            }
-        }
-        Ok(out)
+        let taken = self.take(name).into_iter();
+        taken.map(|v| v.ok_or_else(|| self.missing(name))).collect()
     }
 
     /// A boolean flag: `--name`, `--name=true` or `--name=false`.
     pub(super) fn bool(&mut self, name: &str) -> Result<bool, LowerError> {
-        let mut value = false;
-        for v in self.take(name) {
-            value = match v.as_deref() {
-                None | Some("") => true,
-                Some(s) => parse_bool(s).ok_or_else(|| {
-                    LowerError::at(self.line, format!("expecting boolean value for flag {name}, not: {s}"))
-                })?,
-            };
+        match self.once(name)? {
+            None => Ok(false),
+            Some(None) => Ok(true),
+            Some(Some(v)) => match v.to_ascii_lowercase().as_str() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                "" => Err(self.missing(name)),
+                _ => Err(LowerError::at(
+                    self.line,
+                    format!("expecting boolean value for flag --{name}, not: {v}"),
+                )),
+            },
         }
-        Ok(value)
     }
 
     /// Whether a flag was given (it stays unconsumed).
@@ -84,26 +86,6 @@ impl Flags {
             None => Ok(()),
         }
     }
-}
-
-/// Remove quotes and escapes from a flag word, as BuildKit's `extractBuilderFlags` does.
-pub(crate) fn unquote(value: &str, escape: char) -> String {
-    let mut out = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            None if c == '\'' || c == '"' => quote = Some(c),
-            _ if c == escape => {
-                if let Some(n) = chars.next() {
-                    out.push(n);
-                }
-            }
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 /// The comma-separated fields of a `--mount` value: lowercased keys, raw values (`None` for a bare key).
@@ -295,13 +277,6 @@ mod tests {
         assert_eq!(parse_duration("10"), None);
         assert_eq!(parse_duration("-1s"), None);
         assert_eq!(parse_duration("s"), None);
-    }
-
-    #[test]
-    fn flag_values_are_unquoted() {
-        assert_eq!(unquote("type=cache,target=\"/a b\"", '\\'), "type=cache,target=/a b");
-        assert_eq!(unquote("a\\,b", '\\'), "a,b");
-        assert_eq!(unquote("'x'", '`'), "x");
     }
 
     #[test]

@@ -139,6 +139,17 @@ impl IgnoreRules {
     }
 }
 
+/// `ADD`: an `inputs` step unpacks each source file that is a tar archive (plain or compressed with
+/// gzip, bzip2, xz or zstd, by its content) into `dest`. Who owns the unpacked entries:
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Unpack {
+    /// The owners the archive names.
+    ArchiveOwner,
+    /// The step's `owner` (`ADD --chown`).
+    StepOwner,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
@@ -157,6 +168,9 @@ pub enum Step {
         /// Applied to every copied entry (`COPY --chmod`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
+        /// Unpack archives (`ADD`); `docker` layout only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unpack: Option<Unpack>,
     },
     Run {
         name: String,

@@ -1,0 +1,202 @@
+---
+source: crates/potter-dockerfile/tests/lower.rs
+expression: l.target
+---
+{
+  "name": "app",
+  "root": ".",
+  "provider": "dockerfile",
+  "build": {
+    "base": {
+      "kind": "oci",
+      "reference": "scratch"
+    },
+    "steps": [
+      {
+        "kind": "inputs",
+        "name": "add-4",
+        "include": [
+          "release.tar.gz"
+        ],
+        "exclude": [],
+        "dest": "/gz",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker",
+        "unpack": "archive_owner"
+      },
+      {
+        "kind": "inputs",
+        "name": "add-5",
+        "include": [
+          "release.tar.bz2"
+        ],
+        "exclude": [],
+        "dest": "/bz2/",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker",
+        "unpack": "archive_owner"
+      },
+      {
+        "kind": "inputs",
+        "name": "add-6",
+        "include": [
+          "release.tar.xz"
+        ],
+        "exclude": [],
+        "dest": "/xz",
+        "owner": "33:44",
+        "layout": "docker",
+        "ignore": "docker",
+        "unpack": "step_owner"
+      },
+      {
+        "kind": "inputs",
+        "name": "add-7",
+        "include": [
+          "release.tar.zst"
+        ],
+        "exclude": [],
+        "dest": "/zst",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker",
+        "mode": 384,
+        "unpack": "archive_owner"
+      },
+      {
+        "kind": "inputs",
+        "name": "add-8",
+        "include": [
+          "no-suffix",
+          "not-really.tar.gz",
+          "gzipped-text.gz"
+        ],
+        "exclude": [],
+        "dest": "/mixed/",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker",
+        "unpack": "archive_owner"
+      },
+      {
+        "kind": "inputs",
+        "name": "add-9",
+        "include": [
+          "no-suffix"
+        ],
+        "exclude": [],
+        "dest": "/kept.tar",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker"
+      },
+      {
+        "kind": "inputs",
+        "name": "copy-10",
+        "include": [
+          "no-suffix"
+        ],
+        "exclude": [],
+        "dest": "/copied.tar",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker"
+      },
+      {
+        "kind": "inputs",
+        "name": "add-11",
+        "include": [
+          "corners.tar"
+        ],
+        "exclude": [],
+        "dest": "/corners",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker",
+        "unpack": "archive_owner"
+      },
+      {
+        "kind": "inputs",
+        "name": "add-14",
+        "include": [
+          "image.tar"
+        ],
+        "exclude": [],
+        "dest": "/img",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker",
+        "unpack": "archive_owner"
+      },
+      {
+        "kind": "inputs",
+        "name": "add-15",
+        "include": [
+          "over.tar"
+        ],
+        "exclude": [],
+        "dest": "/img",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker",
+        "unpack": "archive_owner"
+      },
+      {
+        "kind": "inputs",
+        "name": "add-16",
+        "include": [
+          "again.tar"
+        ],
+        "exclude": [],
+        "dest": "/img",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker",
+        "unpack": "archive_owner"
+      },
+      {
+        "kind": "write",
+        "name": "workdir-17",
+        "dirs": [
+          "/img"
+        ],
+        "files": [],
+        "owner": "0:0"
+      },
+      {
+        "kind": "inputs",
+        "name": "add-18",
+        "include": [
+          "no-suffix"
+        ],
+        "exclude": [],
+        "dest": "/img/",
+        "owner": "0:0",
+        "layout": "docker",
+        "ignore": "docker",
+        "unpack": "archive_owner"
+      }
+    ]
+  },
+  "image": {
+    "base": {
+      "kind": "oci",
+      "reference": "scratch"
+    },
+    "runtime_steps": [],
+    "export": [],
+    "files": [],
+    "config": {
+      "env": {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      },
+      "workdir": "/img",
+      "user": "",
+      "labels": {}
+    },
+    "processes": {},
+    "services": {}
+  }
+}

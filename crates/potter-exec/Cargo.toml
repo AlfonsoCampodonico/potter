@@ -31,6 +31,8 @@ thiserror = "2.0.21"
 toml = "0.9"
 vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "81b180d9574a4880955f4dea0a7ca783601522da" }
 zstd = "0.14.0"
+bzip2 = "0.6"
+liblzma = { version = "0.4", features = ["static"] }
 
 [dev-dependencies]
 filetime = "0.2.26"

@@ -15,7 +15,7 @@ use potter_plan::{Base, CacheMount, CatalogRef, Chain, CopySource, InputsLayout,
 use crate::base::{BaseImage, KnownBases, resolve_base_known};
 use crate::catalog_build::recipe::OS_FULL;
 use crate::error::{BuildError, io};
-use crate::inputs::{InputsSpec, build_inputs};
+use crate::inputs::{InputsSpec, UnpackArchives, build_inputs};
 use crate::merge::{Below, LayerOpen, read_file};
 use crate::ns::{StepRun, mount_points, run_step, wrap};
 use crate::sandboxed::SandboxCtx;
@@ -1393,6 +1393,7 @@ fn host_layer(
             layout,
             ignore,
             mode,
+            unpack,
             ..
         } => {
             let (uid, gid, _) = ids(who, ctx.store, ctx.home, layers, &format!("step {sname}"))?;
@@ -1401,6 +1402,7 @@ fn host_layer(
                 InputsLayout::Docker => Below::of(&openers(ctx.store, ctx.home, layers))?,
                 InputsLayout::Tree => Below::empty(),
             };
+            let spill = ctx.home.runs();
             let spec = InputsSpec {
                 root: source_root,
                 include,
@@ -1411,6 +1413,10 @@ fn host_layer(
                 layout: *layout,
                 ignore: *ignore,
                 mode: *mode,
+                unpack: unpack.map(|owner| UnpackArchives {
+                    owner,
+                    spill_dir: &spill,
+                }),
                 below: &below,
                 literal: false,
             };

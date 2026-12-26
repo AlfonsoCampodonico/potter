@@ -1,14 +1,17 @@
-//! Dockerfile builds end to end, checked against `docker buildx` (design §10): each fixture in
-//! `fixtures/dockerfile` holds the filesystem manifest and the normalised config buildx produced for it
-//! (`scripts/dockerfile-snapshot.sh`), and `potter build -f` must produce the same.
+//! Dockerfile builds end to end, checked against `docker buildx` (design §10): `potter build -f` must
+//! produce the filesystem and the config buildx produces for each fixture in `fixtures/dockerfile`.
+//!
+//! With `POTTER_TEST_BUILDX=1` (CI) buildx builds the same context in the same test run, and nothing is
+//! relaxed. Without it, the fixture's snapshot of an earlier buildx build stands in
+//! (`scripts/dockerfile-snapshot.sh`), for machines and executors without Docker.
 //!
 //! Linux only, and the bases come from Docker Hub: the builds skip without `POTTER_TEST_NETWORK=1` or
 //! without the executor's prerequisites (`POTTER_TEST_EXECUTOR`, `ns` by default: `VMKIT_SANDBOX`; `vm`:
 //! also `POTTER_TEST_KERNEL` and `POTTER_TEST_KILN_INIT`, as `scripts/vm-tests.sh` sets them).
 //! `POTTER_REQUIRE_DOCKERFILE_TESTS=1` turns a skip into a failure.
 //!
-//! Comparison: the filesystem manifests line for line, except that an entry a `COPY` placed from the
-//! context without `--chmod` compares only its exec bits (a checkout's modes follow the umask); the configs
+//! Comparison: the filesystem manifests line for line, except that, against a snapshot, an entry a `COPY`
+//! placed from the context without `--chmod` compares only its exec bits (a checkout's modes follow the umask); the configs
 //! field for field, `Env` as a set, leaving out `created`, `history`, `rootfs` and the fields kiln-oci cannot
 //! write yet (`potter_exec::assemble::UNSUPPORTED_CONFIG_FIELDS`).
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -445,7 +448,41 @@ mod build {
         Some((ctx, dir, manifest, plan))
     }
 
-    /// Build fixture `name` and compare it with buildx's snapshot for this platform.
+    /// Whether buildx builds every fixture too (`POTTER_TEST_BUILDX=1`).
+    fn live() -> bool {
+        std::env::var_os("POTTER_TEST_BUILDX").is_some_and(|v| v == "1")
+    }
+
+    /// `context` built by `docker buildx`, on the builder in use: its filesystem manifest and its config.
+    fn buildx(context: &Path) -> (String, Value) {
+        let out = tempfile::tempdir().unwrap();
+        let tar = out.path().join("image.tar");
+        let mut cmd = std::process::Command::new("docker");
+        cmd.args(["buildx", "build", "--provenance=false", "--sbom=false", "--output"])
+            .arg(format!("type=oci,dest={}", tar.display()));
+        if context.join(TOKEN).exists() {
+            cmd.arg("--secret")
+                .arg(format!("id=token,src={}", context.join(TOKEN).display()));
+        }
+        let run = cmd.arg(context).output().expect("docker, for POTTER_TEST_BUILDX=1");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "docker buildx build failed:\n{stderr}");
+        let layout = out.path().join("layout");
+        tar::Archive::new(std::fs::File::open(&tar).unwrap())
+            .unpack(&layout)
+            .unwrap();
+        oci_fs::layout_snapshot(&layout, &platform().replace('-', "/")).unwrap()
+    }
+
+    /// The committed snapshot of fixture `name` for this platform.
+    fn snapshot(name: &str) -> (String, Value) {
+        let read = |suffix: &str| {
+            std::fs::read_to_string(fixture_dir(name).join(format!("expected.{}.{suffix}", platform()))).unwrap()
+        };
+        (read("fs"), serde_json::from_str(&read("config.json")).unwrap())
+    }
+
+    /// Build fixture `name` and compare it with what buildx makes of it.
     fn check(name: &str) {
         let Some((ctx, dir, manifest, plan)) = build(name) else {
             return;
@@ -455,13 +492,12 @@ mod build {
         let config_digest = manifest["config"]["digest"].as_str().unwrap();
         let config: Value = serde_json::from_slice(&read_blob(&ctx, config_digest)).unwrap();
 
-        let fixture = fixture_dir(name);
-        let expected_fs = std::fs::read_to_string(fixture.join(format!("expected.{}.fs", platform()))).unwrap();
-        let expected_config: Value = serde_json::from_str(
-            &std::fs::read_to_string(fixture.join(format!("expected.{}.config.json", platform()))).unwrap(),
-        )
-        .unwrap();
-        let mut diff = compare_fs(&expected_fs, &fs, &context_paths(&plan, dir.path()));
+        let ((expected_fs, expected_config), relaxed) = if live() {
+            (buildx(dir.path()), BTreeSet::new())
+        } else {
+            (snapshot(name), context_paths(&plan, dir.path()))
+        };
+        let mut diff = compare_fs(&expected_fs, &fs, &relaxed);
         diff.extend(compare_config(&expected_config, &config));
         assert!(
             diff.is_empty(),
@@ -502,6 +538,11 @@ mod build {
         let (code, _, stderr) = potter(&ctx, vm, &["build"], dir.path());
         assert_eq!(code, 2, "{stderr}");
         assert!(stderr.contains("read-only step disks in kiln's build mode"), "{stderr}");
+    }
+
+    #[test]
+    fn add_archive() {
+        check("add-archive");
     }
 
     #[test]
