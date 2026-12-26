@@ -225,6 +225,24 @@ fn node_serves_on_the_catalog() {
     serves("node");
 }
 
+/// As `pnpm init` writes it: a hash in packageManager, and devEngines, which npm refuses.
+#[test]
+fn node_pnpm_serves_on_the_catalog() {
+    serves("node-pnpm");
+}
+
+/// Yarn 4 with its default linker, Plug'n'Play.
+#[test]
+fn node_yarn_serves_on_the_catalog() {
+    serves("node-yarn");
+}
+
+/// Yarn 1, known from its lockfile alone.
+#[test]
+fn node_yarn1_serves_on_the_catalog() {
+    serves("node-yarn1");
+}
+
 #[test]
 fn bun_serves_on_the_catalog() {
     serves("bun");

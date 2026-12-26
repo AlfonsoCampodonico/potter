@@ -509,3 +509,25 @@ fn an_interrupted_build_stops_its_step() {
     assert_eq!(build.wait().unwrap().code(), Some(130));
     until("the step is killed", || !running(&marker));
 }
+
+#[test]
+fn warm_vms_are_refused_where_there_can_be_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let hash: String = Sha256::digest("t").iter().map(|b| format!("{b:02x}")).collect();
+    let tenants = dir.path().join("tenants.toml");
+    std::fs::write(&tenants, format!("[tenant.a]\ntoken_sha256 = \"{hash}\"\n")).unwrap();
+    let out = Command::new(POTTER)
+        .args(["serve", "--listen=127.0.0.1:0", "--warm-vms=1", "--tenants"])
+        .arg(&tenants)
+        .arg("--state")
+        .arg(dir.path().join("state"))
+        .args(["--", "--executor=ns"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text(&out).contains("--warm-vms needs `--executor vm`"),
+        "{}",
+        text(&out)
+    );
+}

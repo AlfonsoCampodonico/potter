@@ -81,6 +81,18 @@ pub fn kiln_spec(spec: &BuildSpec, cfg: &VmConfig) -> Result<kb::BuildSpec, Buil
     })
 }
 
+/// What a warm VM is given for `spec`.
+pub fn warm_build(spec: &kb::BuildSpec) -> kb::WarmBuild {
+    kb::WarmBuild {
+        layers: spec.layers.clone(),
+        root: spec.root,
+        cache_disks: spec.cache_disks.clone(),
+        output: spec.output.clone(),
+        network: spec.network,
+        source_date_epoch: spec.source_date_epoch,
+    }
+}
+
 pub fn kiln_step(step: &RunStep) -> kb::RunStep {
     kb::RunStep {
         id: step.id,

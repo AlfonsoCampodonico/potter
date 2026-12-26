@@ -44,13 +44,18 @@ impl Provider for NodeProvider {
         let mut d = Vec::new();
         let pm = js::detect_pm(repo, &pkg, opts, ProviderId::Node, &mut d)?;
         let node = js::node_version(repo, &pkg, opts, &mut d)?;
-        let mut steps = js::deps_steps(pm, repo, "");
+        let mut steps = js::deps_steps(pm, repo, &pkg, ProviderId::Node, "", &mut d)?;
         steps.push(source());
         if pkg.script("build").is_some() {
-            steps.push(run("build", Command::Argv(pm.run_script("build")), &[], &[]));
+            steps.push(run(
+                "build",
+                Command::Argv(pm.run_script("build")),
+                js::step_env(pm, repo)?,
+                &[],
+            ));
         }
         if let Some(prune) = pm.prune() {
-            steps.push(run("prune", prune, &[], &[]));
+            steps.push(prune);
         }
         let port = port(opts, 3000, &mut d);
         let mut config = ImageConfig::new("/app", NONROOT);
@@ -92,7 +97,16 @@ impl Provider for NodeProvider {
                 "start script",
                 ["package.json scripts.start"],
             ));
-            (vec![export("/app", "/app")], pm.run_script("start"))
+            if opts.web_cmd.is_none()
+                && let Some(tool) = pm.missing_at_start(&pkg)
+            {
+                return Err(DetectError::NeedsConfig {
+                    provider: ProviderId::Node,
+                    message: format!("package.json's start script runs {tool}, which the image doesn't have"),
+                    key: opts.key("process.web.cmd"),
+                });
+            }
+            (vec![export("/app", "/app")], pm.start(&pkg))
         } else if let Some(cmd) = &opts.web_cmd {
             (vec![export("/app", "/app")], cmd.clone())
         } else {

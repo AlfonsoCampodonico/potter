@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use assert_cmd::Command;
 use potter_exec::BuildError;
 use potter_exec::vm::backend::{BuildBackend, BuildSpec, BuildVm};
-use potter_exec::vm::kiln_backend::KilnBackend;
+use potter_exec::vm::kiln_backend::{KilnBackend, WarmBuildVm};
 use potter_exec::vm::kiln_map::VmConfig;
 use support::{Counting, Ctx, VmEnv};
 
@@ -464,4 +464,214 @@ fn user_namespaces_are_refused_in_a_step() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// A warm VM is given a build with everything one can bring, and the next build boots its own.
+#[test]
+fn a_warm_vm_builds_what_a_cold_one_does() {
+    let Some((ctx, env)) = setup() else { return };
+    if vmm() != kiln_run::VmmKind::Firecracker {
+        return;
+    }
+    let (_reg, _dir, base) = support::serve_vm_busybox();
+    let repo = repo();
+    let mut step = run(
+        "use",
+        r#"mkdir /app && test "$(cat /run/secrets/tok)" = kiln-secret-warm
+        n=$(cat /root/.c/n 2>/dev/null || echo 0); echo $((n+1)) > /root/.c/n; echo count=$((n+1))"#,
+    );
+    if let potter_plan::Step::Run {
+        cache_mounts, secrets, ..
+    } = &mut step
+    {
+        cache_mounts.push(potter_plan::CacheMount {
+            id: "c".into(),
+            target: "/root/.c".into(),
+            sharing: Default::default(),
+        });
+        secrets.push(potter_plan::SecretRef {
+            id: "tok".into(),
+            target: "/run/secrets/tok".into(),
+        });
+    }
+    // More layers than a warm VM on x86_64 has slots for, so its bottom ones are squashed.
+    let mut steps: Vec<_> = (0..12)
+        .map(|i| run(&format!("l{i}"), &format!("echo {i} > /l{i}")))
+        .collect();
+    let (state, lines) = ctx.vm_chain_with(
+        &ctx.target(&base, steps.clone()),
+        repo.path(),
+        &backend(&ctx, env),
+        false,
+        &[],
+    );
+    state.unwrap_or_else(|e| panic!("{e}: {lines:?}"));
+    steps.push(step);
+    steps.push(run("more", "cat /l0 /l11 > /app/all"));
+    let target = ctx.target(&base, steps);
+    let secret = [("tok", &b"kiln-secret-warm"[..])];
+
+    let cfg = VmConfig::new(vmm(), env.kernel.clone(), env.init.clone());
+    let warm = std::sync::Arc::new(WarmBuildVm::boot(&ctx.store, &cfg).unwrap());
+    assert!(warm.alive());
+    let backend = KilnBackend::new(&ctx.store, cfg).unwrap().with_warm(Some(warm.clone()));
+    let mut built = Vec::new();
+    for want in ["count=1", "count=2"] {
+        // The second build runs every step again.
+        let (state, lines) = ctx.vm_chain_with(&target, repo.path(), &backend, want == "count=2", &secret);
+        let state = state.unwrap_or_else(|e| panic!("{e}: {lines:?}"));
+        assert!(lines.iter().any(|l| l == want), "{want}: {lines:?}");
+        assert!(!warm.alive(), "the first build takes the VM");
+        built.push(
+            state
+                .layers
+                .iter()
+                .map(|l| l.descriptor.digest.to_string())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(built[0], built[1]);
+}
+
+/// Every process below `pid`, by its command name.
+fn below(pid: u32) -> Vec<(u32, String)> {
+    let all: Vec<(u32, u32, String)> = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|p| {
+            let pid = p.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(p.path().join("stat")).ok()?;
+            let (name, rest) = stat.rsplit_once(") ")?;
+            let parent = rest.split(' ').nth(1)?.parse().ok()?;
+            Some((pid, parent, name.split_once('(')?.1.to_string()))
+        })
+        .collect();
+    let mut out = vec![(pid, String::new())];
+    let mut i = 0;
+    while i < out.len() {
+        let of = out[i].0;
+        out.extend(all.iter().filter(|p| p.1 == of).map(|p| (p.0, p.2.clone())));
+        i += 1;
+    }
+    out.split_off(1)
+}
+
+/// What each VMM below `pid` holds of memory, in MiB. vmkit's sandbox runs it as `/vmm`.
+fn vmms(pid: u32) -> Vec<u64> {
+    let rss = |pid: u32| {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+        Some(line.trim().split(' ').next()?.parse::<u64>().ok()? / 1024)
+    };
+    (below(pid).iter().filter(|p| p.1 == "vmm"))
+        .filter_map(|p| rss(p.0))
+        .collect()
+}
+
+/// `potter serve --warm-vms 1`: each build takes a VM that waits, and none is used twice. Prints what
+/// that saves and what a waiting VM costs, past the test harness's capture.
+#[test]
+fn the_daemon_builds_on_warm_vms() {
+    use sha2::Digest as _;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let Some((ctx, env)) = setup() else { return };
+    if vmm() != kiln_run::VmmKind::Firecracker {
+        return;
+    }
+    let (_reg, _dir, base) = support::serve_vm_busybox();
+    let repo = repo();
+    std::fs::write(
+        repo.path().join("Dockerfile"),
+        // A step that would see what a build before it left in the VM.
+        format!("FROM {base}\nRUN test ! -e /tmp/seen && test ! -e /seen && touch /tmp/seen /seen\n"),
+    )
+    .unwrap();
+    let potter = env!("CARGO_BIN_EXE_potter");
+    let mut took = Vec::new();
+    let mut idle = 0;
+    for warm in [false, true] {
+        let dir = tempfile::tempdir_in(ctx.home.root()).unwrap();
+        let token: String = sha2::Sha256::digest("t").iter().map(|b| format!("{b:02x}")).collect();
+        let tenants = dir.path().join("tenants.toml");
+        std::fs::write(&tenants, format!("[tenant.a]\ntoken_sha256 = \"{token}\"\n")).unwrap();
+        let mut daemon = std::process::Command::new(potter)
+            .args(["serve", "--listen=127.0.0.1:0", "--tenants"])
+            .arg(&tenants)
+            .arg("--state")
+            .arg(dir.path().join("state"))
+            .arg(format!("--warm-vms={}", u8::from(warm)))
+            .args(["--", "--executor=vm", "--vmm=firecracker", "--kernel"])
+            .arg(&env.kernel)
+            .arg("--kiln-init")
+            .arg(&env.init)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, log) = std::sync::mpsc::channel();
+        let err = BufReader::new(daemon.stderr.take().unwrap());
+        std::thread::spawn(move || {
+            for l in err.lines().map_while(Result::ok) {
+                eprintln!("daemon: {l}");
+                let _ = tx.send(l);
+            }
+        });
+        let until = |what: &str| loop {
+            let l = log
+                .recv_timeout(Duration::from_secs(120))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            if l.contains(what) {
+                return l;
+            }
+        };
+        let url = until("listening on ").replace("listening on ", "");
+        let build = |i: usize| {
+            let start = Instant::now();
+            let out = std::process::Command::new(potter)
+                .args(["build", "--remote", &url, "--no-cache", "-f"])
+                .arg(repo.path().join("Dockerfile"))
+                .arg(format!("--output=oci-archive={}", dir.path().join("i.tar").display()))
+                .arg(repo.path())
+                .env("POTTER_TOKEN", "t")
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{err}");
+            assert!(!err.contains("warning: the warm VM"), "{err}");
+            let started = until("started for a");
+            assert_eq!(started.contains("on a warm VM"), warm, "build {i}: {started}");
+            start.elapsed().as_millis()
+        };
+        let mut times = Vec::new();
+        for i in 0..4 {
+            if warm {
+                until("one booted in");
+                idle = vmms(daemon.id())
+                    .into_iter()
+                    .max()
+                    .unwrap_or_else(|| panic!("no VMM waits: {:?}", below(daemon.id())));
+            }
+            times.push(build(i));
+        }
+        if warm {
+            until("one booted in");
+        }
+        let left = below(daemon.id());
+        // SAFETY: a plain system call, on a child that has not been waited for.
+        unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) };
+        assert!(daemon.wait().unwrap().success());
+        let there = |p: &(u32, String)| Path::new(&format!("/proc/{}", p.0)).exists();
+        let stopped = Instant::now();
+        while left.iter().any(there) {
+            assert!(stopped.elapsed() < Duration::from_secs(10), "{left:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The first build also converts the base.
+        times.remove(0);
+        took.push(times);
+    }
+    let text = format!(
+        "\nwarm-vms: builds took {:?} ms cold and {:?} ms warm; a waiting VM holds {idle} MiB\n",
+        took[0], took[1]
+    );
+    std::io::stderr().write_all(text.as_bytes()).unwrap();
 }

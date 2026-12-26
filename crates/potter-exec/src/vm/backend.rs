@@ -118,6 +118,11 @@ pub struct StepOutcome {
 pub trait BuildBackend: Sync {
     /// `Capabilities.max_virtio_devices` of the VMM.
     fn max_devices(&self) -> usize;
+    /// The layer disks the next VM has room for beside `mounts` cache disks, when that is fewer
+    /// than its devices allow: a warm VM's slots were chosen before its build was known.
+    fn layer_room(&self, _mounts: usize) -> Option<usize> {
+        None
+    }
     /// Boots a VM: `Config{mode: Build}`, then `Hello` and `Ready`.
     fn start(&self, spec: BuildSpec) -> Result<Box<dyn BuildVm>, BuildError>;
 }

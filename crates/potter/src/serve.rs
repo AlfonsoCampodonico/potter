@@ -12,7 +12,6 @@ use std::convert::Infallible;
 use std::io::Seek;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -26,10 +25,12 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
+
+use crate::pool::{self, Pool, Worker};
 
 /// The header that holds the [`BuildRequest`].
 pub const REQUEST_HEADER: &str = "potter-build";
@@ -308,6 +309,10 @@ pub struct ServeArgs {
     /// The largest build context, in MiB
     #[arg(long, default_value_t = 2048)]
     max_context: u64,
+    /// VMs kept booted for the next builds, each used for one build;
+    /// needs `--executor vm` with Firecracker
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    warm_vms: u16,
     /// Passed on to every `potter build`, after `--`: at least --executor
     #[arg(last = true, required = true)]
     build_flags: Vec<String>,
@@ -323,6 +328,7 @@ struct Server {
     max_context: u64,
     build_flags: Vec<String>,
     program: PathBuf,
+    pool: Option<Arc<Pool>>,
     next: AtomicU64,
 }
 
@@ -354,6 +360,11 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
     // Contexts of a server that was killed.
     let _ = std::fs::remove_dir_all(state.join("contexts"));
     std::fs::create_dir_all(state.join("contexts")).map_err(|e| format!("--state: {e}"))?;
+    let program = std::env::current_exe().map_err(|e| format!("finding potter itself: {e}"))?;
+    let pool = match args.warm_vms {
+        0 => None,
+        n => Some(Pool::new(n.into(), &program, &args.build_flags, &state)?),
+    };
     let server = Arc::new(Server {
         tenants,
         slots: Semaphore::new(args.max_builds.into()),
@@ -362,7 +373,8 @@ pub fn serve(args: ServeArgs) -> Result<(), String> {
         max_queue: args.max_queue.into(),
         max_context: args.max_context << 20,
         build_flags: args.build_flags,
-        program: std::env::current_exe().map_err(|e| format!("finding potter itself: {e}"))?,
+        program,
+        pool,
         next: AtomicU64::new(1),
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -380,6 +392,7 @@ async fn accept(server: Arc<Server>, listen: SocketAddr, tls: Option<Arc<Tls>>) 
     let at = listener.local_addr().map_err(|e| e.to_string())?;
     eprintln!("listening on http{}://{at}", if tls.is_some() { "s" } else { "" });
     let stop = |k| signal(k).map_err(|e| format!("handling signals: {e}"));
+    let keeper = server.pool.clone().map(|p| tokio::spawn(p.keep()));
     let (mut term, mut int) = (stop(SignalKind::terminate())?, stop(SignalKind::interrupt())?);
     loop {
         let stream = tokio::select! {
@@ -407,8 +420,15 @@ async fn accept(server: Arc<Server>, listen: SocketAddr, tls: Option<Arc<Tls>>) 
         });
     }
     drop(listener);
+    // The builds that are left can still have the VMs that wait, but need no new ones.
+    if let Some(keeper) = keeper {
+        keeper.abort();
+    }
     while server.admitted.load(Ordering::SeqCst) > 0 {
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if let Some(pool) = &server.pool {
+        pool.stop().await;
     }
     // The last events of the last build leave the socket.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -586,7 +606,6 @@ async fn run(server: &Server, tenant: usize, job: Job, tx: &mpsc::Sender<Bytes>)
         s = slots => s,
         () = tx.closed() => return,
     };
-    eprintln!("build {id}: started for {}", tenant.name);
     let _ = tx.send(line(json!({"event": "started", "build": id}))).await;
     let written = Mutex::new(None);
     let mut result = child(server, tenant, job, &written, tx).await;
@@ -650,29 +669,43 @@ async fn child(
 ) -> std::io::Result<i32> {
     let home = server.state.join("tenants").join(&tenant.name);
     std::fs::create_dir_all(&home)?;
-    let mut child = tokio::process::Command::new(&server.program)
-        .arg("build")
-        .args(&server.build_flags)
-        .args(["--progress=json", "--tenant", &tenant.name])
-        .args(&job.args)
-        .arg("--")
-        .arg(&job.context)
-        .env("POTTER_HOME", home.join("potter"))
-        .env("KILN_HOME", home.join("kiln"))
-        // Never the server's own login: a tenant without one is anonymous.
-        .env(
-            "DOCKER_CONFIG",
-            tenant.docker_config.clone().unwrap_or(home.join("no-registry-login")),
-        )
-        // The secrets: neither its arguments nor a file on disk, which others could read.
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let (out, err) = (child.stdout.take(), child.stderr.take());
-    let (out, err) = (out.expect("piped"), err.expect("piped"));
-    let stdin = child.stdin.take();
+    let mut args = server.build_flags.clone();
+    args.extend(["--progress=json".into(), "--tenant".into(), tenant.name.clone()]);
+    args.extend(job.args.iter().cloned());
+    args.extend(["--".into(), job.context.display().to_string()]);
+    // Never the server's own login: a tenant without one is anonymous.
+    let login = tenant.docker_config.clone().unwrap_or(home.join("no-registry-login"));
+    let env = [
+        ("POTTER_HOME", home.join("potter")),
+        ("KILN_HOME", home.join("kiln")),
+        ("DOCKER_CONFIG", login),
+    ];
+    let request = pool::Job {
+        args,
+        env: env.map(|(k, v)| (k.to_string(), v)).into(),
+    };
+    let warm = match &server.pool {
+        Some(p) => p.take(&request).await,
+        None => None,
+    };
+    let how = if warm.is_some() { ", on a warm VM" } else { "" };
+    eprintln!("build {}: started for {}{how}", job.id, tenant.name);
+    // The secrets go to stdin: neither its arguments nor a file on disk, which others could read.
+    let Worker {
+        mut child,
+        stdin,
+        out,
+        err,
+    } = match warm {
+        Some(w) => w,
+        None => Worker::spawn(
+            tokio::process::Command::new(&server.program)
+                .arg("build")
+                .args(&request.args)
+                .envs(&request.env)
+                .kill_on_drop(true),
+        )?,
+    };
     let secrets = async {
         if let Some(mut to) = stdin {
             // A build that failed before it read them says so itself.
@@ -720,8 +753,7 @@ async fn child(
     Ok(child.wait().await?.code().unwrap_or(137))
 }
 
-async fn forward(from: impl AsyncRead + Unpin, tx: &mpsc::Sender<Bytes>, event: impl Fn(&str) -> Option<Bytes>) {
-    let mut from = BufReader::new(from);
+async fn forward(mut from: impl AsyncBufRead + Unpin, tx: &mpsc::Sender<Bytes>, event: impl Fn(&str) -> Option<Bytes>) {
     let mut buf = Vec::new();
     while matches!(from.read_until(b'\n', &mut buf).await, Ok(n) if n > 0) {
         let text = String::from_utf8_lossy(&buf);

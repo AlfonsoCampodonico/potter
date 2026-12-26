@@ -115,9 +115,14 @@ impl Provider for StaticProvider {
                 cref("node", Some(js::node_version(repo, &pkg, opts, &mut d)?.version)),
             )
         };
-        let mut steps = js::deps_steps(pm, repo, "");
+        let mut steps = js::deps_steps(pm, repo, &pkg, ProviderId::Static, "", &mut d)?;
         steps.push(source());
-        steps.push(run("build", Command::Argv(pm.run_script("build")), &[], &[]));
+        steps.push(run(
+            "build",
+            Command::Argv(pm.run_script("build")),
+            js::step_env(pm, repo)?,
+            &[],
+        ));
 
         let port = port(opts, 8080, &mut d);
         let mut config = ImageConfig::new("/srv/www", NONROOT);

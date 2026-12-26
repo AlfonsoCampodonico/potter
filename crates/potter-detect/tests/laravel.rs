@@ -125,7 +125,7 @@ fn horizon_and_pnpm_assets() {
     let t = detect("laravel-horizon-pnpm").target;
     assert_eq!(
         command(&t, "node-deps"),
-        "corepack enable && pnpm install --frozen-lockfile"
+        "npm install --global --no-audit --no-fund 'pnpm@9.15.0' && pnpm install --frozen-lockfile"
     );
     assert_eq!(command(&t, "assets"), "pnpm run build");
     assert_eq!(process(&t, "worker"), "php artisan horizon");

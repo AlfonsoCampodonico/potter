@@ -334,7 +334,11 @@ impl Session {
             cache_root,
             network,
         } = boot;
-        let plan = disks::plan_disks(prefix.len(), uses.len(), backend.max_devices(), later.len(), network)?;
+        let max_devices = match backend.layer_room(uses.len()) {
+            Some(room) => (backend::fixed_devices(network) + uses.len() + room).min(backend.max_devices()),
+            None => backend.max_devices(),
+        };
+        let plan = disks::plan_disks(prefix.len(), uses.len(), max_devices, later.len(), network)?;
         let mut layers = Vec::new();
         let rest = if plan.squash > 0 {
             layers.push(disks::squashed(store, home, &prefix[..plan.squash])?);

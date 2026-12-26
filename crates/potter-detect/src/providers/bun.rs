@@ -54,7 +54,7 @@ impl Provider for BunProvider {
             [format!("{lock} is present")],
         ));
         let bun = js::bun_version(repo, &pkg, opts, &mut d)?;
-        let mut steps = js::deps_steps(Pm::Bun, repo, "");
+        let mut steps = js::deps_steps(Pm::Bun, repo, &pkg, ProviderId::Bun, "", &mut d)?;
         steps.push(source());
         if pkg.script("build").is_some() {
             steps.push(run("build", Command::Argv(Pm::Bun.run_script("build")), &[], &[]));
