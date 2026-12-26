@@ -1,0 +1,13 @@
+name = "php-ext-redis"
+line = "8.4"
+version = "6.2.0"
+kind = "extension"
+requires = ["os-min", "php@8.4"]
+abi = { php-api = "20240924" }
+source = "https://snapshot.debian.org/package/php-redis/"
+license = "PHP-3.01"
+smoke = '''
+set -eu
+test -z "$(php -r 'exit(0);' 2>&1)"
+php -r 'exit((new Redis())->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_IGBINARY) ? 0 : 1);'
+'''

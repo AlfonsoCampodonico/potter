@@ -47,6 +47,8 @@ pub struct SandboxCtx {
     pub potter: PathBuf,
     /// Where each sandbox's run directory is made.
     pub runs: PathBuf,
+    /// The private networks steps with network may reach (`egress::parse_allow`).
+    pub allow: Vec<vmkit::net::Cidr>,
 }
 
 /// Held for a whole build: other builds may run alongside, the sweep may not.

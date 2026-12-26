@@ -15,20 +15,19 @@ image was made. Detection only parses files; it never runs your code.
 | Detection and planning (`potter detect`, `potter plan`) | Works on Linux and macOS. 10 providers: `php`, `laravel`, `node`, `bun`, `deno`, `static`, `python`, `ruby`, `go`, `rust` |
 | `potter.toml` overrides, explicit plans, zero-config monorepo targets | Works |
 | `potter build --executor ns` (rootless Linux namespaces) | Works, Linux only |
-| Detected targets (catalog bases) | Node, Bun, Deno, Python, Ruby, Go, Rust and static targets build on potter's signed runtime catalog, one line per runtime ([docs/catalog.md](docs/catalog.md)). PHP and Laravel targets are still lowered onto upstream Debian trixie images plus install steps (`potter-exec/src/stopgap.rs`) |
+| Detected targets (catalog bases) | PHP, Laravel, Node, Bun, Deno, Python, Ruby, Go, Rust and static targets build on potter's signed runtime catalog, one line per runtime ([docs/catalog.md](docs/catalog.md)). A PHP line or extension the catalog does not have builds on the official PHP image from Docker Hub instead, and says so (`potter-exec/src/stopgap.rs`) |
 | Remote cache, target graph and `copy`, `--affected`, build secrets, `--progress json` | Works |
 | Layer budget and composite base | Works for every executor |
 | `potter rebase` (a patched base without a rebuild) | Works, Linux only (runtime steps re-run with `--executor ns` or `--executor vm`). Local store only: a rebased image isn't pushed with attestations yet |
 | `--output oci-archive=` and `oci-layout=` | Works. Standard, compressed OCI images for `docker load`, containerd and Kubernetes; needs one target, like `registry=` |
 | `--output registry=`, SBOM, provenance, signing, `potter verify` | Works. KMS keys (`kms://`) are refused; there is no transparency log or keyless signing |
 | `--executor vm` (one microVM per target chain) | Works on Linux with KVM and Firecracker or Cloud Hypervisor |
-| PHP web images (nginx + php-fpm as kiln-init `services`) | Planned and refused at build time (exit 2) until kiln-init starts services. Laravel with Octane on Swoole has no services and is not affected |
-| PHP layers the stopgap cannot map (for example Octane's RoadRunner and FrankenPHP servers) | Refused, naming the catalog milestone (P3) |
+| PHP web images (nginx + php-fpm) | Work: as kiln-init `services` in a microVM, through a small launcher in an ordinary container ([PHP and Laravel images](#php-and-laravel-images)) |
+| Octane on RoadRunner or FrankenPHP, and PHP extensions neither the catalog nor potter's install steps know | Refused, by name |
 | Dockerfile frontend (`potter plan -f`, `potter build -f`) | Works on `ns` and `vm`, with refusals named by line (exit 2). `ADD` of a local archive is not supported yet (P5b), and `RUN --mount=type=bind` is refused on `vm` |
 | `potter catalog ls`, `resolve`, `verify`, `affected` | Works. The catalog is built and published by CI (`.github/workflows/catalog.yml`) |
 | Builds in Kubernetes | Works in an unprivileged pod with its own user namespace: `deploy/Dockerfile`, `deploy/job.yaml` and [docs/kubernetes.md](docs/kubernetes.md) |
 | Build daemon (`potter serve`, `potter build --remote`) | Works: a queue, tenants with their own token, cache and limits, streamed progress, TLS, build secrets; pushes the image or sends it back ([docs/daemon.md](docs/daemon.md)); VMs booted ahead of their builds (`--warm-vms`, Firecracker) |
-| PHP in the catalog | Not started |
 
 `potter build` refuses unsupported parts of a plan by name, with the milestone that ships them
 (exit 2).
@@ -98,7 +97,7 @@ The image is written to the kiln store (`$KILN_HOME`) and tagged `potter/<target
   `max_layers` layers (default 10, range 3-128). Over the budget, the base image's layers merge into
   one composite first, then the lowest step layers. See [docs/layer-budget.md](docs/layer-budget.md).
 - **Image user.** Detected apps run as `nonroot` (65532:65532) and read their files, which belong to
-  root, except PHP, whose nginx and php-fpm start as root. See [Image user](#image-user).
+  root. See [Image user](#image-user).
 
 ## Architecture
 
@@ -176,7 +175,9 @@ flowchart LR
 `potter build --executor ns` runs `run` steps in rootless Linux namespaces through vmkit's sandbox.
 Each step gets an overlay of its base and earlier layers, a nested user namespace with no capability
 over its network namespace, and seccomp. A step has no network unless the plan gives it one
-(`network = true`), and then only through vmkit's egress policy. Each step's diff is sealed into a
+(`network = true`), and then only through vmkit's egress policy, which refuses private addresses;
+`--allow-egress <host|CIDR>` opens one, such as a package mirror's
+([docs/kubernetes.md](docs/kubernetes.md#a-private-package-mirror)). Each step's diff is sealed into a
 layer and recorded in the cache.
 
 The image is the run base, the `export` paths, and the generated files, converted by kiln. Every
@@ -256,8 +257,8 @@ and refuses the image (exit 4) if kiln merges a different number of layers than 
 
 A detected app runs as `65532:65532` (`nonroot`, with the home `/home/nonroot`), by number so that
 Kubernetes accepts it under `runAsNonRoot`. Its files belong to root and it can only read them, apart
-from what its framework writes: Next.js `.next`, Rails `db`, `log`, `storage` and `tmp`, Deno
-`.deno`. An app that writes elsewhere in its own directory, for example a SQLite file or uploads,
+from what its framework writes: Laravel `storage` and `bootstrap/cache`, Next.js `.next`, Rails `db`,
+`log`, `storage` and `tmp`, Deno `.deno`. An app that writes elsewhere in its own directory, for example a SQLite file or uploads,
 names the paths in `potter.toml`:
 
 ```toml
@@ -266,15 +267,42 @@ writable = ["data"]    # in the image, relative to its workdir, or absolute; cre
 user = "1000:1000"     # another user; "root" for how images were before
 ```
 
-- PHP and Laravel images run as root: nginx and php-fpm start as root and run their workers as
-  `www-data`.
-- A target whose port is below 1024 runs as root unless `user` says otherwise.
+- A target whose port is below 1024 runs as root unless `user` says otherwise. A PHP one's php-fpm
+  workers then run as `www-data`, which owns the writable paths.
 - Explicit plans (`provider = "none"`) run as root unless they set `user`. Dockerfile targets run as
   the Dockerfile says.
 
 `potter plan --explain` shows the user and where it came from. The image has a small Debian: `sh` is
 dash, the usual tools are busybox's, and there is no bash or apt. An explicit plan that needs those
 in its image adds `os-full` to `run_catalog`.
+
+### PHP and Laravel images
+
+The `web` process of a PHP image is nginx on port 8080, with php-fpm behind it on a socket. php-fpm is
+a *service* of that process: it starts first, nginx starts once the socket is there, and when either
+exits the image stops.
+
+- **In a kiln microVM**, kiln-init runs the services, from the image's `dev.kiln.services` label.
+- **In an ordinary container** (`--output`: Docker, containerd, Kubernetes), the entrypoint is
+  `/etc/potter/launch`, a shell script potter writes that does the same, passes the stop signal on and
+  exits with the status of the process that ended.
+
+A Laravel image also has the processes `worker` (`php artisan queue:work`, or Horizon) and `scheduler`
+(`php artisan schedule:work`). Run them from the same image by replacing the entrypoint, which starts
+neither nginx nor php-fpm:
+
+```yaml
+containers:
+  - name: worker
+    image: registry.example/app
+    command: ["php", "artisan", "queue:work"]
+```
+
+The sockets, pid files and temporary files of nginx and php-fpm are in `/tmp`, so with a read-only root
+filesystem mount something writable there and on Laravel's `storage`. Set `APP_KEY` and the rest of the
+configuration in the environment: a `.env` file is not needed. `PHP_FPM_MAX_CHILDREN` (16) is the most
+requests PHP serves at once. `[target.app.php] nginx_conf` and `fpm_pool` replace the two configurations;
+the pool must listen on `/tmp/php-fpm.sock`.
 
 ### Cache and supply chain
 

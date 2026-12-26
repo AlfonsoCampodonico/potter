@@ -19,8 +19,8 @@ checked in CI.
   `build` (a chain), and `image`.
 - `build.base`, one of:
   - `{kind: "catalog", layers: [{name, version?}]}`: layers of the signed catalog by name and line,
-    resolved to digests at build time ([catalog.md](catalog.md)). A base that names a PHP-only layer
-    is lowered through the stopgap instead;
+    resolved to digests at build time ([catalog.md](catalog.md)). A base that names a PHP layer
+    the catalog does not have is lowered through the stopgap instead;
   - `{kind: "oci", reference, digest?}`;
   - `{kind: "stage", name}`: the final state of `stages.<name>` of the same target.
 - `build.steps[]`, internally tagged by `kind`:
@@ -73,7 +73,7 @@ serialise and hash as before.
 |---|---|
 | `[target.<name>]` `root`, `provider`, `port` | Build root (relative); force a provider (`php`, `laravel`, `node`, `bun`, `deno`, `static`, `python`, `ruby`, `go`, `rust`, or `none` for an explicit plan); listen port. |
 | `[target.<name>.runtime]` `php`, `node`, `bun`, `deno`, `python`, `ruby`, `go`, `rust`, `extensions` | Version lines and extra PHP extensions. Always wins over detection; a line the catalog does not have is refused at plan time (exit 2). |
-| `[target.<name>.php]` `nginx_conf`, `fpm_pool`, `octane_server`, `port` | Replace the generated configs (repo-relative files); pick the Octane server; port alias. |
+| `[target.<name>.php]` `nginx_conf`, `fpm_pool`, `octane_server`, `port` | Replace the generated configs (repo-relative files; the pool must listen on `/tmp/php-fpm.sock`); pick the Octane server; port alias. |
 | `[target.<name>.node]` `package_manager` | `npm`, `pnpm`, `yarn` or `bun`; its lockfile must exist. |
 | `[target.<name>.python]` `package_manager`; `[target.<name>.python.django]` `collectstatic` | `uv`, `poetry`, `pipenv` or `pip` (its lockfile must exist); turn Django's `collectstatic` step off. |
 | `[target.<name>.steps.<step>]` `run`, `inputs`, `skip`, `after`, `network`, `cache`, `secrets` | Override a detected step; with `after`, insert a new one. `cache` ids mount at `/cache/<id>`; `secrets` ids (from `potter build --secret`) mount read-only at `/run/secrets/<id>`. |
@@ -84,7 +84,7 @@ serialise and hash as before.
 | `[target.<name>]` `export` | Extra paths in the image: relative to the target root (copied under the image workdir, e.g. `/out/data` for Go/Rust) or absolute. Explicit plans default to `/app`. |
 | `[target.<name>.base]` `catalog`/`oci`, `run_catalog`/`run_oci` | Explicit plans only. |
 | `[target.<name>.image]` `max_layers` | The most layers the image may have: 3-128, default 10. Over it, the bottom layers merge into one composite, the base's first, never across the run base's top. `potter build --max-layers` overrides it for every target. Above 13 (Firecracker on x86_64), potter warns. See [layer-budget.md](layer-budget.md). |
-| `[target.<name>.image]` `user` | The user the image runs as, a name or an id, optionally with `:group`. Detected targets default to `65532:65532`, PHP and ports below 1024 to `root`, explicit plans to `root`. |
+| `[target.<name>.image]` `user` | The user the image runs as, a name or an id, optionally with `:group`. Detected targets default to `65532:65532`, ports below 1024 to `root`, explicit plans to `root`. |
 | `[target.<name>.image]` `writable` | Paths in the image that belong to that user, relative to the workdir or absolute, on top of those the framework writes. Created when missing. An `image-permissions` step at the end of the build sets them, and makes the other files readable by all. |
 | `discover` (top level) | `false` turns off zero-config monorepo targets (directories with their own manifest when the root has none). Declared `[target.*]` entries otherwise merge over discovered ones. |
 | `[apt]` `build`, `runtime`, `snapshot` | Debian packages from a pinned snapshot.debian.org date. |

@@ -7,7 +7,8 @@ use crate::error::CatalogError;
 use crate::fetch::Verified;
 use crate::index::{Arch, Entry, Kind};
 
-/// Names only the PHP stack provides; a non-PHP plan never asks for them.
+/// Names only the PHP stack provides; a non-PHP plan never asks for them. The catalog holds some of
+/// them ([`crate::php`]).
 pub const PHP_ONLY: &[&str] = &[
     "php",
     "php-fpm",
@@ -18,7 +19,7 @@ pub const PHP_ONLY: &[&str] = &[
     "frankenphp",
 ];
 
-const PHP_EXT_PREFIX: &str = "php-ext-";
+pub(crate) const PHP_EXT_PREFIX: &str = "php-ext-";
 
 pub fn is_php_only(name: &str) -> bool {
     PHP_ONLY.contains(&name) || name.starts_with(PHP_EXT_PREFIX)
@@ -162,7 +163,7 @@ fn check_abi(chosen: &BTreeMap<&str, &Entry>) -> Result<(), CatalogError> {
             }
         }
     }
-    for key in ["python-abi", "ruby-api"] {
+    for key in ["python-abi", "ruby-api", "php-api"] {
         let Some(rt) = chosen
             .values()
             .find(|e| e.kind == Kind::Runtime && e.abi.contains_key(key))

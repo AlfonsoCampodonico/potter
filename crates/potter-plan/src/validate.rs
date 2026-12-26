@@ -625,10 +625,11 @@ mod tests {
     #[test]
     fn existing_plans_hash_unchanged() {
         // Hashes computed at 904be4a, before stages, binds, write steps and the new config fields.
+        // The laravel plan itself changed when its image stopped running as root; its hash is from then.
         for (fixture, expected) in [
             (
                 "laravel",
-                "sha256:80bd285521d96a128a4978edaca37624328540d5e6cfc4e8c2a5c5b1e307df4f",
+                "sha256:38e84550161c260d7143d19e75e83ed5b860c18ba9ed887f7e10a788a9c8f264",
             ),
             (
                 "explicit_go",

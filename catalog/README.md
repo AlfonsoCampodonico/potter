@@ -15,12 +15,18 @@ every smoke test, and writes a signed OCI layout.
 | `python`, `ruby` | os-min + os-full + build-tools | compiled from source into `/usr/local` |
 | `poetry`, `pipenv` | os-min + os-full + python | a venv in `/usr/local/lib/<tool>` from hashed wheels |
 | `static-server` | os-min + os-full | busybox httpd from Debian's busybox-static, unpacked |
+| `php`, `nginx` | os-min + os-full | Debian's packages, unpacked, with the libraries os-min lacks |
+| `php-fpm`, `php-ext-intl`, `php-ext-gd`, `php-ext-redis` | os-min + os-full + php | the same, on top of `php` |
+| `composer` | os-min + os-full + php | Composer's release file |
 
 os-min is in every image, so it holds only what apps need at run time; a recipe's shell steps may
 use os-full, and what the recipe installs must run without it (the smoke test runs on os-min).
 
-Only os-min, os-full and build-tools hold Debian packages. Every other layer installs under `/usr/local`
-and leaves no dpkg state, and no recipe may delete a file of the layers it builds on.
+Only os-min, os-full and build-tools hold installed Debian packages. No other layer leaves dpkg state:
+the PHP layers and nginx unpack theirs, keeping Debian's paths, and the rest install under `/usr/local`.
+The libraries the unpacked packages need go to `/usr/lib` itself, never to `/usr/lib/<arch>-linux-gnu`, so
+that no layer holds a file of os-full, build-tools or an `apt` step. No recipe may delete a file of
+the layers it builds on.
 
 ## Bumping a pin
 
@@ -39,6 +45,10 @@ Every download is pinned by URL and SHA-256, one per architecture, picked with
    `os-full/potter.toml`, whose `packages` steps are the same; the same date is in
    `build-tools/potter.toml` and `static-server/potter.toml`. Bump them together, and `version` of
    os-min, os-full and build-tools to the point release (`/etc/debian_version`).
+5. PHP and nginx: change `snapshot` in every copy of `debian.sh` (`catalog/php/debian.sh` and beside the
+   other recipes: they must be the same, which a test checks), and `version` in each `layer.toml` and
+   `potter.toml`. The build fails, naming the version it found, when they differ. The date is not
+   os-min's, so that a PHP fix does not wait for a Debian bump.
 
 A changed layer gets a new digest and supersedes its current entry; unchanged layers keep theirs.
 Changing os-min changes every layer's ABI metadata, so everything supersedes.

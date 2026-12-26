@@ -113,6 +113,96 @@ fn a_failing_step_exits_1_with_its_output() {
     assert!(stderr.contains("step build failed"), "{stderr}");
 }
 
+/// A private address of this host that a step can be allowed to reach: any but the outbound one, which
+/// the step's own namespace has too. `docker0` has one on CI.
+fn private_address() -> Option<std::net::Ipv4Addr> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let outbound = probe.connect("192.0.2.1:9").and_then(|()| probe.local_addr()).ok();
+    std::fs::read_to_string("/proc/net/fib_trie")
+        .unwrap()
+        .lines()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| w[1].contains("/32 host LOCAL"))
+        .filter_map(|w| {
+            w[0].trim_start_matches([' ', '|', '-'])
+                .parse::<std::net::Ipv4Addr>()
+                .ok()
+        })
+        .find(|a| a.is_private() && outbound.is_none_or(|o| o.ip() != *a))
+}
+
+/// A step reaches a private address only when the build's own flag lists it, and only that one: the
+/// project cannot open it, and an exception for another address changes nothing.
+#[test]
+fn a_private_mirror_is_reachable_only_when_allowed() {
+    let Some(ctx) = Ctx::new() else { return };
+    let Some(mirror) = private_address() else {
+        eprintln!("skipped: this host has no private address besides its outbound one");
+        return;
+    };
+    let listener = std::net::TcpListener::bind((mirror, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\npackage");
+        }
+    });
+    let (_reg, _dir, base) = support::serve_busybox();
+    let repo = project(&base);
+    let toml = std::fs::read_to_string(repo.path().join("potter.toml")).unwrap();
+    std::fs::write(
+        repo.path().join("potter.toml"),
+        toml.replace(
+            "run = \"cat /app/greeting > /app/out\"",
+            &format!("network = true\nrun = \"wget -T 3 -O /app/out http://{mirror}:{port}/ && cat /app/out\""),
+        ),
+    )
+    .unwrap();
+    let allowed = mirror.to_string();
+    for (flags, want) in [
+        (vec![], 1),
+        (vec!["--allow-egress", "10.255.255.254"], 1),
+        (vec!["--allow-egress", "10.255.255.254", "--allow-egress", &allowed], 0),
+    ] {
+        let (code, _, stderr) = build(&ctx, repo.path(), &flags);
+        assert_eq!(code, want, "{flags:?}: {stderr}");
+        assert_eq!(stderr.contains("[app/build] package"), want == 0, "{flags:?}: {stderr}");
+    }
+}
+
+/// Refused before anything is built, with exit 2.
+#[test]
+fn an_exception_that_cannot_work_is_a_usage_error() {
+    for (args, want) in [
+        (
+            ["--executor", "ns", "--allow-egress", "169.254.169.254"],
+            "can never reach",
+        ),
+        (
+            ["--executor", "ns", "--allow-egress", "http://npm.example"],
+            "without a scheme",
+        ),
+        (
+            ["--executor", "vm", "--allow-egress", "10.0.0.1"],
+            "needs --executor ns",
+        ),
+    ] {
+        let out = Command::cargo_bin("potter")
+            .unwrap()
+            .arg("build")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(want), "{stderr}");
+    }
+}
+
 /// Builds that reach the network (Docker Hub for the PHP stopgap, package registries): only with
 /// POTTER_TEST_NETWORK=1.
 fn network() -> bool {

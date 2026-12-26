@@ -32,7 +32,9 @@ potter serve --listen 127.0.0.1:7170 --tenants tenants.toml --state /var/lib/pot
 ```
 
 What follows `--` goes to every build: the executor and its flags, and for example `--jobs`,
-`--cache-from`, `--cache-to` or `--sign-key`.
+`--cache-from`, `--cache-to` or `--sign-key`. With `--allow-egress` the steps of every tenant may reach the
+private address it names, such as a [package mirror's](kubernetes.md#a-private-package-mirror); a client cannot
+ask for one.
 
 ```toml
 # tenants.toml

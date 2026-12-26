@@ -65,6 +65,7 @@ impl Ctx {
         let sandbox = SandboxCtx {
             potter: PathBuf::from(env!("CARGO_BIN_EXE_potter")),
             runs: home.runs(),
+            allow: vec![],
         };
         Some(Self {
             dir,
@@ -400,6 +401,7 @@ impl Ctx {
                 groups: vec![],
             },
             network: false,
+            allow: vec![],
             cache_mounts: vec![],
             secrets: vec![],
             binds: vec![],

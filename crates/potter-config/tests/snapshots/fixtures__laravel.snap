@@ -17,6 +17,9 @@ expression: "render(\"laravel\")"
               "name": "os-min"
             },
             {
+              "name": "build-tools"
+            },
+            {
               "name": "php",
               "version": "8.4"
             },
@@ -192,6 +195,19 @@ expression: "render(\"laravel\")"
             "network": true,
             "cache_mounts": [],
             "secrets": []
+          },
+          {
+            "kind": "run",
+            "name": "image-permissions",
+            "command": {
+              "shell": "mkdir -p /app/storage /app/bootstrap/cache && chown -R 65532:65532 /app/storage /app/bootstrap/cache && find /app \\( -type d ! -perm -005 -o -type f ! -perm -004 \\) -exec chmod a+rX {} +"
+            },
+            "env": {},
+            "workdir": "/",
+            "user": "root",
+            "network": false,
+            "cache_mounts": [],
+            "secrets": []
           }
         ]
       },
@@ -260,12 +276,12 @@ expression: "render(\"laravel\")"
         "files": [
           {
             "path": "/etc/potter/nginx.conf",
-            "content": "worker_processes auto;\npid /run/nginx.pid;\nerror_log /dev/stderr warn;\ndaemon off;\nuser www-data;\n\nevents {\n    worker_connections 1024;\n}\n\nhttp {\n    include /etc/nginx/mime.types;\n    default_type application/octet-stream;\n    access_log /dev/stdout;\n    server_tokens off;\n    sendfile on;\n    client_max_body_size 100m;\n    gzip on;\n    gzip_types text/plain text/css text/xml application/json application/javascript application/xml image/svg+xml;\n\n    server {\n        listen 8080;\n        root /app/public;\n        index index.php index.html;\n\n        location ~ /\\.(?!well-known) {\n            deny all;\n        }\n\n        location / {\n            try_files $uri $uri/ /index.php?$query_string;\n        }\n\n        location ~ \\.php$ {\n            try_files $uri =404;\n            fastcgi_pass unix:/run/php-fpm.sock;\n            fastcgi_index index.php;\n            include /etc/nginx/fastcgi_params;\n            fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;\n            fastcgi_param DOCUMENT_ROOT $realpath_root;\n        }\n    }\n}\n",
+            "content": "worker_processes auto;\npid /tmp/nginx.pid;\nerror_log /dev/stderr warn;\ndaemon off;\n\nevents {\n    worker_connections 1024;\n}\n\nhttp {\n    include /etc/nginx/mime.types;\n    default_type application/octet-stream;\n    access_log /dev/stdout;\n    server_tokens off;\n    sendfile on;\n    client_max_body_size 100m;\n    client_body_temp_path /tmp/nginx-body;\n    proxy_temp_path /tmp/nginx-proxy;\n    fastcgi_temp_path /tmp/nginx-fastcgi;\n    uwsgi_temp_path /tmp/nginx-uwsgi;\n    scgi_temp_path /tmp/nginx-scgi;\n    gzip on;\n    gzip_types text/plain text/css text/xml application/json application/javascript application/xml image/svg+xml;\n\n    server {\n        listen 8080;\n        root /app/public;\n        index index.php index.html;\n\n        location ~ /\\.(?!well-known) {\n            deny all;\n        }\n\n        location / {\n            try_files $uri $uri/ /index.php?$query_string;\n        }\n\n        location ~ \\.php$ {\n            try_files $uri =404;\n            fastcgi_pass unix:/tmp/php-fpm.sock;\n            fastcgi_index index.php;\n            include /etc/nginx/fastcgi_params;\n            fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;\n            fastcgi_param DOCUMENT_ROOT $realpath_root;\n        }\n    }\n}\n",
             "mode": 420
           },
           {
             "path": "/etc/potter/php-fpm.conf",
-            "content": "[global]\nerror_log = /proc/self/fd/2\ndaemonize = no\n\n[www]\nuser = www-data\ngroup = www-data\nlisten = /run/php-fpm.sock\nlisten.owner = www-data\nlisten.group = www-data\nlisten.mode = 0660\npm = dynamic\npm.max_children = ${PHP_FPM_MAX_CHILDREN}\npm.start_servers = 2\npm.min_spare_servers = 1\npm.max_spare_servers = 3\nclear_env = no\ncatch_workers_output = yes\ndecorate_workers_output = no\nphp_admin_value[opcache.validate_timestamps] = 0\n",
+            "content": "[global]\nerror_log = /proc/self/fd/2\ndaemonize = no\n\n[www]\nuser = www-data\ngroup = www-data\nlisten = /tmp/php-fpm.sock\nlisten.mode = 0666\npm = dynamic\npm.max_children = ${PHP_FPM_MAX_CHILDREN}\npm.start_servers = 2\npm.min_spare_servers = 1\npm.max_spare_servers = 3\nclear_env = no\ncatch_workers_output = yes\ndecorate_workers_output = no\nphp_admin_value[opcache.validate_timestamps] = 0\n",
             "mode": 420
           }
         ],
@@ -274,7 +290,7 @@ expression: "render(\"laravel\")"
             "PHP_FPM_MAX_CHILDREN": "16"
           },
           "workdir": "/app",
-          "user": "root",
+          "user": "65532:65532",
           "labels": {},
           "port": 8080,
           "stop_signal": "SIGQUIT"
@@ -316,7 +332,7 @@ expression: "render(\"laravel\")"
                 "/etc/potter/php-fpm.conf"
               ],
               "ready": {
-                "unix": "/run/php-fpm.sock"
+                "unix": "/tmp/php-fpm.sock"
               },
               "stop_signal": "SIGQUIT"
             }
@@ -343,3 +359,4 @@ app port = 8080 [default]
 app node.package_manager = npm [detected: several lockfiles (yarn.lock, package-lock.json); chose npm; set target.app.node.package_manager to change]
 app runtime.node = 26 [default]
 app process.worker = php artisan queue:work [detected: Laravel queue worker]
+app image.user = 65532:65532 [default]
