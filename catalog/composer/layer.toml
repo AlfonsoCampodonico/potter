@@ -1,0 +1,13 @@
+name = "composer"
+line = "2"
+version = "2.11.4"
+kind = "tool"
+requires = ["php@8.4"]
+source = "https://getcomposer.org/download/2.11.4/"
+license = "MIT"
+smoke = '''
+set -eu
+export COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_HOME=/tmp/composer
+composer --version --no-ansi | grep -q '^Composer version 2.11.4 '
+composer diagnose --no-interaction 2>&1 | grep -q 'zip: extension present'
+'''

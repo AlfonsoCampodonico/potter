@@ -1,0 +1,30 @@
+# nginx: Debian's nginx with the modules built into it, and the two files a server's configuration
+# includes. PCRE2 is in a directory of its own, since the php layer has it too; a wrapper names it.
+[target.nginx]
+provider = "none"
+
+[target.nginx.base]
+catalog = ["os-min", "os-full"]
+
+[target.nginx.steps.install]
+run = '''
+set -eu
+layer=nginx
+. /app/debian.sh
+fetch nginx
+version nginx 1.26.3
+put 755 "$debs/nginx/usr/sbin/nginx" /usr/lib/nginx/nginx
+libraries /usr/lib/nginx /usr/lib/nginx/nginx
+for f in mime.types fastcgi_params; do
+  put 644 "$debs/nginx-common/etc/nginx/$f" "/etc/nginx/$f"
+done
+cat > /usr/sbin/nginx <<'POTTER'
+#!/bin/sh
+LD_LIBRARY_PATH=/usr/lib/nginx exec /usr/lib/nginx/nginx "$@"
+POTTER
+chmod 755 /usr/sbin/nginx
+rm -rf "$debs"
+'''
+
+[target.nginx.process.nginx]
+cmd = ["/usr/sbin/nginx"]

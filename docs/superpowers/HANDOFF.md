@@ -289,3 +289,9 @@ Deferred minors:
 - **Follow-ups:**
   - Docker's own embedded BuildKit refuses archives whose entries leave the destination; BuildKit v0.35.2 in a container clamps them to it, and so does potter. The fixture avoids those cases; unit tests cover them.
   - `unpack.rs` fails on an image layer whose `security.capability` value holds a newline byte, because the `tar` crate splits pax records at newlines.
+
+## PHP on the catalog, and PHP web images (2026-12)
+
+- **Landed:** the layers `php`, `php-fpm`, `php-ext-{intl,gd,redis}`, `composer` and `nginx`, unpacked from Debian's packages; services in images (`dev.kiln.services`, supervised by kiln-init) and the launcher that stands in for kiln-init in ordinary containers (`potter-exec/src/launcher.rs`); PHP and Laravel images as 65532:65532.
+- **One line.** 8.4, Debian's. Another line, or an extension without a layer, builds on the official PHP image through the stopgap, with a note.
+- **Deferred:** PHP 8.5; swoole, imagick and memcached layers; RoadRunner and FrankenPHP; services that are ready on a TCP port in the launcher.

@@ -164,9 +164,12 @@ pub(crate) fn apply_user(
             writable.push(path.clone());
         }
     }
-    if is_root(&user) {
-        return Ok(());
-    }
+    // Root writes everywhere, but the workers of its services (php-fpm's) are www-data.
+    let owner = match is_root(&user) {
+        true if target.image.services.is_empty() || writable.is_empty() => return Ok(()),
+        true => "www-data:www-data".to_string(),
+        false => user,
+    };
 
     let mut owned = Vec::new();
     for path in &writable {
@@ -199,7 +202,7 @@ pub(crate) fn apply_user(
     if !owned.is_empty() {
         let owned = owned.iter().map(|p| sh_quote(p)).collect::<Vec<_>>().join(" ");
         script.push(format!("mkdir -p {owned}"));
-        script.push(format!("chown -R {} {owned}", sh_quote(&user)));
+        script.push(format!("chown -R {} {owned}", sh_quote(&owner)));
     }
     if !read.is_empty() {
         script.push(format!(

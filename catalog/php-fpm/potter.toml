@@ -1,0 +1,22 @@
+# php-fpm: Debian's php8.4-fpm binary. Its settings and extensions are the php layer's.
+[target.php-fpm]
+provider = "none"
+
+[target.php-fpm.base]
+catalog = ["os-min", "os-full", "php@8.4"]
+
+[target.php-fpm.steps.install]
+run = '''
+set -eu
+layer=php-fpm
+. /app/debian.sh
+fetch php8.4-fpm
+version php8.4-fpm 8.4.29
+put 755 "$debs/php8.4-fpm/usr/sbin/php-fpm8.4" /usr/sbin/php-fpm8.4
+ln -s php-fpm8.4 /usr/sbin/php-fpm
+libraries "$libdir" /usr/sbin/php-fpm8.4
+rm -rf "$debs"
+'''
+
+[target.php-fpm.process.php-fpm]
+cmd = ["/usr/sbin/php-fpm", "--nodaemonize"]

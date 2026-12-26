@@ -201,7 +201,7 @@ The `potter`, `kiln` and `vmkit` binaries; catalog signing keys compiled into `p
 | P4 | Diffs produced by a step are untrusted input. They are bounded in bytes, entries and path depth, path-validated, re-hashed on the host, and ingested through kiln's untrusted tar path. Guest-reported digests and sizes are never trusted. | §9.3, §9.4 |
 | P5 | Secret values never appear in layers, in logs (they are redacted on a best-effort byte match), or in cache keys in plaintext (keys use an HMAC under the tenant key). | §5.4, §8.1 |
 | P6 | A step can read only the declared inputs of itself and its ancestors. Undeclared source files are absent from its filesystem. | §9.2 |
-| P7 | Build-time egress cannot reach link-local (including metadata), private, loopback-mapped or host addresses, or other builds, with either executor. The step cannot change the policy. | §9.5 |
+| P7 | Build-time egress cannot reach link-local (including metadata), private, loopback-mapped or host addresses, or other builds, with either executor, except the private addresses the operator lists with `--allow-egress` (`ns` only). Neither the step nor the project can change the policy. | §9.5 |
 | P8 | Repository content cannot make potter read host files outside the build context. Symlinks that resolve outside the context are refused. | §9.2 |
 | P9 | Detection is static parsing only. potter never executes repository code, package managers or build tools on the host. Parsers are size- and depth-bounded. | §6.1 |
 | P10 | Dockerfile content cannot make the host fetch URLs, clone git repos or reach SSH agents. Those forms are refused in v1. | §6.3 |
@@ -652,6 +652,12 @@ The policy is the same for both executors, as kiln's T5 table.
 
 - **Allowed:** egress to public unicast addresses.
 - **Denied:** link-local (including `169.254.169.254` and `fd00:ec2::254`), RFC 1918/6598, loopback-mapped, host addresses, and other builds.
+- **Exceptions:** `--allow-egress <host|IPv4|CIDR>` on `potter build` and `potter rebase` opens private addresses, for package mirrors.
+  - Only whoever runs potter can give it. `potter.toml` has no such key, and `--remote` clients cannot send it.
+  - Loopback, link-local (so the metadata service), `0.0.0.0/8` and multicast are refused as exceptions, as is any CIDR that overlaps them.
+  - A host name is resolved once, at the start of the build, without search domains. All ports are open.
+  - It is not part of any cache key, as the network policy is not.
+  - `NsExecutor` only: kiln's build mode takes no exceptions yet, so `--executor vm` refuses the flag.
 - IPv6 is dropped in v1, as in kiln.
 - DNS goes through pasta's resolver forwarding.
 - `network: false` (from `RUN --network=none` or `[target.x.steps.y] network = false`) attaches no network at all.

@@ -136,6 +136,7 @@ fn with_ctx<R>(
     let sandbox = SandboxCtx {
         potter: "/nonexistent/potter".into(),
         runs: w.home.runs(),
+        allow: vec![],
     };
     let mut lines = Vec::new();
     let mut progress = |p: Progress| match p {

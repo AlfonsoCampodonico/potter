@@ -32,7 +32,7 @@ reference documents above are authoritative where they differ.
 | P1b: Python, Ruby, Go and Rust detectors, monorepo targets | [2026-10-06-potter-p1b-detectors.md](superpowers/plans/2026-10-06-potter-p1b-detectors.md) |
 | P2a: build engine and namespace executor | [2026-10-06-potter-p2a-engine.md](superpowers/plans/2026-10-06-potter-p2a-engine.md) |
 | P2b: stopgap catalog for detected targets | [2026-10-07-potter-p2b-stopgap.md](superpowers/plans/2026-10-07-potter-p2b-stopgap.md) |
-| P3: the signed runtime catalog, without PHP | [2026-10-31-potter-p3-catalog.md](superpowers/plans/2026-10-31-potter-p3-catalog.md) (design: [2026-10-31-potter-p3-catalog-design.md](superpowers/specs/2026-10-31-potter-p3-catalog-design.md)) |
+| P3: the signed runtime catalog (PHP came later) | [2026-10-31-potter-p3-catalog.md](superpowers/plans/2026-10-31-potter-p3-catalog.md) (design: [2026-10-31-potter-p3-catalog-design.md](superpowers/specs/2026-10-31-potter-p3-catalog-design.md)) |
 | P4a: VM executor (potter side) | [2026-10-11-potter-p4a-vm-executor.md](superpowers/plans/2026-10-11-potter-p4a-vm-executor.md) |
 | P6a: remote cache, target graph, `--affected`, secrets | [2026-10-11-potter-p6a-cache-graph.md](superpowers/plans/2026-10-11-potter-p6a-cache-graph.md) |
 | P6b: SBOM, provenance, signing, `potter verify` | [2026-10-11-potter-p6b-supply-chain.md](superpowers/plans/2026-10-11-potter-p6b-supply-chain.md) |

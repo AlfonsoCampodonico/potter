@@ -2,7 +2,7 @@
 
 `potter rebase` swaps a built image's run base for a patched one without rebuilding the app, as
 Cloud Native Buildpacks' `rebase` does (design spec §16). A security fix in `debian:trixie-slim` or
-`php:8.4-cli` reaches the image in seconds: no step runs again, and the image's own layers are kept
+`ruby:4.0-slim` reaches the image in seconds: no step runs again, and the image's own layers are kept
 byte for byte unless they depend on the base.
 
 ```sh
@@ -17,7 +17,7 @@ The run base is the bottom of the image that a rebase replaces:
 - **With `export`:** the image's run base and its `runtime_steps`. The export layer and the files
   layer sit above it.
 - **Without `export`:** the base the build chain started from: the composite of catalog layers, or
-  the OCI image a PHP base is lowered to by the stopgap. Every build step is above it.
+  the OCI image the stopgap lowers a PHP base to. Every build step is above it.
 
 At build time potter converts the run base into a kiln image of its own (untagged) and converts the
 image with that base recorded (kiln's `BaseRecord`, the same record `kiln convert --base` writes). The
@@ -43,7 +43,7 @@ base can be rebased.
    - a catalog base against the catalog, from the constraints the image recorded, behind the
      catalog gates (see [Catalog images](#catalog-images));
    - a non-PHP catalog base built before P3 (no `dev.potter.catalog.*` annotations), or a PHP
-     one, by lowering it through the stopgap again (`stopgap.rs`). The catalog isn't loaded for
+     one the catalog cannot build, by lowering it through the stopgap again (`stopgap.rs`). The catalog isn't loaded for
      these; moving such an image onto the catalog takes a rebuild.
 3. Re-runs the runtime steps on it with the namespace executor. They're `apt` steps with no inputs,
    cached like any step, so this is usually a cache hit or a short install.

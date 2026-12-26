@@ -1,0 +1,20 @@
+# php-ext-redis: Debian's php8.4-redis and the libraries it links against, on the catalog's php.
+[target.php-ext-redis]
+provider = "none"
+
+[target.php-ext-redis.base]
+catalog = ["os-min", "os-full", "php@8.4"]
+
+[target.php-ext-redis.steps.install]
+run = '''
+set -eu
+layer=php-ext-redis
+. /app/debian.sh
+fetch php8.4-redis
+version php8.4-redis 6.2.0
+extensions
+rm -rf "$debs"
+'''
+
+[target.php-ext-redis.process.php]
+cmd = ["/usr/bin/php"]

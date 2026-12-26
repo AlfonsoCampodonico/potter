@@ -12,10 +12,11 @@ use kiln_oci::{
 };
 use kiln_store::{Digest, Store};
 use potter_catalog::Resolution;
-use potter_plan::{Base, Chain, GeneratedFile, Image, Process, Target};
+use potter_plan::{Base, Chain, GeneratedFile, Image, Process, Ready, Service, Target};
 
 use crate::chain::{BuildCtx, LayerRef, Progress, StepRecord, run_chains};
 use crate::error::{BuildError, io};
+use crate::launcher;
 use crate::merge::{ExportSpec, export_layer};
 use crate::sonames::Caps;
 use crate::tarball::{Meta, TarWriter, epoch};
@@ -324,6 +325,41 @@ pub fn default_process(processes: &BTreeMap<String, Process>) -> Option<&Process
         .or_else(|| (processes.len() == 1).then(|| processes.values().next()).flatten())
 }
 
+/// The services started before the default process.
+pub fn default_services(image: &Image) -> &[Service] {
+    let named = |n: &str| image.services.get(n).map_or(&[][..], Vec::as_slice);
+    match (image.processes.contains_key("web"), image.processes.len()) {
+        (true, _) => named("web"),
+        (false, 1) => image.processes.keys().next().map_or(&[], |n| named(n)),
+        _ => &[],
+    }
+}
+
+/// The `dev.kiln.services` label for `image`'s default process, whose environment is `env`: kiln
+/// gives a service nothing of the main process's, so each entry carries it.
+fn services_label(image: &Image, env: &[String]) -> Option<String> {
+    let services: Vec<kiln_image::types::Service> = default_services(image)
+        .iter()
+        .map(|s| kiln_image::types::Service {
+            name: s.name.clone(),
+            process: kiln_image::types::ServiceProcess {
+                entrypoint: s.command.clone(),
+                cmd: vec![],
+                env: env.to_vec(),
+                working_dir: Some(image.config.workdir.clone()),
+                user: Some(image.config.user.clone()).filter(|u| !u.is_empty()),
+            },
+            ready: match &s.ready {
+                Ready::Unix(path) => kiln_proto::Ready::Unix(path.clone()),
+                Ready::Tcp(port) => kiln_proto::Ready::Tcp(*port),
+                Ready::None => kiln_proto::Ready::None,
+            },
+            stop_signal: Some(s.stop_signal.clone()),
+        })
+        .collect();
+    (!services.is_empty()).then(|| String::from_utf8(canonical_json(&services)).expect("JSON is UTF-8"))
+}
+
 /// The Docker config fields kiln-oci's `ContainerConfig` cannot carry yet; `image_config` drops
 /// them (`oci_output` writes them), and a comparison against buildx's config must leave them out.
 pub const UNSUPPORTED_CONFIG_FIELDS: &[&str] = &["ArgsEscaped", "ExposedPorts", "Healthcheck", "Volumes"];
@@ -359,6 +395,10 @@ pub fn image_config(
     if dockerfile {
         labels.extend(image.config.labels.clone());
     }
+    let env: Vec<String> = env.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    if let Some(services) = services_label(image, &env) {
+        labels.insert(kiln_image::types::LABEL_SERVICES.into(), services);
+    }
     // A Dockerfile image leaves an empty user and empty labels out, as BuildKit does.
     let user = Some(image.config.user.clone()).filter(|u| !dockerfile || !u.is_empty());
     let labels = Some(labels).filter(|l| !dockerfile || !l.is_empty());
@@ -368,7 +408,7 @@ pub fn image_config(
         variant: platform.variant.clone(),
         config: Some(ContainerConfig {
             user,
-            env: Some(env.into_iter().map(|(k, v)| format!("{k}={v}")).collect()),
+            env: Some(env),
             entrypoint,
             cmd,
             working_dir: Some(
@@ -627,8 +667,18 @@ pub fn build_target(
             above,
         )
     };
-    if !image.files.is_empty() {
-        let file = files_layer(&image.files, tmp(ctx)?)?;
+    let mut files = image.files.clone();
+    let services = default_services(image);
+    if !services.is_empty() {
+        files.push(GeneratedFile {
+            path: launcher::PATH.into(),
+            content: launcher::script(services, image.config.stop_signal.as_deref())?,
+            mode: 0o755,
+            name_in_dir: None,
+        });
+    }
+    if !files.is_empty() {
+        let file = files_layer(&files, tmp(ctx)?)?;
         let files = store_layer(ctx.store, file, "files")?;
         steps.push(StepRecord {
             chain: target.name.clone(),
@@ -801,6 +851,36 @@ mod tests {
             "13",
             "the base's labels are inherited"
         );
+    }
+
+    #[test]
+    fn services_are_kilns_label_with_the_image_environment_and_user() {
+        let mut img = image(&[("web", &["nginx"]), ("worker", &["w"])]);
+        img.services.insert(
+            "web".into(),
+            vec![Service {
+                name: "php-fpm".into(),
+                command: vec!["php-fpm".into(), "-F".into()],
+                ready: Ready::Unix("/tmp/php-fpm.sock".into()),
+                stop_signal: "SIGQUIT".into(),
+            }],
+        );
+        let env = BTreeMap::new();
+        let c = image_config(&Platform::host(), &env, &env, &img, false, vec![])
+            .config
+            .unwrap();
+        assert_eq!(c.entrypoint.unwrap(), ["nginx"]);
+        let label = &c.labels.unwrap()["dev.kiln.services"];
+        let parsed = kiln_image::types::services_from_label(label).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].ready, kiln_proto::Ready::Unix("/tmp/php-fpm.sock".into()));
+        assert_eq!(parsed[0].stop_signal.as_deref(), Some("SIGQUIT"));
+        assert_eq!(parsed[0].process.entrypoint, ["php-fpm", "-F"]);
+        assert_eq!(parsed[0].process.env, c.env.unwrap());
+        assert_eq!(parsed[0].process.user.as_deref(), Some("1000:1000"));
+        // A worker of its own has no services.
+        img.processes.remove("web");
+        assert!(default_services(&img).is_empty());
     }
 
     #[test]

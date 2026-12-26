@@ -1,0 +1,21 @@
+# composer: the official phar from getcomposer.org, on the catalog's php.
+[target.composer]
+provider = "none"
+
+[target.composer.base]
+catalog = ["os-min", "os-full", "php@8.4"]
+
+[target.composer.steps.install]
+run = '''
+set -eu
+version=2.11.4
+sha256=564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de
+/usr/lib/apt/apt-helper -o APT::Sandbox::User=root -o Acquire::Retries=3 \
+  download-file "https://getcomposer.org/download/$version/composer.phar" /tmp/composer.phar "SHA256:$sha256"
+echo "$sha256  /tmp/composer.phar" | sha256sum -c -
+install -D -m 755 /tmp/composer.phar /usr/local/bin/composer
+rm -f /tmp/composer.phar
+'''
+
+[target.composer.process.composer]
+cmd = ["/usr/local/bin/composer"]

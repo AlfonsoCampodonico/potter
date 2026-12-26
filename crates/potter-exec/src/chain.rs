@@ -9,7 +9,7 @@ use kiln_oci::{Descriptor, Platform, media};
 use kiln_registry::DockerConfig;
 use kiln_store::{Digest, Store};
 use potter_cache::{CacheKey, Entry, ExecutorClass, Index, PotterHome, StepInput, Tenant, base_key, step_key};
-use potter_catalog::{Arch, Location, Resolution, Verified, fetch_layer, is_php_only, resolve};
+use potter_catalog::{Arch, Location, Resolution, Verified, fetch_layer, php_missing, resolve, without_bundled};
 use potter_plan::{Base, CacheMount, CatalogRef, Chain, CopySource, InputsLayout, Step, Target};
 
 use crate::base::{BaseImage, KnownBases, resolve_base_known};
@@ -60,7 +60,7 @@ pub struct BuildCtx<'a> {
     pub progress: &'a mut dyn FnMut(Progress),
 }
 
-/// The catalog a build resolves its non-PHP catalog bases against: loaded once per invocation.
+/// The catalog a build resolves its catalog bases against: loaded once per invocation.
 #[derive(Debug, Clone)]
 pub struct CatalogCtx {
     pub verified: Verified,
@@ -103,7 +103,7 @@ impl CatalogCtx {
             if !needs_catalog(base) {
                 continue;
             }
-            let r = resolve(&self.verified, layers, catalog_arch(platform)?)?;
+            let r = resolve(&self.verified, &without_bundled(layers), catalog_arch(platform)?)?;
             for e in &r.entries {
                 fetch_layer(&self.verified, e, store, auth.clone())?;
             }
@@ -132,10 +132,10 @@ fn give_apt_its_layer(refs: &mut Vec<CatalogRef>, chain: &Chain, index: &potter_
     }
 }
 
-/// Whether `base` is built from the catalog: a catalog base with no PHP-only layer. PHP bases
-/// keep the stopgap until the catalog ships the PHP stack.
+/// Whether `base` is built from the catalog: a catalog base, unless it names a part of the PHP stack
+/// the catalog does not hold, which the stopgap builds on an upstream image.
 pub fn needs_catalog(base: &Base) -> bool {
-    matches!(base, Base::Catalog { layers } if !layers.iter().any(|r| is_php_only(&r.name)))
+    matches!(base, Base::Catalog { layers } if php_missing(layers).is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,18 +249,6 @@ fn check_vm_binds(what: &str, steps: &[Step]) -> Result<(), BuildError> {
     Ok(())
 }
 
-/// Refuses what potter cannot build yet, naming it and the milestone that ships it.
-pub fn check_supported(target: &Target) -> Result<(), BuildError> {
-    let name = &target.name;
-    if !target.image.services.is_empty() {
-        return Err(unsupported(
-            format!("the services of target {name} (nginx and php-fpm)"),
-            "kiln milestone M3d (kiln-init services)",
-        ));
-    }
-    Ok(())
-}
-
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -361,7 +349,6 @@ pub(crate) fn run_chains(
     repo_root: &Path,
     run: Option<&Chain>,
 ) -> Result<(ChainState, Option<ChainState>), BuildError> {
-    check_supported(target)?;
     // Every chain of the target, before any of them looks anything up or boots a VM.
     if ctx.executor == ExecutorClass::Vm {
         let name = &target.name;
@@ -575,7 +562,7 @@ pub(crate) fn lower_base(
             )
         }
         Base::Catalog { layers } => (
-            LoweredBase::Catalog(layers.clone()),
+            LoweredBase::Catalog(without_bundled(layers)),
             chain.steps.iter().map(crate::apt::lower).collect(),
         ),
         Base::Stage { name } => (
@@ -1207,6 +1194,7 @@ pub fn run_steps(
                                 groups: vec![],
                             },
                             network: *network,
+                            allow: ctx.sandbox.allow.clone(),
                             cache_mounts: mounts,
                             secrets: secret_mounts.clone(),
                             binds: bound.mounts.clone(),
@@ -1706,6 +1694,7 @@ mod tests {
         let sandbox = crate::sandboxed::SandboxCtx {
             potter: "/nonexistent/potter".into(),
             runs: home.runs(),
+            allow: vec![],
         };
         let mut progress = |_: Progress| {};
         let mut ctx = BuildCtx {
@@ -1843,9 +1832,9 @@ mod tests {
     }
 
     #[test]
-    fn php_refs_take_the_stopgap() {
+    fn php_the_catalog_lacks_takes_the_stopgap() {
         let chain = Chain {
-            base: catalog(&[("php", Some("8.4")), ("php-ext-intl", None), ("composer", Some("2"))]),
+            base: catalog(&[("php", Some("8.3")), ("php-ext-intl", None), ("composer", Some("2"))]),
             steps: vec![apt()],
         };
         assert!(!needs_catalog(&chain.base));
@@ -1853,16 +1842,16 @@ mod tests {
         let LoweredBase::Oci { reference, digest } = base else {
             panic!("a PHP base is lowered onto an upstream image: {base:?}")
         };
-        assert_eq!((reference.as_str(), digest), ("php:8.4-cli-trixie", None));
+        assert_eq!((reference.as_str(), digest), ("php:8.3-cli-trixie", None));
         // The stopgap's prelude installs the extension, and its apt lowering carries the snapshot.
         assert_eq!(steps[0].name(), "catalog-php-extensions");
         let Some(Step::Run { env, .. }) = steps.last() else {
             panic!("{steps:?}")
         };
         assert_eq!(env["POTTER_APT_SNAPSHOT"], DEFAULT_APT_SNAPSHOT);
-        // One PHP-only ref is enough: such a base is never resolved against the catalog.
+        // One ref the catalog lacks is enough: such a base is never resolved against the catalog.
         let mixed = Chain {
-            base: catalog(&[("os-min", None), ("nginx", None)]),
+            base: catalog(&[("os-min", None), ("nginx", None), ("php-fpm", Some("8.3"))]),
             steps: vec![],
         };
         assert!(!needs_catalog(&mixed.base));
@@ -2025,7 +2014,7 @@ mod tests {
         let arm = kiln_oci::Platform::parse("linux/arm64").unwrap();
         let anon = kiln_registry::DockerConfig::anonymous;
         let build = catalog(&[("os-min", None), ("go", Some("1.25"))]);
-        let php = catalog(&[("php", Some("8.4"))]);
+        let php = catalog(&[("php", Some("8.3"))]);
         cat.prepare(&store, [&build, &php, &oci()], &arm, anon()).unwrap();
         for e in &cat.verified.index.entries {
             assert!(
@@ -2043,7 +2032,7 @@ mod tests {
             cat.prepare(&store, [&build], &riscv, anon()).unwrap_err().exit_code(),
             2
         );
-        // Only PHP and OCI bases: the architecture is never asked about.
+        // Only OCI bases and PHP the catalog lacks: the architecture is never asked about.
         cat.prepare(&store, [&php, &oci()], &riscv, anon()).unwrap();
         // A layer whose bytes do not match the index is hostile.
         let dir = tempfile::tempdir().unwrap();
@@ -2109,44 +2098,6 @@ mod tests {
         assert_eq!(r("MIIsecret"), "***");
         assert_eq!(r("-----BEGIN KEY-----"), "***");
         assert_eq!(r("nothing here"), "nothing here");
-    }
-
-    #[test]
-    fn catalog_bases_apt_steps_and_runtime_steps_are_accepted() {
-        let catalog = Base::Catalog {
-            layers: vec![CatalogRef::new("os-min", None), CatalogRef::new("node", Some("22"))],
-        };
-        let apt = Step::Apt {
-            name: "pkgs".into(),
-            packages: vec!["curl".into()],
-            snapshot: DEFAULT_APT_SNAPSHOT.into(),
-        };
-        let mut t = target(catalog, vec![apt.clone(), run("ok")]);
-        t.image.runtime_steps.push(apt);
-        assert!(check_supported(&t).is_ok(), "{:?}", check_supported(&t));
-    }
-
-    #[test]
-    fn docker_inputs_name_owners_and_write_steps_are_accepted() {
-        let write = Step::Write {
-            name: "workdir".into(),
-            dirs: vec!["/app".into()],
-            files: vec![],
-            owner: "node:node".into(),
-        };
-        let docker_inputs = Step::Inputs {
-            name: "context".into(),
-            include: vec!["**".into()],
-            exclude: vec![],
-            dest: "/app".into(),
-            owner: "node".into(),
-            layout: InputsLayout::Docker,
-            ignore: IgnoreRules::Docker,
-            mode: Some(0o600),
-            unpack: None,
-        };
-        let t = target(oci(), vec![docker_inputs, write]);
-        assert!(check_supported(&t).is_ok(), "{:?}", check_supported(&t));
     }
 
     fn write(name: &str, path: &str) -> Step {
@@ -2468,40 +2419,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stages_scratch_and_stage_and_image_sources_are_accepted() {
-        let copy = |from: CopySource| Step::CopyFrom {
-            name: "copy".into(),
-            from,
-            paths: vec!["/out/*.so".into()],
-            dest: "/lib/".into(),
-            owner: "app".into(),
-            mode: None,
-        };
-        let scratch = Base::Oci {
-            reference: crate::base::SCRATCH.into(),
-            digest: None,
-        };
-        let mut t = target(
-            Base::Stage { name: "build".into() },
-            vec![
-                copy(CopySource::Stage("build".into())),
-                copy(CopySource::Image {
-                    reference: "nginx".into(),
-                    digest: None,
-                }),
-            ],
-        );
-        t.stages.insert(
-            "build".into(),
-            Chain {
-                base: scratch,
-                steps: vec![run("make")],
-            },
-        );
-        assert!(check_supported(&t).is_ok(), "{:?}", check_supported(&t));
-    }
-
     /// A `copy_from` another target's build (potter.toml) places its layer as it did before P5a,
     /// whatever the filesystem below: these digests were computed at dbf9d1c.
     #[test]
@@ -2569,59 +2486,6 @@ mod tests {
             ]
         );
     }
-
-    #[test]
-    fn what_p2b_does_not_ship_is_refused_by_name() {
-        let mut secret = run("secret");
-        if let Step::Run { secrets, .. } = &mut secret {
-            secrets.push(SecretRef {
-                id: "npm".into(),
-                target: "/run/secrets/npm".into(),
-            });
-        }
-        let mut services = target(oci(), vec![]);
-        services.image.services.insert(
-            "web".into(),
-            vec![Service {
-                name: "php-fpm".into(),
-                command: vec!["php-fpm".into()],
-                ready: Ready::None,
-                stop_signal: "SIGQUIT".into(),
-            }],
-        );
-        let cases = [(services, "services")];
-        for (t, named) in cases {
-            let err = check_supported(&t).unwrap_err();
-            assert_eq!(err.exit_code(), 2, "{err}");
-            assert!(err.to_string().contains(named), "{err}");
-        }
-        // A Dockerfile image's entrypoint, cmd, ports, healthcheck and volumes build.
-        let mut docker = target(oci(), vec![]);
-        docker.image.config.entrypoint = Some(vec!["/app".into()]);
-        docker.image.config.cmd = Some(vec!["serve".into()]);
-        docker.image.config.exposed_ports.push("80/tcp".into());
-        docker.image.config.volumes.push("/data".into());
-        assert!(check_supported(&docker).is_ok());
-        // Bind mounts are supported, in stages too (a VM build refuses them in `run_steps`).
-        let mut bound = run("bound");
-        if let Step::Run { binds, .. } = &mut bound {
-            binds.push(Bind {
-                from: BindSource::Context,
-                source: ".".into(),
-                target: "/src".into(),
-                exclude: vec![],
-            });
-        }
-        let mut staged = target(oci(), vec![bound.clone()]);
-        staged.stages.insert(
-            "build".into(),
-            Chain {
-                base: oci(),
-                steps: vec![bound],
-            },
-        );
-        assert!(check_supported(&staged).is_ok(), "{:?}", check_supported(&staged));
-    }
 }
 
 /// Keys as the chain computes them, for tests that seed the index.
@@ -2643,6 +2507,7 @@ pub(crate) mod tests_support {
         let sandbox = crate::sandboxed::SandboxCtx {
             potter: "/nonexistent/potter".into(),
             runs: home.runs(),
+            allow: vec![],
         };
         let mut progress = |_: Progress| {};
         let mut ctx = BuildCtx {

@@ -194,7 +194,7 @@ pub fn attestations(
             license: Some(e.license.clone()),
         })
         .collect();
-    // A stopgap base (PHP) was never resolved, so the plan's refs are all there is to list: the
+    // A stopgap base (PHP that the catalog lacks) was never resolved, so the plan's refs are all there is to list: the
     // run base's too, which with no exports is the build base.
     if let b @ Base::Catalog { layers } = &input.target.image.base
         && !crate::chain::needs_catalog(b)
