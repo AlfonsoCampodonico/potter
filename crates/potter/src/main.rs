@@ -2,9 +2,12 @@
 
 mod dockerfile;
 mod interrupt;
+mod pool;
 mod remote;
 mod render;
 mod serve;
+#[cfg(target_os = "linux")]
+mod warm;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -192,6 +195,16 @@ enum Cmd {
     Detect {
         #[arg(default_value = ".")]
         path: PathBuf,
+    },
+    /// Boot a VM, then run the one build that arrives on stdin in it (`potter serve --warm-vms`)
+    #[cfg(target_os = "linux")]
+    #[command(name = "__warm", hide = true)]
+    Warm {
+        /// Where the VM's own files live, on the filesystem of the builds' stores
+        store: PathBuf,
+        /// The server's `potter build` flags
+        #[arg(last = true)]
+        build_flags: Vec<String>,
     },
     /// Unpack a layer blob into an overlay lower directory (run inside the sandbox)
     #[command(name = "__unpack", hide = true)]
@@ -391,6 +404,10 @@ struct VmArgs {
     /// A static kiln-init for `--executor vm` (default: the one kiln pins, fetched by digest)
     #[arg(long = "kiln-init", env = "POTTER_KILN_INIT")]
     kiln_init: Option<PathBuf>,
+    /// The VM `potter __warm` booted for this build.
+    #[cfg(target_os = "linux")]
+    #[arg(skip)]
+    warm: Option<std::sync::Arc<potter_exec::vm::kiln_backend::WarmBuildVm>>,
 }
 
 fn parse_vmm(s: &str) -> Result<kiln_run::VmmKind, String> {
@@ -422,7 +439,11 @@ fn fail(message: &str, code: u8) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    match Cli::parse().command {
+    run(Cli::parse().command)
+}
+
+fn run(command: Cmd) -> ExitCode {
+    match command {
         Cmd::Plan {
             path,
             target,
@@ -572,6 +593,8 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e, 4),
         },
+        #[cfg(target_os = "linux")]
+        Cmd::Warm { store, build_flags } => warm::run(&store, &build_flags),
         Cmd::Unpack { blob, media_type, dest } => helper(potter_exec::unpack::unpack_blob(&blob, &media_type, &dest)),
         Cmd::Seal { upper, out, skip } => helper(potter_exec::seal::seal_to_file(&upper, &out, &skip)),
     }
@@ -1131,6 +1154,8 @@ struct VmBoot {
     vmm: kiln_run::VmmKind,
     kernel: BootFile,
     init: BootFile,
+    #[cfg(target_os = "linux")]
+    warm: Option<std::sync::Arc<potter_exec::vm::kiln_backend::WarmBuildVm>>,
 }
 
 /// Refuses what cannot run, with the reason; a VM build returns what to boot it with.
@@ -1152,6 +1177,8 @@ fn executor_config(executor: Option<Executor>, vm: &VmArgs) -> Result<Option<VmB
                 vmm: vm.vmm,
                 kernel: BootFile::kernel(vm.kernel.clone()).map_err(refused)?,
                 init: BootFile::init(vm.kiln_init.clone()).map_err(refused)?,
+                #[cfg(target_os = "linux")]
+                warm: vm.warm.clone(),
             }))
         }
         Some(Executor::Ns) => {
@@ -1184,10 +1211,15 @@ fn kiln_backend(
 ) -> Result<Option<Box<dyn potter_exec::vm::backend::BuildBackend>>, ExitCode> {
     match cfg {
         None => Ok(None),
-        Some(VmBoot { vmm, kernel, init }) => {
+        Some(VmBoot {
+            vmm,
+            kernel,
+            init,
+            warm,
+        }) => {
             let note = |s: &str| eprintln!("{s}");
             match potter_exec::vm::kiln_backend::KilnBackend::with_boot_files(store, vmm, &kernel, &init, &note) {
-                Ok(b) => Ok(Some(Box::new(b))),
+                Ok(b) => Ok(Some(Box::new(b.with_warm(warm)))),
                 Err(e) => Err(fail(&e.to_string(), e.exit_code())),
             }
         }
